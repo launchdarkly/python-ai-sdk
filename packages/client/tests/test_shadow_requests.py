@@ -1504,9 +1504,17 @@ async def _deferred_run(
 ) -> list[tuple[str, dict[str, Any]]]:
     """Builds a task for B with one judge and returns every event ``run_shadow``
     sends for it."""
+    events, _ = await _deferred_run_with_response(outcome, metric_key)
+    return events
+
+
+async def _deferred_run_with_response(
+    outcome: str, metric_key: str = "judge-score"
+) -> tuple[list[tuple[str, dict[str, Any]]], Any]:
+    """``_deferred_run``, also returning A's response."""
     client = _use(_key_client(metric_key, a_judged=False))
     tasks: list[ShadowTask] = []
-    await shadow_config(
+    response = await shadow_config(
         key="flag",
         handler=[
             _Recorder("TestProvider", "real answer").handler,
@@ -1523,7 +1531,7 @@ async def _deferred_run(
             _Recorder("JudgeProvider", JUDGE_VERDICT).handler,
         ],
     )
-    return _calls(client)
+    return _calls(client), response
 
 
 def _is_run_shadow_usage(event: tuple[str, dict[str, Any]]) -> bool:
@@ -1621,8 +1629,35 @@ class TestShadowEventKeys:
         if mode == "background":
             served, shadow, response = await _background_run("success")
         else:
-            served, shadow, response = [], await _deferred_run("success"), None
+            served = []
+            shadow, response = await _deferred_run_with_response("success")
+        a_run_id = response.track_data["runId"]
+        shadow = [(n, d) for n, d in shadow if n not in BOOKKEEPING]
+
+        # B's run events and the judge's score: B's configKey and variationKey,
+        # and A's runId.
+        b_run = [
+            (n, d)
+            for n, d in shadow
+            if d.get("configKey") == "flag" and "judgeConfigKey" not in d
+        ]
+        score = [(n, d) for n, d in shadow if "judgeConfigKey" in d]
+        assert [n for n, _ in b_run] == [
+            "$ld:ai-shadow:duration:total",
+            "$ld:ai-shadow:generation:success",
+            "$ld:ai-shadow:tokens:total",
+            "$ld:ai-shadow:tokens:input",
+            "$ld:ai-shadow:tokens:output",
+        ]
+        assert [n for n, _ in score] == ["$ld:ai-shadow:judge-score"]
+        for _, data in b_run + score:
+            assert data["configKey"] == "flag"
+            assert data["variationKey"] == "b"
+            assert data["runId"] == a_run_id
+
         judge_call = [(n, d) for n, d in shadow if d.get("configKey") == "j"]
+        # Every shadow event is one of B's, the score, or the judge call's.
+        assert len(b_run) + len(score) + len(judge_call) == len(shadow)
         assert [n for n, _ in judge_call] == [
             "$ld:ai-shadow:duration:total",
             "$ld:ai-shadow:generation:success",
@@ -1639,8 +1674,16 @@ class TestShadowEventKeys:
             # The judge config's own track data, as on the served variation.
             assert data["variationKey"] == "jv"
             assert data["modelName"] == "judge-model"
-        if response is not None:
-            assert judge_call[0][1]["runId"] != response.track_data["runId"]
+        # The judge call's own events: the judge config's configKey and the
+        # judge call's own runId, never B's configKey or variationKey, nor A's
+        # runId.
+        judge_run_ids = {data["runId"] for _, data in judge_call}
+        assert len(judge_run_ids) == 1
+        assert None not in judge_run_ids
+        assert a_run_id not in judge_run_ids
+        for _, data in judge_call:
+            assert data["configKey"] == "j"
+            assert data["variationKey"] != "b"
 
         a_judge_call = [(n, d) for n, d in served if d.get("configKey") == "j"]
         if mode == "background":
