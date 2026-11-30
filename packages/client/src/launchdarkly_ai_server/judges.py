@@ -152,7 +152,7 @@ async def _run_judges(
     their scores', before it is tracked. *judge_extra_track_data* is added to
     the track data of each judge's own model call. Neither changes
     ``base_track_data``, which the score events carry."""
-    from .tracking import _same_event_key, execute_and_track
+    from .tracking import _execute_and_track, _same_event_key
 
     to_event_key = event_key or _same_event_key
 
@@ -239,7 +239,7 @@ async def _run_judges(
 
             with _judge_target(base_track_data):
                 async with with_judge_evaluation(judge_key) as record_evaluation:
-                    result = await execute_and_track(
+                    result = await _execute_and_track(
                         config_key=judge_key,
                         config=effective_judge_config,
                         meta=judge_meta,

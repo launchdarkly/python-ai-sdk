@@ -44,7 +44,7 @@ from ..lifecycle import (
 from ..registry import resolve_handlers
 from ..sdk_usage import report_usage
 from ..shutdown_hooks import register_shutdown_hook
-from ..tracking import execute_and_track, make_track_data
+from ..tracking import _execute_and_track, make_track_data
 from ..types import (
     AiConfigRep,
     JudgeResult,
@@ -437,7 +437,7 @@ async def _run(task: ShadowTask, handlers: list[ProviderHandler]) -> ShadowResul
     try:
         handler = select_handler(task.shadow_config, task.shadow_meta, handlers)
         with _bound_conversation(task.conversation_id):
-            result = await execute_and_track(
+            result = await _execute_and_track(
                 config_key=task.config_key,
                 config=task.shadow_config,
                 meta=task.shadow_meta,

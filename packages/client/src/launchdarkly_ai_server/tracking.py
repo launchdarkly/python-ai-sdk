@@ -67,7 +67,6 @@ def wrap_tool_handlers(
     tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None,
     user_context: LDContext,
     track_data: TrackData,
-    event_key: Callable[[str], str] | None = None,
 ) -> dict[str, Callable[..., Any]]:
     """
     Wraps each tool handler so that invoking it emits a ``$ld:ai:tool_call``
@@ -79,14 +78,9 @@ def wrap_tool_handlers(
       so handler packages can recover the provider tool name.
     - Tools whose name starts with ``__handoff_`` skip tracking (synthetic
       graph-routing tools must not pollute ``$ld:ai:tool_call`` metrics).
-
-    *event_key* maps the event key before it is tracked, as in
-    ``execute_and_track``.
     """
     if not tool_handlers:
         return {}
-
-    tool_call_key = (event_key or _same_event_key)("$ld:ai:tool_call")
 
     from .lifecycle import get_client  # late import to avoid circular deps
 
@@ -101,7 +95,7 @@ def wrap_tool_handlers(
             ) -> Callable[..., Any]:
                 def stub(*args: Any, **kwargs: Any) -> None:
                     get_client().track(
-                        tool_call_key,
+                        "$ld:ai:tool_call",
                         user_context,
                         {**track_data, "toolKey": tool_name},
                         1,
@@ -128,7 +122,7 @@ def wrap_tool_handlers(
 
                 async def wrapper(*args: Any, **kwargs: Any) -> Any:
                     get_client().track(
-                        tool_call_key,
+                        "$ld:ai:tool_call",
                         user_context,
                         {**track_data, "toolKey": tool_name},
                         1,
@@ -255,16 +249,55 @@ async def execute_and_track(
     span_attributes: dict[str, Any] | None = None,
     feature_flag_event: bool = True,
     evaluated_value: Any = None,
-    event_key: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """
     Calls *handler*, emits LD telemetry events, and returns
     ``{usage, response, track_data}``. *evaluated_value* is the variation as
     the LD SDK returned it; with content capture on it becomes the root
     span's ``feature_flag.result.value``. ``feature_flag_event=False`` keeps
-    the ``feature_flag`` event off the handler's root span. *event_key* maps
-    each event key before it is tracked; by default every key is sent as is.
+    the ``feature_flag`` event off the handler's root span.
     """
+    return await _execute_and_track(
+        config_key=config_key,
+        config=config,
+        meta=meta,
+        user_context=user_context,
+        handler=handler,
+        user_input=user_input,
+        tool_handlers=tool_handlers,
+        variables=variables,
+        graph_key=graph_key,
+        history=history,
+        run_id=run_id,
+        extra_track_data=extra_track_data,
+        span_attributes=span_attributes,
+        feature_flag_event=feature_flag_event,
+        evaluated_value=evaluated_value,
+    )
+
+
+async def _execute_and_track(
+    *,
+    config_key: str,
+    config: AiConfigRep,
+    meta: VariationMeta,
+    user_context: LDContext,
+    handler: ProviderHandler,
+    user_input: str | None = None,
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
+    variables: dict[str, Any] | None = None,
+    graph_key: str | None = None,
+    history: list[dict[str, Any]] | None = None,
+    run_id: str | None = None,
+    extra_track_data: dict[str, Any] | None = None,
+    span_attributes: dict[str, Any] | None = None,
+    feature_flag_event: bool = True,
+    evaluated_value: Any = None,
+    event_key: Callable[[str], str] | None = None,
+) -> dict[str, Any]:
+    """:func:`execute_and_track`, with each event key passed through
+    *event_key* before it is tracked. By default every key is sent as is. The
+    handler's tool-call events are not mapped."""
     event_key = event_key or _same_event_key
     from .lifecycle import get_client
 
@@ -291,7 +324,6 @@ async def execute_and_track(
         recorder.wrap(tool_handlers, exposed=exposed_tool_keys),
         ld_ctx,
         track_data,
-        event_key,
     )
     merged_variables: dict[str, Any] = {
         **_without_span_attributes(variables),
