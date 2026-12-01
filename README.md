@@ -359,7 +359,7 @@ result = await to_litellm_agents(
 
 Uses a pre-order traversal (root → leaves) to build a compiled `StateGraph`. Single-child edges become direct edges; multi-child edges use `Command`-returning handoff tools so the model picks exactly one target.
 
-Without a `model_factory`, each node gets the same model the LangChain handler builds for that node's config, chosen by its `provider.name` (`ChatAnthropic` for `anthropic`, `ChatBedrockConverse` for `bedrock`, and `ChatOpenAI` for any other provider), so one graph can mix providers. A node's provider needs its extra installed, as in [Install](#1-install).
+Without a `model_factory`, each node gets the same model the LangChain handler builds for that node's config, chosen by its `provider.name` (`ChatAnthropic` for `anthropic`, `ChatBedrockConverse` for `bedrock`, and `ChatOpenAI` for any other provider), so one graph can mix providers. A node's provider needs its extra installed, as in the [package installation section](packages/langchain-agents/README.md#installation).
 
 ```python
 from launchdarkly_ai_server import resolve_graph
