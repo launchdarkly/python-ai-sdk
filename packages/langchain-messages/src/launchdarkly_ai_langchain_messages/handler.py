@@ -452,9 +452,10 @@ _CHAT_BEDROCK_CONVERSE_EXCLUDED_KEYS = _LANGCHAIN_RUNTIME_KEYS | {
 #: ``TestChatGoogleGenerativeAIAcceptsExactlyTheseKeys`` in this package's tests skips itself when
 #: it is not installed rather than asserting nothing.
 #:
-#: This is the Gemini table in the cross-SDK contract, and ``LANGCHAIN_CHAT_GOOGLE_GENERATIVE_AI``
-#: in the shared test spec holds the same keys. Two keys are another spelling of a table key and are
-#: renamed before this list applies, with the table key winning when the config also set it (see
+#: This is the cross-SDK list for LangChain ChatGoogleGenerativeAI, and
+#: ``LANGCHAIN_CHAT_GOOGLE_GENERATIVE_AI`` in ``tests/forwarding_spec.py`` holds the same keys.
+#: Two keys are another spelling of a listed key and are renamed before this list applies, with
+#: the listed key winning when the config also set it (see
 #: :data:`_CHAT_GOOGLE_GENERATIVE_AI_RENAMES`): ``max_tokens`` becomes ``max_output_tokens`` and
 #: ``stop`` becomes ``stop_sequences``. ``thinking_level``, ``thinking_budget`` and
 #: ``media_resolution`` are then checked by :func:`_rebuild_gemini_parameters`.

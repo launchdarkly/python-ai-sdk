@@ -3531,6 +3531,40 @@ class TestMaxRetries:
             )
         assert calls == requests
 
+    async def test_unset_gemini_retries_still_retry_a_failed_request(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With no ``max_retries``, the real genai retry loop still repeats a request that fails
+        with a 500. The second request fails with a 400, which is not retried, so exactly two
+        requests show the first failure was retried once."""
+        pytest.importorskip("langchain_google_genai")
+        from google.genai import _api_client, errors
+
+        from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
+
+        for name in ("_RETRY_INITIAL_DELAY", "_RETRY_MAX_DELAY", "_RETRY_JITTER"):
+            monkeypatch.setattr(_api_client, name, 0)
+        calls = 0
+
+        async def fail_then_reject(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            code = 500 if calls == 1 else 400
+            raise errors.APIError(code, {"error": {"code": code, "message": "boom"}})
+
+        monkeypatch.setattr(
+            _api_client.BaseApiClient, "_async_request_once", fail_then_reject
+        )
+        cfg = {
+            **CONFIG,
+            "provider": {"name": "Gemini"},
+            "model": {"name": "gemini-3.1-pro-preview"},
+        }
+        ctx, _rec = _recording()
+        with ctx, pytest.raises(errors.APIError):
+            await create_langchain_messages_handler()(cfg, "q", {}, {})
+        assert calls == 2
+
     def test_value_reaches_the_real_gemini_client(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -3704,7 +3738,7 @@ class TestUnofferedToolsFailClosed:
 
 
 # ---------------------------------------------------------------------------
-# Gemini route and optional packages (TESTING.md §1.x.10, §1.x.11)
+# Provider routing: each optional package fails with its install hint, Gemini key and model defaults
 # ---------------------------------------------------------------------------
 
 _OPTIONAL_PACKAGES = [
@@ -3827,9 +3861,25 @@ class TestOptionalPackagesAndGeminiKey:
         model = handler_mod._make_default_chat_model(cfg, __import__("importlib"))
         assert model.model.endswith("gemini-2.5-flash")
 
+    @pytest.mark.parametrize("provider", ["Google", "Google AI", "Vertex", "Azure"])
+    def test_a_near_miss_provider_name_falls_back_to_chat_openai(
+        self, monkeypatch: pytest.MonkeyPatch, provider: str
+    ) -> None:
+        """Only ``gemini`` routes to Gemini; a name that looks like Google's, or one the SDK does
+        not recognise, builds ``ChatOpenAI``."""
+        import importlib
+
+        from langchain_openai import ChatOpenAI
+
+        import launchdarkly_ai_langchain_messages.handler as handler_mod
+
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        cfg = {**CONFIG, "provider": {"name": provider}, "model": {"name": "m"}}
+        assert type(handler_mod._make_default_chat_model(cfg, importlib)) is ChatOpenAI
+
 
 # ---------------------------------------------------------------------------
-# Gemini route through the real ChatGoogleGenerativeAI (TESTING.md §1.x.11)
+# Gemini through the real ChatGoogleGenerativeAI: request shape, signatures, usage, blocked replies
 # ---------------------------------------------------------------------------
 
 
@@ -4031,6 +4081,24 @@ class TestGeminiRealClass:
         attrs = rec.named("chat ")[0].attributes
         assert attrs["gen_ai.usage.input_tokens"] == 12
         assert attrs["gen_ai.usage.output_tokens"] == 8
+
+    async def test_config_system_messages_reach_system_instruction_joined_by_newlines(
+        self, path: str
+    ) -> None:
+        """The handler joins the config's system messages with newlines into one system prompt,
+        which reaches Gemini as the request's system instruction."""
+        from google.genai import types
+
+        cfg = {k: v for k, v in _GEMINI_CONFIG.items() if k != "instructions"}
+        cfg["messages"] = [
+            {"role": "system", "content": "Be brief."},
+            {"role": "system", "content": "Answer in French."},
+        ]
+        _result, requests, _rec = await _run_gemini(
+            path, [_gemini_reply([types.Part(text="ok")])], cfg
+        )
+        parts = requests[0]["config"].system_instruction.parts
+        assert [part.text for part in parts] == ["Be brief.\nAnswer in French."]
 
     async def test_a_blocked_reply_with_no_parts_ends_as_content_filter(
         self, path: str

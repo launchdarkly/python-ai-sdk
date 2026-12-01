@@ -1878,6 +1878,34 @@ class TestNativeGraphDefaultModelFollowsProvider:
         mocks["langchain_openai"].ChatOpenAI.assert_not_called()
         anthropic_ctor.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_gemini_node_builds_chat_google_generative_ai(self) -> None:
+        mocks = _make_langgraph_mocks(_make_ai_msg("final"))
+        anthropic_ctor, bedrock_ctor = _provider_mocks(mocks)
+        gemini_ctor = MagicMock(return_value=mocks["_chat_model"])
+        mocks["langchain_google_genai"] = MagicMock(ChatGoogleGenerativeAI=gemini_ctor)
+        graph_def = _single_node_graph(
+            "Gemini",
+            {
+                "name": "gemini-3.1-pro-preview",
+                "parameters": {"temperature": 0.2, "max_tokens": 256, "top_k": 5},
+            },
+        )
+
+        with _patch_imports(mocks):
+            await to_lang_graph(_make_def_promise(graph_def)).invoke("hi")
+
+        gemini_ctor.assert_called_once()
+        assert gemini_ctor.call_args.kwargs == {
+            "temperature": 0.2,
+            "max_output_tokens": 256,
+            "top_k": 5,
+            "model": "gemini-3.1-pro-preview",
+        }
+        mocks["langchain_openai"].ChatOpenAI.assert_not_called()
+        anthropic_ctor.assert_not_called()
+        bedrock_ctor.assert_not_called()
+
     @pytest.mark.parametrize("provider", ["OpenAI", "", None, "Azure"])
     @pytest.mark.asyncio
     async def test_openai_empty_or_unrecognised_provider_node_builds_chat_openai(
@@ -2001,6 +2029,7 @@ class TestNativeGraphDefaultModelFollowsProvider:
         [
             ("Anthropic", "langchain_anthropic", "anthropic"),
             ("Bedrock", "langchain_aws", "aws"),
+            ("Gemini", "langchain_google_genai", "google"),
         ],
     )
     @pytest.mark.asyncio

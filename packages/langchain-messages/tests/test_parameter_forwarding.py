@@ -210,18 +210,27 @@ class TestChatGoogleGenerativeAIAcceptsExactlyTheseKeys:
             "ChatGoogleGenerativeAI does not accept them"
         )
 
-    def test_every_rename_joins_two_spellings_of_one_field(self) -> None:
-        """Each rename maps one spelling of a ``ChatGoogleGenerativeAI`` field onto its other
-        spelling, the table key, so a config that sets both reaches the class under one name."""
+    def test_every_aliased_forwarded_key_is_renamed(self) -> None:
+        """Every forwarded ``ChatGoogleGenerativeAI`` key with a second spelling is joined to it
+        by a rename, so a config that sets both reaches the class under one name. The one
+        exception is ``thinking_level``, the alias of ``reasoning_effort``, which
+        ``_rebuild_gemini_parameters`` checks and forwards itself. A forwarded key that gains an
+        alias fails here until it is renamed or listed."""
         lc_google = pytest.importorskip("langchain_google_genai")
         fields = lc_google.ChatGoogleGenerativeAI.model_fields
-        spellings = {
+        aliased = {
             frozenset({name, field.alias})
             for name, field in fields.items()
-            if field.alias and field.alias != name
+            if field.alias
+            and field.alias != name
+            and (
+                name in _CHAT_GOOGLE_GENERATIVE_AI_FORWARDED_KEYS
+                or field.alias in _CHAT_GOOGLE_GENERATIVE_AI_FORWARDED_KEYS
+            )
         }
-        for other, key in _CHAT_GOOGLE_GENERATIVE_AI_RENAMES.items():
-            assert frozenset({other, key}) in spellings, (other, key)
+        assert aliased == {
+            frozenset(pair) for pair in _CHAT_GOOGLE_GENERATIVE_AI_RENAMES.items()
+        } | {frozenset({"thinking_level", "reasoning_effort"})}
 
 
 class TestModelFieldAliasesAreNeverForwarded:
