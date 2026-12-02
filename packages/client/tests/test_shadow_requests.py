@@ -1,6 +1,7 @@
 """Tests for experimental shadow requests (``shadow_config``)."""
 
 import asyncio
+import contextlib
 import dataclasses
 import logging
 import pickle
@@ -64,8 +65,10 @@ def _entry(**overrides: Any) -> dict[str, Any]:
     return entry
 
 
-def _variation_b(enabled: bool = True) -> dict[str, Any]:
-    return {
+def _variation_b(
+    enabled: bool = True, judges: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    variation: dict[str, Any] = {
         "_ldMeta": {
             "enabled": enabled,
             "variationKey": "b",
@@ -78,8 +81,10 @@ def _variation_b(enabled: bool = True) -> dict[str, Any]:
         "provider": {"name": "ShadowProvider"},
         "instructions": "Shadow.",
         "tools": {"search": {"name": "search", "type": "function", "parameters": {}}},
-        "judgeConfiguration": {"judges": [{"key": "j", "samplingRate": 1}]},
     }
+    if judges is not None:
+        variation["judgeConfiguration"] = {"judges": judges}
+    return variation
 
 
 def _variation_a(
@@ -645,7 +650,6 @@ class TestRunning:
         assert call["variables"]["topic"] == "x"
         assert call["config"]["instructions"] == "Shadow."
         assert "tools" not in call["config"]
-        assert "judgeConfiguration" not in call["config"]
         assert "_ldMeta" not in call["config"]
         assert not call["tools"]
 
@@ -675,7 +679,9 @@ class TestRunning:
         )
         assert response.response == "real answer"
         assert "$ld:ai:generation:success" in [e[0] for e in _real_events(client)]
-        assert "$ld:ai:generation:error" in [e[0] for e in _shadow_events(client)]
+        assert "$ld:ai-shadow:generation:error" in [
+            e[0] for e in _shadow_events(client)
+        ]
 
     async def test_timed_out_shadow_never_reaches_the_caller(self) -> None:
         client = _make_client(_variation_a())
@@ -701,9 +707,9 @@ class TestRunning:
         assert result.error == "timeout"
         assert result.track_data["configKey"] == "flag"
         assert result.track_data["variationKey"] == "b"
-        assert names.count("$ld:ai:generation:error") == 1
-        assert names.count("$ld:ai:duration:total") == 1
-        assert "$ld:ai:generation:success" not in names
+        assert names.count("$ld:ai-shadow:generation:error") == 1
+        assert names.count("$ld:ai-shadow:duration:total") == 1
+        assert "$ld:ai-shadow:generation:success" not in names
 
     async def test_handler_timeout_error_is_an_ordinary_failure(self) -> None:
         client = _make_client(_variation_a())
@@ -712,7 +718,7 @@ class TestRunning:
         result = await run_shadow(task, [b.handler])
         names = [e[0] for e in _shadow_events(client)]
         assert result.error == "provider timeout"
-        assert names.count("$ld:ai:generation:error") == 1
+        assert names.count("$ld:ai-shadow:generation:error") == 1
 
     async def test_shutdown_cancels_running_shadows(self) -> None:
         _use(_make_client(_variation_a()))
@@ -914,9 +920,9 @@ class TestEvents:
         response, _, _ = await _invoke(client)
         events = _shadow_events(client)
         assert {e[0] for e in events} >= {
-            "$ld:ai:duration:total",
-            "$ld:ai:generation:success",
-            "$ld:ai:tokens:total",
+            "$ld:ai-shadow:duration:total",
+            "$ld:ai-shadow:generation:success",
+            "$ld:ai-shadow:tokens:total",
         }
         data = events[0][1]
         assert data["configKey"] == "flag"
@@ -1006,8 +1012,8 @@ class TestFailureEdges:
         result = await run_shadow(task, [handler])
         names = [e[0] for e in _shadow_events(client)]
         assert result.error == "timeout"
-        assert "$ld:ai:generation:success" not in names
-        assert names.count("$ld:ai:generation:error") == 1
+        assert "$ld:ai-shadow:generation:success" not in names
+        assert names.count("$ld:ai-shadow:generation:error") == 1
 
     async def test_error_without_a_message_uses_the_type_name(self) -> None:
         task = await _deferred_task(_make_client(_variation_a()))
@@ -1073,3 +1079,652 @@ class TestFailureEdges:
         _, _, b = await _invoke(_make_client(_variation_a(variations={"b": variation})))
         assert len(b.calls) == 1
         assert "tools" not in b.calls[0]["config"]
+
+
+JUDGE_VERDICT = '{"score": 0.8, "reasoning": "good"}'
+
+
+def _judge_variation() -> dict[str, Any]:
+    return {
+        "_ldMeta": {
+            "enabled": True,
+            "variationKey": "jv",
+            "version": 1,
+            "mode": "judge",
+        },
+        "model": {"name": "judge-model"},
+        "provider": {"name": "JudgeProvider"},
+        "instructions": "Judge.",
+        "evaluationMetricKey": "judge-score",
+    }
+
+
+def _judged_client(
+    b_rate: float = 1, a_judged: bool = False
+) -> tuple[MagicMock, dict[str, Any]]:
+    value = _variation_a(
+        variations={"b": _variation_b(judges=[{"key": "j", "samplingRate": b_rate}])}
+    )
+    if a_judged:
+        value["judgeConfiguration"] = {"judges": [{"key": "j", "samplingRate": 1}]}
+    client = _make_client(value)
+
+    async def variation(key: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return _judge_variation() if key == "j" else value
+
+    client.variation = AsyncMock(side_effect=variation)
+    return client, value
+
+
+def _judge_events(client: MagicMock) -> list[dict[str, Any]]:
+    return [
+        d
+        for n, d in _events(client)
+        if n in ("judge-score", "$ld:ai-shadow:judge-score")
+    ]
+
+
+async def _invoke_judged(
+    client: MagicMock,
+    *,
+    b: _Recorder | None = None,
+    judge: _Recorder | None = None,
+    **shadow_args: Any,
+) -> tuple[Any, _Recorder, _Recorder, _Recorder]:
+    _use(client)
+    a = _Recorder("TestProvider", "real answer")
+    b = b or _Recorder("ShadowProvider", "shadow answer")
+    judge = judge or _Recorder("JudgeProvider", JUDGE_VERDICT)
+    response = await shadow_config(
+        key="flag", handler=[a.handler, b.handler, judge.handler], **shadow_args
+    ).invoke("question", CONTEXT)
+    await sr._wait_for_shadows_for_testing()
+    return response, a, b, judge
+
+
+class TestJudges:
+    async def test_judge_scores_the_shadow_response(self) -> None:
+        client, _ = _judged_client()
+        response, _, b, judge = await _invoke_judged(client)
+        assert response.response == "real answer"
+        assert len(b.calls) == 1
+        assert len(judge.calls) == 1
+        assert judge.calls[0]["variables"]["response_to_evaluate"] == "shadow answer"
+        assert judge.calls[0]["variables"]["input"] == "question"
+
+    async def test_judge_runs_after_the_caller_returns(self) -> None:
+        client, _ = _judged_client()
+        _use(client)
+        a = _Recorder("TestProvider", "real answer")
+        b = _Recorder("ShadowProvider", "shadow answer")
+        judge = _Recorder("JudgeProvider", JUDGE_VERDICT)
+        await shadow_config(
+            key="flag", handler=[a.handler, b.handler, judge.handler]
+        ).invoke("question", CONTEXT)
+        assert judge.calls == []
+        await sr._wait_for_shadows_for_testing()
+        assert len(judge.calls) == 1
+
+    async def test_shadow_judge_event_is_tracked_under_the_shadow(self) -> None:
+        client, _ = _judged_client(a_judged=True)
+        await _invoke_judged(client)
+        shadow = [d for d in _judge_events(client) if d.get("isShadow")]
+        real = [d for d in _judge_events(client) if not d.get("isShadow")]
+        assert len(shadow) == 1
+        assert len(real) == 1
+        assert shadow[0]["variationKey"] == "b"
+        assert shadow[0]["shadowRequestId"] == "shadow-1"
+        assert shadow[0]["primaryVariationKey"] == "a"
+        assert shadow[0]["judgeConfigKey"] == "j"
+        assert shadow[0]["ownerKind"] == "member"
+        assert shadow[0]["ownerId"] == "member-1"
+        assert shadow[0]["runId"] == real[0]["runId"]
+        assert not SHADOW_FIELDS & real[0].keys()
+
+    async def test_shadow_handler_receives_the_judge_configuration(self) -> None:
+        client, _ = _judged_client()
+        _, _, b, _ = await _invoke_judged(client)
+        assert b.calls[0]["config"]["judgeConfiguration"] == {
+            "judges": [{"key": "j", "samplingRate": 1}]
+        }
+
+    async def test_no_judge_without_a_matching_shadow_handler(self) -> None:
+        client, _ = _judged_client()
+        _use(client)
+        a = _Recorder("TestProvider", "real answer")
+        judge = _Recorder("JudgeProvider", JUDGE_VERDICT)
+        response = await shadow_config(
+            key="flag", handler=[a.handler, judge.handler]
+        ).invoke("question", CONTEXT)
+        await sr._wait_for_shadows_for_testing()
+        assert response.response == "real answer"
+        assert judge.calls == []
+        assert _judge_events(client) == []
+        assert _shadow_events(client) == []
+
+    async def test_judge_sees_the_tasks_conversation_id(self) -> None:
+        client, _ = _judged_client()
+        with conversation_id("conv-1"):
+            task = await _deferred_task_judged(client)
+        b = _Recorder("ShadowProvider", "shadow answer")
+        judge = _Recorder("JudgeProvider", JUDGE_VERDICT)
+        with conversation_id("worker-conversation"):
+            await run_shadow(task, [b.handler, judge.handler])
+        assert b.calls[0]["conversation_id"] == "conv-1"
+        assert judge.calls[0]["conversation_id"] == "conv-1"
+
+    async def test_no_judge_without_a_live_client(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client, _ = _judged_client()
+        task = await _deferred_task_judged(client)
+        init = AsyncMock()
+        monkeypatch.setattr(lifecycle_module, "init_client", init)
+        monkeypatch.setattr(sr, "_existing_client", lambda: None)
+        judge = _Recorder("JudgeProvider", JUDGE_VERDICT)
+        result = await run_shadow(
+            task, [_Recorder("ShadowProvider", "shadow answer").handler, judge.handler]
+        )
+        assert result.error is None
+        assert judge.calls == []
+        assert result.judge_results is None
+        init.assert_not_awaited()
+
+    async def test_shadow_judges_never_start_a_client(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        init = AsyncMock()
+        monkeypatch.setattr(lifecycle_module, "init_client", init)
+        lifecycle_module._set_client_for_testing(None)
+        with pytest.raises(RuntimeError):
+            await lifecycle_module._extract_existing_variation("j", CONTEXT)
+        init.assert_not_awaited()
+
+    @pytest.mark.parametrize(("rate", "runs"), [(0, 0), (1, 1)])
+    async def test_judge_sampling_rate_applies(self, rate: float, runs: int) -> None:
+        client, _ = _judged_client(b_rate=rate)
+        _, _, b, judge = await _invoke_judged(client)
+        assert len(b.calls) == 1
+        assert len(judge.calls) == runs
+        assert len(_judge_events(client)) == runs
+
+    @pytest.mark.parametrize(
+        "b",
+        [
+            _Recorder("ShadowProvider", error=RuntimeError("boom")),
+            _Recorder("ShadowProvider", sleep_s=1),
+        ],
+        ids=["error", "timeout"],
+    )
+    async def test_no_judge_when_the_shadow_fails(self, b: _Recorder) -> None:
+        client, _ = _judged_client()
+        _, _, _, judge = await _invoke_judged(client, b=b, shadow_timeout_s=0.05)
+        assert judge.calls == []
+        assert _judge_events(client) == []
+
+    async def test_judge_failure_is_not_a_shadow_failure(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client, _ = _judged_client()
+        task = await _deferred_task_judged(client)
+        judge = _Recorder("JudgeProvider", "not json")
+        with caplog.at_level(logging.ERROR):
+            result = await run_shadow(
+                task,
+                [_Recorder("ShadowProvider", "shadow answer").handler, judge.handler],
+            )
+        assert len(judge.calls) == 1
+        assert result.error is None
+        assert result.judge_results is None
+        assert "$ld:ai-shadow:generation:success" in [
+            e[0] for e in _shadow_events(client)
+        ]
+        assert any("Judge 'j' failed" in m for m in caplog.messages)
+
+    async def test_one_judge_failing_leaves_the_others_scoring(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        value = _variation_a(
+            variations={
+                "b": _variation_b(
+                    judges=[
+                        {"key": "failing", "samplingRate": 1},
+                        {"key": "j", "samplingRate": 1},
+                    ]
+                )
+            }
+        )
+        client = _make_client(value)
+        failing = {**_judge_variation(), "provider": {"name": "FailingProvider"}}
+
+        async def variation(key: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            if key == "failing":
+                return failing
+            return _judge_variation() if key == "j" else value
+
+        client.variation = AsyncMock(side_effect=variation)
+        task = await _deferred_task_judged(client)
+        broken = _Recorder("FailingProvider", error=RuntimeError("provider down"))
+        judge = _Recorder("JudgeProvider", JUDGE_VERDICT)
+        with caplog.at_level(logging.ERROR):
+            result = await run_shadow(
+                task,
+                [
+                    _Recorder("ShadowProvider", "shadow answer").handler,
+                    broken.handler,
+                    judge.handler,
+                ],
+            )
+        assert len(broken.calls) == 1
+        assert len(judge.calls) == 1
+        assert result.error is None
+        assert result.judge_results is not None
+        assert set(result.judge_results) == {"j"}
+        assert len(_judge_events(client)) == 1
+        assert any("Judge 'failing' failed" in m for m in caplog.messages)
+
+    async def test_timeout_does_not_cover_judges(self) -> None:
+        client, _ = _judged_client()
+        task = dataclasses.replace(await _deferred_task_judged(client), timeout_s=0.2)
+        judge = _Recorder("JudgeProvider", JUDGE_VERDICT, sleep_s=0.3)
+        result = await run_shadow(
+            task, [_Recorder("ShadowProvider", "shadow answer").handler, judge.handler]
+        )
+        assert result.error is None
+        assert result.judge_results is not None
+        assert result.judge_results["j"].score == 0.8
+
+    async def test_result_carries_judge_results_only_when_a_judge_ran(self) -> None:
+        client, _ = _judged_client()
+        task = await _deferred_task_judged(client)
+        handlers = [
+            _Recorder("ShadowProvider", "shadow answer").handler,
+            _Recorder("JudgeProvider", JUDGE_VERDICT).handler,
+        ]
+        judged = await run_shadow(task, handlers)
+        assert judged.judge_results is not None
+        assert judged.judge_results["j"].score == 0.8
+        assert "shadow answer" not in repr(judged)
+
+        unjudged = await run_shadow(
+            await _deferred_task(_make_client(_variation_a())), handlers
+        )
+        assert unjudged.judge_results is None
+
+    async def test_skip_judges_applies_to_the_served_variation_only(self) -> None:
+        client, _ = _judged_client(a_judged=True)
+        response, _, _, judge = await _invoke_judged(client, skip_judges=True)
+        assert response.judge_tasks is not None
+        assert len(judge.calls) == 1
+        assert [d.get("isShadow") for d in _judge_events(client)] == [True]
+
+    async def test_deferred_and_background_emit_the_same_judge_events(self) -> None:
+        background, _ = _judged_client()
+        await _invoke_judged(background)
+
+        deferred, _ = _judged_client()
+        task = await _deferred_task_judged(deferred)
+        deferred.track.reset_mock()
+        await run_shadow(
+            task,
+            [
+                _Recorder("ShadowProvider", "shadow answer").handler,
+                _Recorder("JudgeProvider", JUDGE_VERDICT).handler,
+            ],
+        )
+        assert _without_run_id(_shadow_events(background)) == _without_run_id(
+            _shadow_events(deferred)
+        )
+
+    async def test_judged_task_survives_pickle(self) -> None:
+        client, _ = _judged_client()
+        task = await _deferred_task_judged(client)
+        assert pickle.loads(pickle.dumps(task)) == task
+        assert task.shadow_config["judgeConfiguration"]["judges"][0]["key"] == "j"
+
+
+async def _deferred_task_judged(client: MagicMock) -> ShadowTask:
+    tasks: list[ShadowTask] = []
+    await _invoke_judged(client, on_task=tasks.append)
+    assert len(tasks) == 1
+    return tasks[0]
+
+
+def _calls(client: MagicMock) -> list[tuple[str, dict[str, Any]]]:
+    return [(c[0][0], c[0][2]) for c in client.track.call_args_list]
+
+
+def _keys(events: list[tuple[str, dict[str, Any]]]) -> list[str]:
+    return [n for n, _ in events if n not in BOOKKEEPING]
+
+
+def _expected_shadow_key(key: str) -> str:
+    if key.startswith("$ld:ai-shadow:"):
+        return key
+    if key.startswith("$ld:ai:"):
+        return "$ld:ai-shadow:" + key[len("$ld:ai:") :]
+    return "$ld:ai-shadow:" + key
+
+
+def _key_client(metric_key: str = "judge-score", *, a_judged: bool = True) -> MagicMock:
+    """A client whose served variation A and shadow variation B each have one
+    judge ``j`` at rate 1, scored on *metric_key*."""
+    judge = {**_judge_variation(), "evaluationMetricKey": metric_key}
+    value = _variation_a(
+        variations={"b": _variation_b(judges=[{"key": "j", "samplingRate": 1}])}
+    )
+    if a_judged:
+        value["judgeConfiguration"] = {"judges": [{"key": "j", "samplingRate": 1}]}
+    client = _make_client(value)
+
+    async def variation(key: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return judge if key == "j" else value
+
+    client.variation = AsyncMock(side_effect=variation)
+    return client
+
+
+def _b_outcome(outcome: str) -> _Recorder:
+    if outcome == "failure":
+        return _Recorder("ShadowProvider", error=RuntimeError("boom"))
+    if outcome == "timeout":
+        return _Recorder("ShadowProvider", sleep_s=1)
+    return _Recorder("ShadowProvider", "shadow answer")
+
+
+async def _config_keys(
+    variation: dict[str, Any], outcome: str, metric_key: str = "judge-score"
+) -> list[str]:
+    """The keys ``config().invoke()`` sends running *variation* with one judge,
+    for *outcome*. A timeout is a handler failure to ``config()``."""
+    lifecycle_module._reset_for_testing()
+    judge = {**_judge_variation(), "evaluationMetricKey": metric_key}
+    client = _make_client(variation)
+
+    async def resolve(key: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return judge if key == "j" else variation
+
+    client.variation = AsyncMock(side_effect=resolve)
+    _use(client)
+    provider = variation["provider"]["name"]
+    handler = (
+        _Recorder(provider, error=RuntimeError("boom"))
+        if outcome != "success"
+        else _Recorder(provider, "shadow answer")
+    )
+    with contextlib.suppress(Exception):
+        await config(
+            key="flag",
+            handler=[
+                handler.handler,
+                _Recorder("JudgeProvider", JUDGE_VERDICT).handler,
+            ],
+        ).invoke("question", CONTEXT)
+    keys = _keys(_calls(client))
+    lifecycle_module._reset_for_testing()
+    return keys
+
+
+def _b_as_served() -> dict[str, Any]:
+    b = _variation_b(judges=[{"key": "j", "samplingRate": 1}])
+    return {k: v for k, v in b.items() if k != "tools"}
+
+
+def _a_as_served() -> dict[str, Any]:
+    a = _variation_a()
+    a.pop("shadowConfiguration")
+    a["judgeConfiguration"] = {"judges": [{"key": "j", "samplingRate": 1}]}
+    return a
+
+
+async def _background_run(
+    outcome: str, metric_key: str = "judge-score"
+) -> tuple[list[tuple[str, dict[str, Any]]], list[tuple[str, dict[str, Any]]], Any]:
+    """Runs A with one judge and a background B with one judge. Returns A's
+    events, the events sent once A returned (the shadow's), and A's response."""
+    client = _use(_key_client(metric_key))
+    instance = shadow_config(
+        key="flag",
+        handler=[
+            _Recorder("TestProvider", "real answer").handler,
+            _b_outcome(outcome).handler,
+            _Recorder("JudgeProvider", JUDGE_VERDICT).handler,
+        ],
+        shadow_timeout_s=0.05,
+    )
+    response = await instance.invoke("question", CONTEXT)
+    served = len(client.track.call_args_list)
+    await sr._wait_for_shadows_for_testing()
+    calls = _calls(client)
+    return calls[:served], calls[served:], response
+
+
+async def _deferred_run(
+    outcome: str, metric_key: str = "judge-score"
+) -> list[tuple[str, dict[str, Any]]]:
+    """Builds a task for B with one judge and returns every event ``run_shadow``
+    sends for it."""
+    events, _ = await _deferred_run_with_response(outcome, metric_key)
+    return events
+
+
+async def _deferred_run_with_response(
+    outcome: str, metric_key: str = "judge-score"
+) -> tuple[list[tuple[str, dict[str, Any]]], Any]:
+    """``_deferred_run``, also returning A's response."""
+    client = _use(_key_client(metric_key, a_judged=False))
+    tasks: list[ShadowTask] = []
+    response = await shadow_config(
+        key="flag",
+        handler=[
+            _Recorder("TestProvider", "real answer").handler,
+            _Recorder("ShadowProvider").handler,
+        ],
+        on_task=tasks.append,
+    ).invoke("question", CONTEXT)
+    task = dataclasses.replace(tasks[0], timeout_s=0.05)
+    client.track.reset_mock()
+    await run_shadow(
+        task,
+        [
+            _b_outcome(outcome).handler,
+            _Recorder("JudgeProvider", JUDGE_VERDICT).handler,
+        ],
+    )
+    return _calls(client), response
+
+
+def _is_run_shadow_usage(event: tuple[str, dict[str, Any]]) -> bool:
+    name, data = event
+    return name == "$ld:ai:sdk:usage" and data.get("helper") == "experimental.runShadow"
+
+
+OUTCOMES = ["success", "failure", "timeout"]
+
+
+class TestShadowEventKeys:
+    @pytest.mark.parametrize(
+        ("key", "expected"),
+        [
+            ("$ld:ai:tokens:input", "$ld:ai-shadow:tokens:input"),
+            ("$ld:ai:generation:error", "$ld:ai-shadow:generation:error"),
+            ("$ld:ai:judge:relevance", "$ld:ai-shadow:judge:relevance"),
+            ("my-relevance", "$ld:ai-shadow:my-relevance"),
+            ("$ld:ai-shadow:tokens:input", "$ld:ai-shadow:tokens:input"),
+            ("$ld:ai:shadow:x", "$ld:ai-shadow:shadow:x"),
+            ("$ld:aix", "$ld:ai-shadow:$ld:aix"),
+        ],
+    )
+    def test_key_mapping(self, key: str, expected: str) -> None:
+        assert sr._shadow_event_key(key) == expected
+
+    @pytest.mark.parametrize("outcome", OUTCOMES)
+    async def test_background_shadow_keys(self, outcome: str) -> None:
+        served, shadow, _ = await _background_run(outcome)
+        shadow_keys = _keys(shadow)
+        assert shadow_keys
+        assert not [k for k in shadow_keys if k.startswith("$ld:ai:")]
+        expected = await _config_keys(_b_as_served(), outcome)
+        assert shadow_keys == [_expected_shadow_key(k) for k in expected]
+        if outcome == "success":
+            assert shadow_keys.count("$ld:ai-shadow:generation:success") == 2
+            assert shadow_keys[-1] == "$ld:ai-shadow:judge-score"
+        else:
+            assert shadow_keys == [
+                "$ld:ai-shadow:duration:total",
+                "$ld:ai-shadow:generation:error",
+            ]
+
+        served_keys = _keys(served)
+        assert served_keys == await _config_keys(_a_as_served(), "success")
+        assert not [k for k in served_keys if k.startswith("$ld:ai-shadow:")]
+
+    @pytest.mark.parametrize("outcome", OUTCOMES)
+    async def test_run_shadow_keys(self, outcome: str) -> None:
+        events = await _deferred_run(outcome)
+        stray = [
+            n
+            for n, d in events
+            if n.startswith("$ld:ai:") and not _is_run_shadow_usage((n, d))
+        ]
+        assert stray == []
+        assert any(_is_run_shadow_usage(e) for e in events)
+        expected = await _config_keys(_b_as_served(), outcome)
+        assert _keys(events) == [_expected_shadow_key(k) for k in expected]
+
+    async def test_background_and_deferred_send_the_same_keys(self) -> None:
+        _, background, _ = await _background_run("success")
+        lifecycle_module._reset_for_testing()
+        reset_sdk_usage()
+        deferred = await _deferred_run("success")
+        assert _keys(background) == _keys(deferred)
+
+    @pytest.mark.parametrize(
+        ("metric_key", "sent"),
+        [
+            ("my-relevance", "$ld:ai-shadow:my-relevance"),
+            ("$ld:ai:judge:relevance", "$ld:ai-shadow:judge:relevance"),
+            ("$ld:ai-shadow:judge:relevance", "$ld:ai-shadow:judge:relevance"),
+        ],
+    )
+    async def test_judge_score_key(self, metric_key: str, sent: str) -> None:
+        served, shadow, response = await _background_run("success", metric_key)
+        scores = [(n, d) for n, d in shadow if "judgeConfigKey" in d]
+        assert [n for n, _ in scores] == [sent]
+        data = scores[0][1]
+        assert data["isShadow"] is True
+        assert data["variationKey"] == "b"
+        assert data["runId"] == response.track_data["runId"]
+        assert SHADOW_FIELDS <= data.keys()
+
+        a_scores = [(n, d) for n, d in served if "judgeConfigKey" in d]
+        assert [n for n, _ in a_scores] == [metric_key]
+        assert not SHADOW_FIELDS & a_scores[0][1].keys()
+
+        deferred = await _deferred_run("success", metric_key)
+        assert [n for n, d in deferred if "judgeConfigKey" in d] == [sent]
+
+    @pytest.mark.parametrize("mode", ["background", "deferred"])
+    async def test_judge_call_events_are_shadow_events(self, mode: str) -> None:
+        if mode == "background":
+            served, shadow, response = await _background_run("success")
+        else:
+            served = []
+            shadow, response = await _deferred_run_with_response("success")
+        a_run_id = response.track_data["runId"]
+        shadow = [(n, d) for n, d in shadow if n not in BOOKKEEPING]
+
+        # B's run events and the judge's score: B's configKey and variationKey,
+        # and A's runId.
+        b_run = [
+            (n, d)
+            for n, d in shadow
+            if d.get("configKey") == "flag" and "judgeConfigKey" not in d
+        ]
+        score = [(n, d) for n, d in shadow if "judgeConfigKey" in d]
+        assert [n for n, _ in b_run] == [
+            "$ld:ai-shadow:duration:total",
+            "$ld:ai-shadow:generation:success",
+            "$ld:ai-shadow:tokens:total",
+            "$ld:ai-shadow:tokens:input",
+            "$ld:ai-shadow:tokens:output",
+        ]
+        assert [n for n, _ in score] == ["$ld:ai-shadow:judge-score"]
+        for _, data in b_run + score:
+            assert data["configKey"] == "flag"
+            assert data["variationKey"] == "b"
+            assert data["runId"] == a_run_id
+
+        judge_call = [(n, d) for n, d in shadow if d.get("configKey") == "j"]
+        # Every shadow event is one of B's, the score, or the judge call's.
+        assert len(b_run) + len(score) + len(judge_call) == len(shadow)
+        assert [n for n, _ in judge_call] == [
+            "$ld:ai-shadow:duration:total",
+            "$ld:ai-shadow:generation:success",
+            "$ld:ai-shadow:tokens:total",
+            "$ld:ai-shadow:tokens:input",
+            "$ld:ai-shadow:tokens:output",
+        ]
+        for _, data in judge_call:
+            assert data["isShadow"] is True
+            assert data["primaryVariationKey"] == "a"
+            assert data["shadowRequestId"] == "shadow-1"
+            assert data["ownerKind"] == "member"
+            assert data["ownerId"] == "member-1"
+            # The judge config's own track data, as on the served variation.
+            assert data["variationKey"] == "jv"
+            assert data["modelName"] == "judge-model"
+        # The judge call's own events: the judge config's configKey and the
+        # judge call's own runId, never B's configKey or variationKey, nor A's
+        # runId.
+        judge_run_ids = {data["runId"] for _, data in judge_call}
+        assert len(judge_run_ids) == 1
+        assert None not in judge_run_ids
+        assert a_run_id not in judge_run_ids
+        for _, data in judge_call:
+            assert data["configKey"] == "j"
+            assert data["variationKey"] != "b"
+
+        a_judge_call = [(n, d) for n, d in served if d.get("configKey") == "j"]
+        if mode == "background":
+            assert [n for n, _ in a_judge_call] == [
+                "$ld:ai:duration:total",
+                "$ld:ai:generation:success",
+                "$ld:ai:tokens:total",
+                "$ld:ai:tokens:input",
+                "$ld:ai:tokens:output",
+            ]
+            for _, data in a_judge_call:
+                assert not SHADOW_FIELDS & data.keys()
+
+    async def test_agui_stream_shadow_keys(self) -> None:
+        client = _use(_key_client())
+        instance = shadow_config(
+            key="flag",
+            handler=[
+                _Recorder("TestProvider", "real answer").handler,
+                _Recorder("ShadowProvider", "shadow answer").handler,
+                _Recorder("JudgeProvider", JUDGE_VERDICT).handler,
+            ],
+        )
+        async for _ in agui.stream(instance, "question", CONTEXT):
+            pass
+        served = len(client.track.call_args_list)
+        await sr._wait_for_shadows_for_testing()
+        calls = _calls(client)
+        shadow_keys = _keys(calls[served:])
+        assert shadow_keys
+        assert not [k for k in shadow_keys if k.startswith("$ld:ai:")]
+        assert "$ld:ai-shadow:judge-score" in shadow_keys
+        assert not [k for k in _keys(calls[:served]) if k.startswith("$ld:ai-shadow:")]
+
+    async def test_usage_events_keep_their_key(self) -> None:
+        served, shadow, _ = await _background_run("success")
+        assert ("$ld:ai:sdk:usage", "experimental.shadowConfig") in [
+            (n, d.get("helper")) for n, d in served
+        ]
+        lifecycle_module._reset_for_testing()
+        reset_sdk_usage()
+        events = await _deferred_run("success")
+        assert any(_is_run_shadow_usage(e) for e in events)
+        assert not [n for n, _ in shadow + events if ":sdk:" in n and "shadow" in n]

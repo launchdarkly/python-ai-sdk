@@ -132,7 +132,8 @@ _CHAT_OPENAI_MAPPING_KEYS = frozenset({"logit_bias"})
 #:   the Responses API instead of Chat Completions, which changes the API and response shape the
 #:   handler gets back. ``truncation``, ``context_management`` and ``use_previous_response_id``
 #:   also lean on server-side conversation state.
-#: * ``store``: data retention. It decides whether the request is kept on the server.
+#: * ``store``, ``prompt_cache_options``: data retention. They decide whether the request is kept
+#:   on the server, and how long its prompt cache lives.
 #: * ``prompt_cache_key``: on the cross-SDK list, marked not supported in Python, because
 #:   ``ChatOpenAI`` has no such constructor field (it takes it only per call). It is not in the set
 #:   below because ``ChatOpenAI`` does not accept it at all, which the drift test requires of every
@@ -177,6 +178,7 @@ _CHAT_OPENAI_EXCLUDED_KEYS = _LANGCHAIN_RUNTIME_KEYS | {
     "truncation",
     "context_management",
     "store",
+    "prompt_cache_options",
 }
 
 #: Every key ``ChatAnthropic`` accepts (field names plus pydantic aliases), classified the same way
@@ -277,6 +279,12 @@ def _rebuild_anthropic_output_config(kwargs: dict[str, Any]) -> dict[str, Any]:
 #: * ``mcp_servers``: attaches remote MCP servers, which then receive the conversation.
 #: * ``reuse_last_container``: reuses server-side container state from an earlier request, not
 #:   a model setting.
+#: * ``container``: the server-side code execution container a request runs in or reuses, and
+#:   the skills loaded into it. Server-side state, as Claude Messages ``container`` is.
+#: * ``reasoning_effort``: the field ``effort`` is an alias of. The setting is forwarded under
+#:   the cross-SDK name ``effort``; this spelling is not on the list.
+#: * ``user_profile_id``: attribution. It names the party a request is made on behalf of, and
+#:   switches ``ChatAnthropic`` to the beta client with the ``user-profiles`` beta.
 #: * ``default_request_timeout``, ``timeout``, ``max_retries``: timeouts and retries.
 #: * ``stream_usage``: how usage is reported back to the handler.
 #: * Everything in :data:`_LANGCHAIN_RUNTIME_KEYS`.
@@ -294,6 +302,9 @@ _CHAT_ANTHROPIC_EXCLUDED_KEYS = _LANGCHAIN_RUNTIME_KEYS | {
     "model_kwargs",
     "mcp_servers",
     "reuse_last_container",
+    "container",
+    "reasoning_effort",
+    "user_profile_id",
     "default_request_timeout",
     "timeout",
     "max_retries",

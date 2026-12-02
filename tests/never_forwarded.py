@@ -77,6 +77,7 @@ NEVER_FORWARDED_KEYS = frozenset(
         "inference_geo",
         "store",
         "prompt_cache_retention",
+        "prompt_cache_options",
         # Server-side state.
         "container",
         "reuse_last_container",
@@ -87,6 +88,7 @@ NEVER_FORWARDED_KEYS = frozenset(
         "metadata",
         "user",
         "safety_identifier",
+        "user_profile_id",
         "request_metadata",
         # Runtime wiring and API-shape switches.
         "include",

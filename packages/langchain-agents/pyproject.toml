@@ -1,6 +1,6 @@
 [project]
 name = "launchdarkly-ai-langchain-agents"
-version = "1.0.1"
+version = "1.0.2"
 requires-python = ">=3.12"
 dependencies = [
   "launchdarkly-ai-server>=1.2.0,<2",
@@ -32,7 +32,7 @@ Repository = "https://github.com/launchdarkly/python-ai-sdk"
 "Bug Tracker" = "https://github.com/launchdarkly/python-ai-sdk/issues"
 
 [project.optional-dependencies]
-anthropic = ["langchain-anthropic>=1.4"]
+anthropic = ["langchain-anthropic>=1.7.9"]
 aws = ["langchain-aws>=1.7"]
 
 [build-system]
