@@ -969,6 +969,41 @@ class TestEvents:
         ]
         shadow_span.add_event.assert_not_called()
 
+    async def test_shadow_root_keeps_the_environment_id(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LD_ENVIRONMENT_ID", "env-123")
+        _, a, b = await _invoke(_make_client(_variation_a()))
+        primary_span, shadow_span = MagicMock(), MagicMock()
+        set_ld_span_attributes(primary_span, a.calls[0]["variables"])
+        set_ld_span_attributes(shadow_span, b.calls[0]["variables"])
+        primary_span.set_attribute.assert_any_call(
+            "launchdarkly.environment.id", "env-123"
+        )
+        (event,) = [
+            c[0][1]
+            for c in primary_span.add_event.call_args_list
+            if c[0][0] == "feature_flag"
+        ]
+        assert event["feature_flag.set.id"] == "env-123"
+        shadow_span.set_attribute.assert_any_call(
+            "launchdarkly.environment.id", "env-123"
+        )
+        shadow_span.add_event.assert_not_called()
+
+    async def test_unknown_environment_id_is_omitted_on_both_roots(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("LD_ENVIRONMENT_ID", raising=False)
+        _, a, b = await _invoke(_make_client(_variation_a()))
+        for recorder in (a, b):
+            span = MagicMock()
+            set_ld_span_attributes(span, recorder.calls[0]["variables"])
+            names = [c[0][0] for c in span.set_attribute.call_args_list]
+            assert "launchdarkly.environment.id" not in names
+            for c in span.add_event.call_args_list:
+                assert "feature_flag.set.id" not in c[0][1]
+
     async def test_template_variables_cannot_set_span_attributes(
         self, mock_span: MagicMock
     ) -> None:

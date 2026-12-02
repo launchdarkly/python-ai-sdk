@@ -94,6 +94,7 @@ able to tell from the trace which path ran.
 | `launchdarkly.variation.key` | `TrackData.variationKey` | `set_ld_span_attributes` |
 | `launchdarkly.run.id` | `TrackData.runId` | `set_ld_span_attributes` |
 | `launchdarkly.graph.key` | `TrackData.graphKey`, only when present | `set_ld_span_attributes` |
+| `launchdarkly.environment.id` | `TrackData.environmentId`, only when present. The same value as the event's `feature_flag.set.id`, and still written when the event is left off, as on a shadow's root, so AI Config Monitoring can scope shadow traces to an environment | `set_ld_span_attributes` |
 | `context.contextKeys.<kind>` | raw per-kind context key, only when `variables.ldContext` has a usable identity | `set_ld_span_attributes` |
 | `launchdarkly.stream.abandoned` | `True`, only when abandoned | `end_span_once` |
 | `gen_ai.evaluation.name` | judge config key, judge roots only | `with_judge_evaluation`, see section 4a |
