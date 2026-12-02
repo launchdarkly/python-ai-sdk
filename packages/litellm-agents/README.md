@@ -11,6 +11,8 @@ Agents SDK's `LitellmModel`.
 pip install "launchdarkly-ai-server[ld]" launchdarkly-ai-litellm-agents
 ```
 
+Needs `openai-agents` 0.18.1 or later. pip installs a matching version.
+
 Python uses LiteLLM in-process; no proxy endpoint is required. Set the provider
 credentials required by the models in your AI Config, such as
 `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. Standard LiteLLM configuration,

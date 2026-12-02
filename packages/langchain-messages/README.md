@@ -17,7 +17,7 @@ The default model is `ChatOpenAI`, so set `OPENAI_API_KEY` unless you pass a cus
 `langchain-openai` is a dependency, so the default model works with the install above. For AI configs whose provider is Anthropic or Bedrock, install the matching extra:
 
 ```bash
-pip install "launchdarkly-ai-langchain-messages[anthropic]"  # langchain-anthropic
+pip install "launchdarkly-ai-langchain-messages[anthropic]"  # langchain-anthropic (1.7.9 or later)
 pip install "launchdarkly-ai-langchain-messages[aws]"        # langchain-aws (Bedrock)
 ```
 
