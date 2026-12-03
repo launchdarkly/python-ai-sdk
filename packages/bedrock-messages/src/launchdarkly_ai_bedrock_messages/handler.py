@@ -179,15 +179,13 @@ def _tools(
     for name, definition in (cfg.get("tools") or {}).items():
         if name not in offered:
             continue
-        result.append(
-            {
-                "toolSpec": {
-                    "name": name,
-                    "description": definition.get("description", ""),
-                    "inputSchema": {"json": definition.get("parameters") or {}},
-                }
-            }
-        )
+        spec: dict[str, Any] = {
+            "name": name,
+            "inputSchema": {"json": definition.get("parameters") or {}},
+        }
+        if "description" in definition:
+            spec["description"] = definition["description"]
+        result.append({"toolSpec": spec})
     return result
 
 

@@ -547,6 +547,40 @@ class TestToolResultSerialization:
         assert await self._tool_result_content(cyclic) == [{"text": "{'self': {...}}"}]
 
 
+class TestToolDescriptionShape:
+    """An absent description stays absent; Go omits the field rather than sending ""."""
+
+    async def test_absent_description_is_omitted_from_the_tool_spec(self) -> None:
+        client = MagicMock()
+        client.converse = AsyncMock(return_value=response())
+        config = {
+            **BASE_CONFIG,
+            "tools": {"lookup": {"parameters": {"type": "object"}}},
+        }
+
+        await create_bedrock_messages_handler(client=client)(
+            config, "hello", {"lookup": MagicMock()}
+        )
+
+        spec = client.converse.await_args.kwargs["toolConfig"]["tools"][0]["toolSpec"]
+        assert "description" not in spec
+
+    async def test_a_present_description_is_sent(self) -> None:
+        client = MagicMock()
+        client.converse = AsyncMock(return_value=response())
+        config = {
+            **BASE_CONFIG,
+            "tools": {"lookup": {"description": "Look up", "parameters": {}}},
+        }
+
+        await create_bedrock_messages_handler(client=client)(
+            config, "hello", {"lookup": MagicMock()}
+        )
+
+        spec = client.converse.await_args.kwargs["toolConfig"]["tools"][0]["toolSpec"]
+        assert spec["description"] == "Look up"
+
+
 class RecordedSpan:
     def __init__(self, name: str, context: Any = None) -> None:
         self.name = name

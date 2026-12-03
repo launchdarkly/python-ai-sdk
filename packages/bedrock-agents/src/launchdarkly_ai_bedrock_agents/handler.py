@@ -317,13 +317,13 @@ def _tools(cfg: AiConfigRep, handlers: dict[str, Any]) -> list[Any]:
         handler = handlers.get(name)
         if not is_function_tool(handler, name):
             continue
-        result.append(
-            tool(
-                name=name,
-                description=definition.get("description", ""),
-                inputSchema=definition.get("parameters") or {},
-            )(_tool_executor(handler))
-        )
+        options: dict[str, Any] = {
+            "name": name,
+            "inputSchema": definition.get("parameters") or {},
+        }
+        if "description" in definition:
+            options["description"] = definition["description"]
+        result.append(tool(**options)(_tool_executor(handler)))
     return result
 
 

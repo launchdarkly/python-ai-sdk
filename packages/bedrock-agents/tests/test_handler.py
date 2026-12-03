@@ -258,6 +258,23 @@ class TestToolResultSerialization:
         assert await self._tool_result(cyclic) == "{'self': {...}}"
 
 
+class TestAbsentDescription:
+    async def test_a_description_less_tool_registers_on_a_real_strands_agent(
+        self,
+    ) -> None:
+        from strands import Agent
+
+        config = {
+            **BASE_CONFIG,
+            "tools": {"lookup": {"name": "lookup", "parameters": {"type": "object"}}},
+        }
+
+        tools = handler_module._tools(config, {"lookup": lambda _args: "ok"})
+        Agent(model=MagicMock(), tools=tools, callback_handler=None)
+
+        assert tools[0].tool_spec["description"] != ""
+
+
 class TestToolAuthorization:
     """Only config-attached function tools become Strands tools."""
 
