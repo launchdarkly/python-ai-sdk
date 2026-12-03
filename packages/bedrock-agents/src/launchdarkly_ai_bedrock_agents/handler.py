@@ -321,7 +321,7 @@ def _tools(cfg: AiConfigRep, handlers: dict[str, Any]) -> list[Any]:
             "name": name,
             "inputSchema": definition.get("parameters") or {},
         }
-        if "description" in definition:
+        if definition.get("description"):
             options["description"] = definition["description"]
         result.append(tool(**options)(_tool_executor(handler)))
     return result

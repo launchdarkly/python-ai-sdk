@@ -274,6 +274,25 @@ class TestAbsentDescription:
 
         assert tools[0].tool_spec["description"] != ""
 
+    async def test_an_empty_description_is_omitted_like_an_absent_one(self) -> None:
+        from strands import Agent
+
+        config = {
+            **BASE_CONFIG,
+            "tools": {
+                "lookup": {
+                    "name": "lookup",
+                    "description": "",
+                    "parameters": {"type": "object"},
+                }
+            },
+        }
+
+        tools = handler_module._tools(config, {"lookup": lambda _args: "ok"})
+        Agent(model=MagicMock(), tools=tools, callback_handler=None)
+
+        assert tools[0].tool_spec["description"] != ""
+
 
 class TestToolAuthorization:
     """Only config-attached function tools become Strands tools."""

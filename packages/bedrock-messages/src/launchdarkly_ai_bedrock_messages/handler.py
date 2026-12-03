@@ -183,7 +183,7 @@ def _tools(
             "name": name,
             "inputSchema": {"json": definition.get("parameters") or {}},
         }
-        if "description" in definition:
+        if definition.get("description"):
             spec["description"] = definition["description"]
         result.append({"toolSpec": spec})
     return result

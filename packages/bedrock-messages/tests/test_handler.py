@@ -565,6 +565,21 @@ class TestToolDescriptionShape:
         spec = client.converse.await_args.kwargs["toolConfig"]["tools"][0]["toolSpec"]
         assert "description" not in spec
 
+    async def test_an_empty_description_is_omitted_from_the_tool_spec(self) -> None:
+        client = MagicMock()
+        client.converse = AsyncMock(return_value=response())
+        config = {
+            **BASE_CONFIG,
+            "tools": {"lookup": {"description": "", "parameters": {"type": "object"}}},
+        }
+
+        await create_bedrock_messages_handler(client=client)(
+            config, "hello", {"lookup": MagicMock()}
+        )
+
+        spec = client.converse.await_args.kwargs["toolConfig"]["tools"][0]["toolSpec"]
+        assert "description" not in spec
+
     async def test_a_present_description_is_sent(self) -> None:
         client = MagicMock()
         client.converse = AsyncMock(return_value=response())
