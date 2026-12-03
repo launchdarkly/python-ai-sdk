@@ -50,6 +50,8 @@ FORWARDED_LISTS: dict[str, set[str]] = {
         "_CHAT_ANTHROPIC_FORWARDED_KEYS",
         "_CHAT_BEDROCK_CONVERSE_FORWARDED_KEYS",
     },
+    "launchdarkly_ai_bedrock_messages.handler": {"_CONVERSE_FORWARDED_KEYS"},
+    "launchdarkly_ai_bedrock_agents.handler": {"_BEDROCK_MODEL_FORWARDED_KEYS"},
 }
 
 _PACKAGES_DIR = Path(__file__).resolve().parent.parent / "packages"
