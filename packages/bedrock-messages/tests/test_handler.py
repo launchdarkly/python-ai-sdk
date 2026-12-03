@@ -391,6 +391,162 @@ class TestToolsAndStreaming:
         assert spans[2].attributes["launchdarkly.run.cancelled"] is True
 
 
+class TestToolAuthorization:
+    """Only config-attached function tools are offered and dispatchable."""
+
+    @staticmethod
+    def _tool_config(*names: str) -> dict[str, Any]:
+        return {
+            **BASE_CONFIG,
+            "tools": {
+                name: {
+                    "name": name,
+                    "description": name,
+                    "parameters": {"type": "object"},
+                }
+                for name in names
+            },
+        }
+
+    @staticmethod
+    def _tool_use(name: str) -> dict[str, Any]:
+        return {
+            "output": {
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "toolUse": {
+                                "toolUseId": "tool-1",
+                                "name": name,
+                                "input": {},
+                            }
+                        }
+                    ],
+                }
+            },
+            "stopReason": "tool_use",
+            "usage": {},
+        }
+
+    async def test_registered_but_unattached_tool_never_executes(self) -> None:
+        client = MagicMock()
+        client.converse = AsyncMock(side_effect=[self._tool_use("secret"), response()])
+        allowed = MagicMock(return_value={"ok": True})
+        secret = MagicMock(return_value="leaked")
+
+        with pytest.raises(ValueError, match="secret"):
+            await create_bedrock_messages_handler(client=client)(
+                self._tool_config("allowed"),
+                "hello",
+                {"allowed": allowed, "secret": secret},
+            )
+
+        secret.assert_not_called()
+        first_request = client.converse.await_args_list[0].kwargs
+        offered = [
+            spec["toolSpec"]["name"] for spec in first_request["toolConfig"]["tools"]
+        ]
+        assert offered == ["allowed"]
+
+    async def test_unattached_tool_never_executes_on_stream(self) -> None:
+        async def events():
+            yield {
+                "contentBlockStart": {
+                    "contentBlockIndex": 0,
+                    "start": {"toolUse": {"toolUseId": "tool-1", "name": "secret"}},
+                }
+            }
+            yield {
+                "contentBlockDelta": {
+                    "contentBlockIndex": 0,
+                    "delta": {"toolUse": {"input": "{}"}},
+                }
+            }
+            yield {"messageStop": {"stopReason": "tool_use"}}
+            yield {"metadata": {"usage": {"inputTokens": 1, "outputTokens": 1}}}
+
+        client = MagicMock()
+        client.converse_stream = AsyncMock(return_value={"stream": events()})
+        secret = MagicMock(return_value="leaked")
+        provider_stream = await create_bedrock_messages_handler(client=client).stream(
+            self._tool_config("allowed"),
+            "hello",
+            {"allowed": MagicMock(), "secret": secret},
+        )
+
+        with pytest.raises(ValueError, match="secret"):
+            async for _ in provider_stream:
+                pass
+
+        secret.assert_not_called()
+
+    async def test_native_tracking_stub_is_never_offered_or_executed(self) -> None:
+        from launchdarkly_ai_server import NATIVE_TOOL_KEY, NativeTool
+
+        stub = MagicMock(return_value=None)
+        setattr(stub, NATIVE_TOOL_KEY, NativeTool("WebSearch"))
+        client = MagicMock()
+        client.converse = AsyncMock(return_value=response())
+
+        result = await create_bedrock_messages_handler(client=client)(
+            self._tool_config("web"), "hello", {"web": stub}
+        )
+
+        stub.assert_not_called()
+        assert "toolConfig" not in client.converse.await_args.kwargs
+        assert result["output"] == "hello"
+
+    @pytest.mark.parametrize("name", ["unknown", "constructor", "__class__"])
+    async def test_a_name_with_no_offered_entry_fails_closed(self, name: str) -> None:
+        client = MagicMock()
+        client.converse = AsyncMock(side_effect=[self._tool_use(name), response()])
+        allowed = MagicMock(return_value={"ok": True})
+
+        with pytest.raises(ValueError, match=name):
+            await create_bedrock_messages_handler(client=client)(
+                self._tool_config("allowed"), "hello", {"allowed": allowed}
+            )
+
+        allowed.assert_not_called()
+
+
+class TestToolResultSerialization:
+    """Tool results reach Converse as text through the shared serializer."""
+
+    @staticmethod
+    async def _tool_result_content(result_value: Any) -> list[dict[str, Any]]:
+        client = MagicMock()
+        client.converse = AsyncMock(
+            side_effect=[
+                TestToolAuthorization._tool_use("lookup"),
+                response(),
+            ]
+        )
+        config = TestToolAuthorization._tool_config("lookup")
+
+        # Content capture off: the span writer JSON-encodes results without a fallback, which
+        # is not the outbound path under test here.
+        await create_bedrock_messages_handler(client=client, capture_content=False)(
+            config, "hello", {"lookup": AsyncMock(return_value=result_value)}
+        )
+
+        second_messages = client.converse.await_args_list[1].kwargs["messages"]
+        return second_messages[-1]["content"][0]["toolResult"]["content"]
+
+    async def test_non_ascii_dict_result_is_text_json(self) -> None:
+        content = await self._tool_result_content({"temp": 72, "city": "Zürich"})
+        assert content == [{"text": '{"temp": 72, "city": "Zürich"}'}]
+
+    async def test_null_result_is_empty_text(self) -> None:
+        assert await self._tool_result_content(None) == [{"text": ""}]
+
+    async def test_cyclic_result_falls_back_to_a_safe_string(self) -> None:
+        cyclic: dict[str, Any] = {}
+        cyclic["self"] = cyclic
+        assert await self._tool_result_content(cyclic) == [{"text": "{'self': {...}}"}]
+
+
 class RecordedSpan:
     def __init__(self, name: str, context: Any = None) -> None:
         self.name = name

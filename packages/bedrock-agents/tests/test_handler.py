@@ -222,6 +222,58 @@ class TestToolConversion:
         assert result == {"value": "found"}
 
 
+class TestToolAuthorization:
+    """Only config-attached function tools become Strands tools."""
+
+    @staticmethod
+    def _config(*names: str) -> dict[str, Any]:
+        return {
+            **BASE_CONFIG,
+            "tools": {
+                name: {"description": name, "parameters": {"type": "object"}}
+                for name in names
+            },
+        }
+
+    async def test_native_tracking_stub_is_not_offered(self) -> None:
+        from launchdarkly_ai_server import NATIVE_TOOL_KEY, NativeTool
+
+        stub = MagicMock()
+        setattr(stub, NATIVE_TOOL_KEY, NativeTool("WebSearch"))
+        agent = MagicMock()
+        agent.invoke_async = AsyncMock(return_value=agent_result())
+
+        with (
+            patch("strands.models.BedrockModel"),
+            patch("strands.Agent", return_value=agent) as agent_cls,
+        ):
+            await create_bedrock_agents_handler()(
+                self._config("web"), "hello", {"web": stub}
+            )
+
+        assert agent_cls.call_args.kwargs["tools"] == []
+        stub.assert_not_called()
+
+    async def test_registered_but_unattached_tool_is_not_converted(self) -> None:
+        agent = MagicMock()
+        agent.invoke_async = AsyncMock(return_value=agent_result())
+        privileged = MagicMock()
+
+        with (
+            patch("strands.models.BedrockModel"),
+            patch("strands.Agent", return_value=agent) as agent_cls,
+        ):
+            await create_bedrock_agents_handler()(
+                self._config("safe"),
+                "hello",
+                {"safe": MagicMock(), "privileged": privileged},
+            )
+
+        names = [tool.tool_name for tool in agent_cls.call_args.kwargs["tools"]]
+        assert names == ["safe"]
+        privileged.assert_not_called()
+
+
 class TestClientEscapeHatch:
     async def test_preconstructed_boto3_client_is_installed_on_model(self) -> None:
         client = MagicMock(name="bedrock-runtime-client")

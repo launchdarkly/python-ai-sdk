@@ -25,6 +25,7 @@ from launchdarkly_ai_server import (
     _create_handler,
     end_span_once,
     end_unfinished_spans,
+    is_function_tool,
     parse_template,
     report_usage,
     set_input_content_attributes,
@@ -312,7 +313,7 @@ def _tools(cfg: AiConfigRep, handlers: dict[str, Any]) -> list[Any]:
     result = []
     for name, definition in (cfg.get("tools") or {}).items():
         handler = handlers.get(name)
-        if not callable(handler):
+        if not is_function_tool(handler, name):
             continue
         result.append(
             tool(

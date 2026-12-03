@@ -22,11 +22,13 @@ from launchdarkly_ai_server import (
     _create_handler,
     end_span_once,
     end_unfinished_spans,
+    is_function_tool,
     parse_template,
     report_usage,
     set_input_content_attributes,
     set_output_content_attributes,
     set_tool_call_content_attributes,
+    tool_result_string,
 )
 from launchdarkly_ai_server.lifecycle import effective_capture_content
 
@@ -158,10 +160,24 @@ def _build_prompt(
     return messages, system
 
 
-def _tools(cfg: AiConfigRep, handlers: dict[str, Any]) -> list[dict[str, Any]]:
+def _offered_handlers(
+    cfg: AiConfigRep, handlers: Mapping[str, Any]
+) -> dict[str, Callable[..., Any]]:
+    """The executables the active variation offers: config-attached, non-native callables."""
+    offered: dict[str, Callable[..., Any]] = {}
+    for name in cfg.get("tools") or {}:
+        handler = handlers.get(name)
+        if is_function_tool(handler, name):
+            offered[name] = handler
+    return offered
+
+
+def _tools(
+    cfg: AiConfigRep, offered: Mapping[str, Callable[..., Any]]
+) -> list[dict[str, Any]]:
     result = []
     for name, definition in (cfg.get("tools") or {}).items():
-        if not callable(handlers.get(name)):
+        if name not in offered:
             continue
         result.append(
             {
@@ -230,7 +246,7 @@ async def _invoke_method(client: Any, name: str, kwargs: dict[str, Any]) -> Any:
 
 async def _execute_tool(
     block: dict[str, Any],
-    handlers: dict[str, Any],
+    offered: Mapping[str, Callable[..., Any]],
     parent: Any,
     capture_content: bool,
     open_tool_spans: dict[str, Any] | None = None,
@@ -244,8 +260,8 @@ async def _execute_tool(
         open_tool_spans[call_id] = span
     try:
         set_tool_call_content_attributes(span, capture_content, arguments=arguments)
-        handler = handlers.get(name)
-        if not callable(handler):
+        handler = offered.get(name)
+        if handler is None:
             raise ValueError(f'No handler registered for tool "{name}"')
         result = handler(arguments)
         if inspect.isawaitable(result):
@@ -257,9 +273,7 @@ async def _execute_tool(
         return {
             "toolResult": {
                 "toolUseId": call_id,
-                "content": [{"json": result}]
-                if isinstance(result, (dict, list, int, float, bool)) or result is None
-                else [{"text": str(result)}],
+                "content": [{"text": tool_result_string(result)}],
             }
         }
     except asyncio.CancelledError:
@@ -364,7 +378,8 @@ async def _call(
     messages, system = _build_prompt(
         cfg, user_input, variables, history, output_format=True
     )
-    tools = _tools(cfg, handlers)
+    offered = _offered_handlers(cfg, handlers)
+    tools = _tools(cfg, offered)
     root = start_root_span(cfg, variables, capture_content=capture_content)
     open_root: Any = root
     parent = parent_context_of(root)
@@ -441,7 +456,7 @@ async def _call(
             results = [
                 await _execute_tool(
                     block,
-                    handlers,
+                    offered,
                     parent,
                     capture_content,
                     open_tool_spans,
@@ -498,7 +513,8 @@ async def _stream(
     messages, system = _build_prompt(
         cfg, user_input, variables, history, output_format=False
     )
-    tools = _tools(cfg, handlers)
+    offered = _offered_handlers(cfg, handlers)
+    tools = _tools(cfg, offered)
     root = start_root_span(cfg, variables, capture_content=capture_content)
     parent = parent_context_of(root)
     usage = _Usage()
@@ -621,7 +637,7 @@ async def _stream(
                     "content": [
                         await _execute_tool(
                             block,
-                            handlers,
+                            offered,
                             parent,
                             capture_content,
                             open_tool_spans,
