@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -442,6 +442,164 @@ def _recording() -> Any:
 
     recorder = SpanRecorder()
     return patch.object(spans_mod, "trace", recorder), recorder
+
+
+class TestBlankTextBlocks:
+    async def test_instructions_only_with_empty_input_sends_placeholder(self) -> None:
+        client = MagicMock()
+        client.converse = AsyncMock(return_value=response())
+
+        await create_bedrock_messages_handler(client=client)(BASE_CONFIG, "")
+
+        assert client.converse.await_args.kwargs["messages"] == [
+            {"role": "user", "content": [{"text": "."}]}
+        ]
+
+    async def test_whitespace_user_input_is_replaced(self) -> None:
+        client = MagicMock()
+        client.converse = AsyncMock(return_value=response())
+
+        await create_bedrock_messages_handler(client=client)(BASE_CONFIG, "   ")
+
+        messages = client.converse.await_args.kwargs["messages"]
+        assert messages[0]["content"] == [{"text": "."}]
+
+    async def test_blank_message_content_renders_as_placeholder(self) -> None:
+        client = MagicMock()
+        client.converse = AsyncMock(return_value=response())
+        config = {
+            **BASE_CONFIG,
+            "instructions": None,
+            "messages": [{"role": "user", "content": ""}],
+        }
+
+        await create_bedrock_messages_handler(client=client)(config, "")
+
+        assert client.converse.await_args.kwargs["messages"] == [
+            {"role": "user", "content": [{"text": "."}]}
+        ]
+
+    async def test_history_message_with_only_blank_blocks_sends_placeholder(
+        self,
+    ) -> None:
+        client = MagicMock()
+        client.converse = AsyncMock(return_value=response())
+        history = [{"role": "user", "content": [{"type": "text", "text": "  "}]}]
+
+        await create_bedrock_messages_handler(client=client)(
+            BASE_CONFIG, "hello", {}, {}, history
+        )
+
+        messages = client.converse.await_args.kwargs["messages"]
+        assert messages[0] == {"role": "user", "content": [{"text": "."}]}
+        assert messages[1] == {"role": "user", "content": [{"text": "hello"}]}
+
+    async def test_stream_instructions_only_with_empty_input_sends_placeholder(
+        self,
+    ) -> None:
+        async def events():
+            yield {"contentBlockDelta": {"delta": {"text": "hi"}}}
+
+        client = MagicMock()
+        client.converse_stream = AsyncMock(return_value={"stream": events()})
+        stream = await create_bedrock_messages_handler(client=client).stream(
+            BASE_CONFIG, ""
+        )
+
+        _events = [event async for event in stream]
+
+        assert client.converse_stream.await_args.kwargs["messages"] == [
+            {"role": "user", "content": [{"text": "."}]}
+        ]
+
+
+OUTPUT_FORMAT: dict[str, Any] = {
+    "type": "object",
+    "properties": {"name": {"type": "string"}},
+    "required": ["name"],
+}
+
+
+class TestStructuredOutput:
+    async def test_appends_schema_instruction_when_output_format_set(self) -> None:
+        client = MagicMock()
+        client.converse = AsyncMock(return_value=response())
+
+        await create_bedrock_messages_handler(client=client)(
+            {**BASE_CONFIG, "outputFormat": OUTPUT_FORMAT}, "hello"
+        )
+
+        system = client.converse.await_args.kwargs["system"][0]["text"]
+        assert system.startswith("Be concise.")
+        assert "Respond with valid JSON matching this schema" in system
+        assert '{"type":"object"' in system
+
+    async def test_sends_no_schema_instruction_when_output_format_absent(self) -> None:
+        client = MagicMock()
+        client.converse = AsyncMock(return_value=response())
+
+        await create_bedrock_messages_handler(client=client)(BASE_CONFIG, "hello")
+
+        system = client.converse.await_args.kwargs["system"][0]["text"]
+        assert "Respond with valid JSON" not in system
+        assert system == "Be concise."
+
+    async def test_stream_ignores_output_format(self) -> None:
+        async def events():
+            yield {"contentBlockDelta": {"delta": {"text": "hi"}}}
+
+        client = MagicMock()
+        client.converse_stream = AsyncMock(return_value={"stream": events()})
+        stream = await create_bedrock_messages_handler(client=client).stream(
+            {**BASE_CONFIG, "outputFormat": OUTPUT_FORMAT}, "hello"
+        )
+
+        _events = [event async for event in stream]
+
+        system = client.converse_stream.await_args.kwargs["system"][0]["text"]
+        assert "Respond with valid JSON" not in system
+        assert system == "Be concise."
+
+
+class TestHistory:
+    HISTORY: ClassVar[list[dict[str, Any]]] = [
+        {"role": "user", "content": "What is feature flagging?"},
+        {"role": "assistant", "content": "Feature flagging is a technique..."},
+    ]
+
+    async def test_history_spliced_between_config_messages_and_user_input(
+        self,
+    ) -> None:
+        client = MagicMock()
+        client.converse = AsyncMock(return_value=response())
+        config = {
+            **BASE_CONFIG,
+            "instructions": None,
+            "messages": [
+                {"role": "user", "content": "First"},
+                {"role": "assistant", "content": "Second"},
+            ],
+        }
+
+        await create_bedrock_messages_handler(client=client)(
+            config, "Third", {}, {}, self.HISTORY
+        )
+
+        messages = client.converse.await_args.kwargs["messages"]
+        assert [message["role"] for message in messages] == [
+            "user",
+            "assistant",
+            "user",
+            "assistant",
+            "user",
+        ]
+        assert [message["content"][0]["text"] for message in messages] == [
+            "First",
+            "Second",
+            "What is feature flagging?",
+            "Feature flagging is a technique...",
+            "Third",
+        ]
 
 
 class TestTelemetryContract:

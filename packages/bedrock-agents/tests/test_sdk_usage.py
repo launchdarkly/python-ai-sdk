@@ -1,4 +1,4 @@
-"""Tests for TESTING.md §3.27 — bedrock-agents."""
+"""Tests for the SDK usage contract — bedrock-agents."""
 
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch

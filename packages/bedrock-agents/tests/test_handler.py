@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -156,6 +156,70 @@ class TestStrandsConstruction:
         assert (
             model_cls.call_args.kwargs["model_id"] == "us.anthropic.claude-sonnet-4-5"
         )
+
+
+class TestToolConversion:
+    TOOL_CONFIG: ClassVar[dict[str, Any]] = {
+        **BASE_CONFIG,
+        "tools": {
+            "lookup": {
+                "name": "lookup",
+                "description": "Look up an item",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"id": {"type": "integer"}},
+                    "required": ["id"],
+                },
+            },
+            "missing": {
+                "name": "missing",
+                "description": "No handler registered",
+                "parameters": {"type": "object"},
+            },
+        },
+    }
+
+    async def test_converts_callable_tools_and_filters_missing_handlers(self) -> None:
+        agent = MagicMock()
+        agent.invoke_async = AsyncMock(return_value=agent_result())
+
+        with (
+            patch("strands.models.BedrockModel"),
+            patch("strands.Agent", return_value=agent) as agent_cls,
+        ):
+            await create_bedrock_agents_handler()(
+                self.TOOL_CONFIG, "hello", {"lookup": AsyncMock()}
+            )
+
+        tools = agent_cls.call_args.kwargs["tools"]
+        assert [tool.tool_name for tool in tools] == ["lookup"]
+        assert tools[0].tool_spec == {
+            "name": "lookup",
+            "description": "Look up an item",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}},
+                "required": ["id"],
+            },
+        }
+
+    async def test_tool_execution_invokes_handler_and_unwraps_awaitable(self) -> None:
+        agent = MagicMock()
+        agent.invoke_async = AsyncMock(return_value=agent_result())
+        lookup = AsyncMock(return_value={"value": "found"})
+
+        with (
+            patch("strands.models.BedrockModel"),
+            patch("strands.Agent", return_value=agent) as agent_cls,
+        ):
+            await create_bedrock_agents_handler()(
+                self.TOOL_CONFIG, "hello", {"lookup": lookup}
+            )
+
+        result = await agent_cls.call_args.kwargs["tools"][0](id=42)
+
+        lookup.assert_awaited_once_with({"id": 42})
+        assert result == {"value": "found"}
 
 
 class TestClientEscapeHatch:
