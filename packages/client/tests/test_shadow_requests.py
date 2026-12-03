@@ -15,6 +15,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from opentelemetry import context as otel_context
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 import launchdarkly_ai_server
 import launchdarkly_ai_server.client as client_module
@@ -183,6 +186,41 @@ class _Recorder:
         yield {"type": "done", "usage": {"input_tokens": 3, "output_tokens": 2}}
 
 
+_span_exporter = InMemorySpanExporter()
+_span_provider = TracerProvider()
+_span_provider.add_span_processor(SimpleSpanProcessor(_span_exporter))
+
+
+class _SpanRecorder(_Recorder):
+    """A recorder that opens a real root span the way a provider handler does, and
+    writes the LaunchDarkly attributes on it from the variables the core passed."""
+
+    async def _fn(
+        self,
+        cfg: Any,
+        user_input: Any,
+        tool_handlers: Any,
+        variables: Any,
+        history: Any = None,
+    ) -> dict[str, Any]:
+        tracer = _span_provider.get_tracer("test")
+        with tracer.start_as_current_span("invoke_agent") as span:
+            set_ld_span_attributes(span, variables)
+            return await super()._fn(cfg, user_input, tool_handlers, variables, history)
+
+
+def _root_spans() -> tuple[ReadableSpan, ReadableSpan]:
+    """The served and shadow root spans, told apart by the shadow marker."""
+    spans = _span_exporter.get_finished_spans()
+    assert len(spans) == 2, spans
+    served = [
+        s for s in spans if not (s.attributes or {}).get("launchdarkly.is_shadow")
+    ]
+    shadow = [s for s in spans if (s.attributes or {}).get("launchdarkly.is_shadow")]
+    assert len(served) == 1 and len(shadow) == 1, spans
+    return served[0], shadow[0]
+
+
 def _events(client: MagicMock) -> list[tuple[str, dict[str, Any]]]:
     return [
         (c[0][0], c[0][2])
@@ -231,11 +269,12 @@ async def _invoke(
     *,
     user_input: str = "hi",
     history: list[dict[str, Any]] | None = None,
+    a: _Recorder | None = None,
     b: _Recorder | None = None,
     **shadow_args: Any,
 ) -> tuple[Any, _Recorder, _Recorder]:
     _use(client)
-    a = _Recorder("TestProvider", "real answer")
+    a = a or _Recorder("TestProvider", "real answer")
     b = b or _Recorder("ShadowProvider", "shadow answer")
     response = await shadow_config(
         key="flag", handler=[a.handler, b.handler], **shadow_args
@@ -973,36 +1012,33 @@ class TestEvents:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("LD_ENVIRONMENT_ID", "env-123")
-        _, a, b = await _invoke(_make_client(_variation_a()))
-        primary_span, shadow_span = MagicMock(), MagicMock()
-        set_ld_span_attributes(primary_span, a.calls[0]["variables"])
-        set_ld_span_attributes(shadow_span, b.calls[0]["variables"])
-        primary_span.set_attribute.assert_any_call(
-            "launchdarkly.environment.id", "env-123"
+        _span_exporter.clear()
+        await _invoke(
+            _make_client(_variation_a()),
+            a=_SpanRecorder("TestProvider", "real answer"),
+            b=_SpanRecorder("ShadowProvider", "shadow answer"),
         )
-        (event,) = [
-            c[0][1]
-            for c in primary_span.add_event.call_args_list
-            if c[0][0] == "feature_flag"
-        ]
-        assert event["feature_flag.set.id"] == "env-123"
-        shadow_span.set_attribute.assert_any_call(
-            "launchdarkly.environment.id", "env-123"
-        )
-        shadow_span.add_event.assert_not_called()
+        served, shadow = _root_spans()
+        assert (served.attributes or {})["launchdarkly.environment.id"] == "env-123"
+        (event,) = [e for e in served.events if e.name == "feature_flag"]
+        assert (event.attributes or {})["feature_flag.set.id"] == "env-123"
+        assert (shadow.attributes or {})["launchdarkly.environment.id"] == "env-123"
+        assert [e.name for e in shadow.events if e.name == "feature_flag"] == []
 
     async def test_unknown_environment_id_is_omitted_on_both_roots(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.delenv("LD_ENVIRONMENT_ID", raising=False)
-        _, a, b = await _invoke(_make_client(_variation_a()))
-        for recorder in (a, b):
-            span = MagicMock()
-            set_ld_span_attributes(span, recorder.calls[0]["variables"])
-            names = [c[0][0] for c in span.set_attribute.call_args_list]
-            assert "launchdarkly.environment.id" not in names
-            for c in span.add_event.call_args_list:
-                assert "feature_flag.set.id" not in c[0][1]
+        _span_exporter.clear()
+        await _invoke(
+            _make_client(_variation_a()),
+            a=_SpanRecorder("TestProvider", "real answer"),
+            b=_SpanRecorder("ShadowProvider", "shadow answer"),
+        )
+        for span in _root_spans():
+            assert "launchdarkly.environment.id" not in (span.attributes or {})
+            for e in span.events:
+                assert "feature_flag.set.id" not in (e.attributes or {})
 
     async def test_template_variables_cannot_set_span_attributes(
         self, mock_span: MagicMock
