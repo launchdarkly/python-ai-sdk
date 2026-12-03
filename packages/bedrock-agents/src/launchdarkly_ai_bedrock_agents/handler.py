@@ -296,6 +296,16 @@ def _prompt(
     return messages
 
 
+def _tool_executor(handler: Any) -> Any:
+    # A closure rather than a bound default arg: Strands builds the tool's Pydantic model from
+    # the wrapper's signature, which rejects private parameter names like ``_handler``.
+    async def execute(**kwargs: Any) -> Any:
+        value = handler(kwargs)
+        return await value if inspect.isawaitable(value) else value
+
+    return execute
+
+
 def _tools(cfg: AiConfigRep, handlers: dict[str, Any]) -> list[Any]:
     from strands import tool
 
@@ -304,17 +314,12 @@ def _tools(cfg: AiConfigRep, handlers: dict[str, Any]) -> list[Any]:
         handler = handlers.get(name)
         if not callable(handler):
             continue
-
-        async def execute(_handler: Any = handler, **kwargs: Any) -> Any:
-            value = _handler(kwargs)
-            return await value if inspect.isawaitable(value) else value
-
         result.append(
             tool(
                 name=name,
                 description=definition.get("description", ""),
                 inputSchema=definition.get("parameters") or {},
-            )(execute)
+            )(_tool_executor(handler))
         )
     return result
 
