@@ -62,6 +62,8 @@ ignore = [
 known-first-party = [
   "launchdarkly_ai_python",
   "launchdarkly_ai_server",
+  "launchdarkly_ai_bedrock_agents",
+  "launchdarkly_ai_bedrock_messages",
   "launchdarkly_ai_claude_agents",
   "launchdarkly_ai_claude_messages",
   "launchdarkly_ai_langchain_agents",
