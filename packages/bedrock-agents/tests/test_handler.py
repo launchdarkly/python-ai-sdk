@@ -221,6 +221,29 @@ class TestToolConversion:
         lookup.assert_awaited_once_with({"id": 42})
         assert result == '{"value": "found"}'
 
+    async def test_a_non_identifier_parameter_name_fails_conversion(self) -> None:
+        config = {
+            **BASE_CONFIG,
+            "tools": {
+                "lookup": {
+                    "name": "lookup",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"bad-name": {"type": "string"}},
+                    },
+                }
+            },
+        }
+
+        with (
+            patch("strands.models.BedrockModel"),
+            patch("strands.Agent"),
+            pytest.raises(ValueError, match="not a valid parameter name"),
+        ):
+            await create_bedrock_agents_handler()(
+                config, "hello", {"lookup": lambda args: "ok"}
+            )
+
 
 class _ScriptedBedrockClient:
     """A boto3 bedrock-runtime stand-in: each ConverseStream call returns the next turn."""
@@ -330,6 +353,31 @@ class TestModelDrivenToolCall:
         )
 
         assert seen == [{"id": 42}]
+
+    async def test_an_underscore_prefixed_parameter_reaches_the_handler(self) -> None:
+        config = {
+            **BASE_CONFIG,
+            "tools": {
+                "lookup": {
+                    "name": "lookup",
+                    "description": "Look up an item",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"_id": {"type": "string"}},
+                        "required": ["_id"],
+                    },
+                }
+            },
+        }
+        client = _ScriptedBedrockClient(
+            tool_use_turn("tool-1", "lookup", '{"_id": "abc"}'), text_turn("found")
+        )
+        seen: list[Any] = []
+        await create_bedrock_agents_handler(client=client)(
+            config, "find abc", {"lookup": lambda args: seen.append(args) or "ok"}
+        )
+
+        assert seen == [{"_id": "abc"}]
 
     async def test_a_tool_that_declares_no_parameters_runs(self) -> None:
         config = {

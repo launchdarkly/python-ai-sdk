@@ -7,6 +7,7 @@ import base64
 import enum
 import inspect
 import json
+import keyword
 import os
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -314,39 +315,70 @@ class _Omitted(enum.Enum):
 _OMITTED = _Omitted.VALUE
 
 
-def _tool_signature(parameters: Any) -> inspect.Signature:
+#: Property names Strands excludes from its validation model as framework-injected parameters.
+#: They stay out of it here too rather than being renamed.
+_STRANDS_SPECIAL_PARAMETERS = frozenset({"agent", "self", "cls"})
+
+
+def _tool_signature(parameters: Any) -> tuple[inspect.Signature, dict[str, str]]:
     """A signature naming the config's declared tool parameters.
 
     Strands derives the tool's Pydantic validation model from the wrapper's signature, while the
     wire ``inputSchema`` is the config's own. A ``**kwargs`` wrapper validates as one required
     field named ``kwargs`` and so rejects every real model-driven call; mirroring the declared
     properties makes the validation model and the advertised schema agree.
+
+    Pydantic rejects some valid identifiers as field names (``_id``, and names shadowing
+    ``BaseModel`` members), so every declared name becomes a synthetic field aliased back to it.
+    The returned map restores the declared names before the handler is called.
     """
     schema = parameters if isinstance(parameters, dict) else {}
     required = set(schema.get("required") or ())
-    return inspect.Signature(
-        [
+    names = list(schema.get("properties") or {})
+    fields: list[inspect.Parameter] = []
+    restored: dict[str, str] = {}
+    taken = set(names)
+    for index, name in enumerate(names):
+        if not name.isidentifier() or keyword.iskeyword(name):
+            raise ValueError(f"'{name}' is not a valid parameter name")
+        default: Any
+        if name in _STRANDS_SPECIAL_PARAMETERS:
+            field_name = name
+            default = inspect.Parameter.empty if name in required else _OMITTED
+        else:
+            field_name = f"ld_parameter_{index}"
+            while field_name in taken:
+                field_name += "_"
+            taken.add(field_name)
+            restored[field_name] = name
+            default = Field(default=... if name in required else _OMITTED, alias=name)
+        fields.append(
             inspect.Parameter(
-                name,
+                field_name,
                 inspect.Parameter.KEYWORD_ONLY,
-                default=inspect.Parameter.empty if name in required else _OMITTED,
+                default=default,
                 annotation=Any,
             )
-            for name in schema.get("properties") or {}
-        ]
-    )
+        )
+    return inspect.Signature(fields), restored
 
 
 def _tool_executor(handler: Any, parameters: Any) -> Any:
     # A closure rather than a bound default arg: Strands builds the tool's Pydantic model from
     # the wrapper's signature, which rejects private parameter names like ``_handler``.
+    signature, restored = _tool_signature(parameters)
+
     async def execute(**kwargs: Any) -> str:
-        args = {key: value for key, value in kwargs.items() if value is not _OMITTED}
+        args = {
+            restored.get(key, key): value
+            for key, value in kwargs.items()
+            if value is not _OMITTED
+        }
         value = handler(args)
         value = await value if inspect.isawaitable(value) else value
         return tool_result_string(value)
 
-    execute.__signature__ = _tool_signature(parameters)  # type: ignore[attr-defined]
+    execute.__signature__ = signature  # type: ignore[attr-defined]
     return execute
 
 
