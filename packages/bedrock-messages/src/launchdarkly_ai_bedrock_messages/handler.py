@@ -52,17 +52,29 @@ _MAX_STEPS = 10
 _BEARER_ENV_LOCK = asyncio.Lock()
 
 
+#: Converse rejects blank text blocks, "" and whitespace alike, so a turn left with no content
+#: carries this placeholder: the provider's default for an empty user input.
+_EMPTY_TEXT = "."
+
+
+def _text_block(text: Any) -> dict[str, Any]:
+    value = str(text)
+    return {"text": value if value.strip() else _EMPTY_TEXT}
+
+
 def _content_blocks(content: Any) -> list[dict[str, Any]]:
     if isinstance(content, str):
-        return [{"text": content}]
+        return [_text_block(content)]
     if not isinstance(content, list):
-        return [{"text": str(content or "")}]
+        return [_text_block(content or "")]
     result: list[dict[str, Any]] = []
     for block in content:
         if not isinstance(block, dict):
             continue
         if block.get("type") == "text":
-            result.append({"text": str(block.get("text", ""))})
+            text = str(block.get("text", ""))
+            if text.strip():
+                result.append({"text": text})
         elif block.get("type") == "image":
             source = block.get("source") or {}
             media_type = str(source.get("media_type", "image/png"))
@@ -91,7 +103,7 @@ def _content_blocks(content: Any) -> list[dict[str, Any]]:
                 raise ValueError(
                     "Bedrock Converse does not accept remote image URLs; use base64 or s3"
                 )
-    return result
+    return result or [_text_block("")]
 
 
 def _build_prompt(
@@ -117,11 +129,9 @@ def _build_prompt(
                 {
                     "role": message["role"],
                     "content": [
-                        {
-                            "text": parse_template(
-                                str(message.get("content", "")), variables
-                            )
-                        }
+                        _text_block(
+                            parse_template(str(message.get("content", "")), variables)
+                        )
                     ],
                 }
             )
@@ -138,7 +148,7 @@ def _build_prompt(
             )
 
     if user_input or not messages or messages[-1]["role"] != "user":
-        messages.append({"role": "user", "content": [{"text": user_input or ""}]})
+        messages.append({"role": "user", "content": [_text_block(user_input or "")]})
 
     if output_format and cfg.get("outputFormat"):
         instruction = "Respond with valid JSON matching this schema:\n" + json.dumps(
