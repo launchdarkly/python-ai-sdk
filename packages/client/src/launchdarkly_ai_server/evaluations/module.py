@@ -23,6 +23,13 @@ from .api import (
     urllib_transport,
 )
 from .criteria import Criterion, Judge
+from .github import (
+    detect_github_context,
+    is_commit_sha,
+    is_pull_request_number,
+    is_repository,
+    resolve_github_context,
+)
 from .runner import (
     EvalHandler,
     EvaluationsRunner,
@@ -42,6 +49,7 @@ from .types import (
     EvalVerdict,
     GenerationConfig,
     GenerationOverrides,
+    GitHubContext,
     InlineDatasetRow,
     RunSummary,
 )
@@ -280,6 +288,7 @@ class EvaluationsModule:
         concurrency: int = 10,
         poll_interval_seconds: float | None = None,
         poll_timeout_seconds: float | None = None,
+        github: GitHubContext | Literal[False] | None = None,
     ) -> EvalRunResult: ...
 
     @overload
@@ -297,6 +306,7 @@ class EvaluationsModule:
         concurrency: int = 10,
         poll_interval_seconds: float | None = None,
         poll_timeout_seconds: float | None = None,
+        github: GitHubContext | Literal[False] | None = None,
     ) -> EvalRunResult: ...
 
     async def run(
@@ -313,6 +323,7 @@ class EvaluationsModule:
         concurrency: int = 10,
         poll_interval_seconds: float | None = None,
         poll_timeout_seconds: float | None = None,
+        github: GitHubContext | Literal[False] | None = None,
     ) -> EvalRunResult:
         """
         Create and run an evaluation in the caller's process.
@@ -366,6 +377,17 @@ class EvaluationsModule:
         implementation; pass ``tools`` to replace the set. When ``criteria`` is
         omitted the variation's attached judges run; pass ``criteria`` (even
         ``[]``) to replace them.
+
+        ``github`` links the run to the GitHub repository, commit and pull
+        request it came from. In GitHub Actions these are detected from
+        ``GITHUB_REPOSITORY``, ``GITHUB_SHA``, and ``GITHUB_REF`` or the event
+        payload; a field set here overrides the detected value, and outside
+        GitHub Actions only the fields set here are sent. A run with any of
+        them is recorded with source ``github``. Pass ``False`` to turn
+        detection off and record an ordinary API run. ``repository`` is
+        ``owner/name``, ``commit_sha`` a lowercase hex SHA of 7 to 64
+        characters, and ``pull_request_number`` an integer from 1 to
+        2147483647; they are checked before any network I/O.
         """
         if poll_interval_seconds is None:
             poll_interval_seconds = SUMMARY_POLL_INTERVAL_SECONDS
@@ -382,6 +404,7 @@ class EvaluationsModule:
         self._validate_config_source(generation=generation, ai_config=ai_config)
         run_tools = list(tools or [])
         validate_tools(run_tools, self._project_key)
+        self._validate_github(github)
         run_tool_handlers = tool_handlers(run_tools)
         pinned_tool_versions: dict[str, int] = {}
         config_label = ""
@@ -472,11 +495,15 @@ class EvaluationsModule:
             run_tools,
             run_criteria,
         )
+        run_github = resolve_github_context(
+            github, None if github is False else detect_github_context()
+        )
         evaluation_run = await asyncio.to_thread(
             self._runner._create_evaluation_run,
             self._project_key,
             evaluation.id,
             dataset_ref.id,
+            run_github,
         )
         if not isinstance(dataset, str):
             # Must finish before any event is tracked: the run starts with a
@@ -885,6 +912,34 @@ class EvaluationsModule:
                 raise EvaluationsError(f"{name} must be a number")
             if seconds < 0:
                 raise EvaluationsError(f"{name} must not be negative")
+
+    @staticmethod
+    def _validate_github(github: object) -> None:
+        """Check the ``github`` run option: ``None``, ``False``, or a mapping
+        whose set fields LaunchDarkly accepts."""
+        if github is None or github is False:
+            return
+        if not isinstance(github, Mapping):
+            raise EvaluationsError("github must be a mapping or False")
+        repository = github.get("repository")
+        if repository is not None and not is_repository(repository):
+            raise EvaluationsError(
+                f"github['repository'] must be owner/name, got {repository!r}"
+            )
+        commit_sha = github.get("commit_sha")
+        if commit_sha is not None and not is_commit_sha(commit_sha):
+            raise EvaluationsError(
+                "github['commit_sha'] must be a lowercase hex SHA of 7 to 64 "
+                f"characters, got {commit_sha!r}"
+            )
+        pull_request_number = github.get("pull_request_number")
+        if pull_request_number is not None and not is_pull_request_number(
+            pull_request_number
+        ):
+            raise EvaluationsError(
+                "github['pull_request_number'] must be an integer from 1 to "
+                f"2147483647, got {pull_request_number!r}"
+            )
 
     async def _cancel_run_after_failed_upload(
         self, project_key: str, evaluation_id: str, run_id: str
