@@ -222,6 +222,131 @@ class TestToolConversion:
         assert result == '{"value": "found"}'
 
 
+class _ScriptedBedrockClient:
+    """A boto3 bedrock-runtime stand-in: each ConverseStream call returns the next turn."""
+
+    def __init__(self, *turns: list[dict[str, Any]]) -> None:
+        self._turns = list(turns)
+        self.requests: list[dict[str, Any]] = []
+
+    def converse_stream(self, **request: Any) -> dict[str, Any]:
+        self.requests.append(request)
+        return {"stream": self._turns.pop(0)}
+
+
+def tool_use_turn(tool_use_id: str, name: str, input_json: str) -> list[dict[str, Any]]:
+    return [
+        {"messageStart": {"role": "assistant"}},
+        {
+            "contentBlockStart": {
+                "start": {"toolUse": {"toolUseId": tool_use_id, "name": name}}
+            }
+        },
+        {"contentBlockDelta": {"delta": {"toolUse": {"input": input_json}}}},
+        {"contentBlockStop": {}},
+        {"messageStop": {"stopReason": "tool_use"}},
+        {
+            "metadata": {
+                "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}
+            }
+        },
+    ]
+
+
+def text_turn(text: str) -> list[dict[str, Any]]:
+    return [
+        {"messageStart": {"role": "assistant"}},
+        {"contentBlockDelta": {"delta": {"text": text}}},
+        {"contentBlockStop": {}},
+        {"messageStop": {"stopReason": "end_turn"}},
+        {
+            "metadata": {
+                "usage": {"inputTokens": 12, "outputTokens": 3, "totalTokens": 15}
+            }
+        },
+    ]
+
+
+class TestModelDrivenToolCall:
+    """A model-driven call must pass Strands' input validation and reach the handler.
+
+    Strands builds its validation model from the wrapper's signature, so a real ``Agent`` loop is
+    the only faithful check: calling the converted tool directly skips ``validate_input``.
+    """
+
+    CONFIG: ClassVar[dict[str, Any]] = {
+        **BASE_CONFIG,
+        "tools": {
+            "lookup": {
+                "name": "lookup",
+                "description": "Look up an item",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "integer"},
+                        "note": {"type": "string"},
+                    },
+                    "required": ["id"],
+                },
+            }
+        },
+    }
+
+    async def test_a_model_tool_call_reaches_the_handler_and_returns_its_result(
+        self,
+    ) -> None:
+        client = _ScriptedBedrockClient(
+            tool_use_turn("tool-1", "lookup", '{"id": 42, "note": "x"}'),
+            text_turn("found"),
+        )
+        seen: list[Any] = []
+        result = await create_bedrock_agents_handler(client=client)(
+            self.CONFIG,
+            "find 42",
+            {"lookup": lambda args: seen.append(args) or {"value": 42}},
+        )
+
+        assert seen == [{"id": 42, "note": "x"}]
+        assert result["output"] == "found"
+        spec = client.requests[0]["toolConfig"]["tools"][0]["toolSpec"]
+        assert spec["name"] == "lookup"
+        assert spec["inputSchema"]["json"]["required"] == ["id"]
+        tool_result = client.requests[1]["messages"][-1]["content"][0]["toolResult"]
+        assert tool_result["status"] == "success"
+        assert tool_result["content"] == [{"text": '{"value": 42}'}]
+
+    async def test_an_omitted_optional_parameter_is_not_passed_to_the_handler(
+        self,
+    ) -> None:
+        client = _ScriptedBedrockClient(
+            tool_use_turn("tool-1", "lookup", '{"id": 42}'),
+            text_turn("found"),
+        )
+        seen: list[Any] = []
+        await create_bedrock_agents_handler(client=client)(
+            self.CONFIG,
+            "find 42",
+            {"lookup": lambda args: seen.append(args) or "ok"},
+        )
+
+        assert seen == [{"id": 42}]
+
+    async def test_a_tool_that_declares_no_parameters_runs(self) -> None:
+        config = {
+            **BASE_CONFIG,
+            "tools": {"now": {"name": "now", "parameters": {"type": "object"}}},
+        }
+        client = _ScriptedBedrockClient(
+            tool_use_turn("tool-1", "now", "{}"), text_turn("done")
+        )
+        seen: list[Any] = []
+        await create_bedrock_agents_handler(client=client)(
+            config, "what time is it", {"now": lambda args: seen.append(args) or "noon"}
+        )
+
+        assert seen == [{}]
+
+
 class TestToolResultSerialization:
     """Tool values reach Strands as text through the shared serializer."""
 

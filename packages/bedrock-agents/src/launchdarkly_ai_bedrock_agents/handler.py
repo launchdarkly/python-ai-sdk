@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import enum
 import inspect
 import json
 import os
@@ -298,14 +299,54 @@ def _prompt(
     return messages
 
 
-def _tool_executor(handler: Any) -> Any:
+class _Omitted(enum.Enum):
+    """Default for a declared-but-optional parameter the model left out.
+
+    ``**kwargs`` cannot express optionality and a required field would reject a call that
+    legitimately omits the argument. The wrapper drops this member again before invoking the
+    handler, so it sees only the arguments the model actually sent. An enum rather than
+    ``object()`` because Pydantic serialises it when building the discarded tool schema.
+    """
+
+    VALUE = "__launchdarkly_omitted__"
+
+
+_OMITTED = _Omitted.VALUE
+
+
+def _tool_signature(parameters: Any) -> inspect.Signature:
+    """A signature naming the config's declared tool parameters.
+
+    Strands derives the tool's Pydantic validation model from the wrapper's signature, while the
+    wire ``inputSchema`` is the config's own. A ``**kwargs`` wrapper validates as one required
+    field named ``kwargs`` and so rejects every real model-driven call; mirroring the declared
+    properties makes the validation model and the advertised schema agree.
+    """
+    schema = parameters if isinstance(parameters, dict) else {}
+    required = set(schema.get("required") or ())
+    return inspect.Signature(
+        [
+            inspect.Parameter(
+                name,
+                inspect.Parameter.KEYWORD_ONLY,
+                default=inspect.Parameter.empty if name in required else _OMITTED,
+                annotation=Any,
+            )
+            for name in schema.get("properties") or {}
+        ]
+    )
+
+
+def _tool_executor(handler: Any, parameters: Any) -> Any:
     # A closure rather than a bound default arg: Strands builds the tool's Pydantic model from
     # the wrapper's signature, which rejects private parameter names like ``_handler``.
     async def execute(**kwargs: Any) -> str:
-        value = handler(kwargs)
+        args = {key: value for key, value in kwargs.items() if value is not _OMITTED}
+        value = handler(args)
         value = await value if inspect.isawaitable(value) else value
         return tool_result_string(value)
 
+    execute.__signature__ = _tool_signature(parameters)  # type: ignore[attr-defined]
     return execute
 
 
@@ -323,7 +364,9 @@ def _tools(cfg: AiConfigRep, handlers: dict[str, Any]) -> list[Any]:
         }
         if definition.get("description"):
             options["description"] = definition["description"]
-        result.append(tool(**options)(_tool_executor(handler)))
+        result.append(
+            tool(**options)(_tool_executor(handler, definition.get("parameters")))
+        )
     return result
 
 
