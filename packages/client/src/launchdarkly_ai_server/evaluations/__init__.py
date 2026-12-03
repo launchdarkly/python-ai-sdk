@@ -17,6 +17,7 @@ from .types import (
     GenerationConfig,
     GenerationMode,
     GenerationOverrides,
+    GitHubContext,
     RunSummary,
     Usage,
 )
@@ -35,6 +36,7 @@ __all__ = [
     "GenerationConfig",
     "GenerationMode",
     "GenerationOverrides",
+    "GitHubContext",
     "Judge",
     "LDApiError",
     "RunSummary",
