@@ -219,7 +219,43 @@ class TestToolConversion:
         result = await agent_cls.call_args.kwargs["tools"][0](id=42)
 
         lookup.assert_awaited_once_with({"id": 42})
-        assert result == {"value": "found"}
+        assert result == '{"value": "found"}'
+
+
+class TestToolResultSerialization:
+    """Tool values reach Strands as text through the shared serializer."""
+
+    @staticmethod
+    async def _tool_result(result_value: Any) -> Any:
+        agent = MagicMock()
+        agent.invoke_async = AsyncMock(return_value=agent_result())
+        config = {
+            **BASE_CONFIG,
+            "tools": {"lookup": {"description": "Look up", "parameters": {}}},
+        }
+
+        with (
+            patch("strands.models.BedrockModel"),
+            patch("strands.Agent", return_value=agent) as agent_cls,
+        ):
+            await create_bedrock_agents_handler()(
+                config, "hello", {"lookup": AsyncMock(return_value=result_value)}
+            )
+
+        return await agent_cls.call_args.kwargs["tools"][0]()
+
+    async def test_non_ascii_dict_result_is_text_json(self) -> None:
+        assert await self._tool_result({"temp": 72, "city": "Zürich"}) == (
+            '{"temp": 72, "city": "Zürich"}'
+        )
+
+    async def test_null_result_is_empty_text(self) -> None:
+        assert await self._tool_result(None) == ""
+
+    async def test_cyclic_result_falls_back_to_a_safe_string(self) -> None:
+        cyclic: dict[str, Any] = {}
+        cyclic["self"] = cyclic
+        assert await self._tool_result(cyclic) == "{'self': {...}}"
 
 
 class TestToolAuthorization:

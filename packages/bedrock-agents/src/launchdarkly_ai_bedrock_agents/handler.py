@@ -32,6 +32,7 @@ from launchdarkly_ai_server import (
     set_output_content_attributes,
     set_tool_call_content_attributes,
     text_message,
+    tool_result_string,
 )
 from launchdarkly_ai_server.lifecycle import effective_capture_content
 
@@ -300,9 +301,10 @@ def _prompt(
 def _tool_executor(handler: Any) -> Any:
     # A closure rather than a bound default arg: Strands builds the tool's Pydantic model from
     # the wrapper's signature, which rejects private parameter names like ``_handler``.
-    async def execute(**kwargs: Any) -> Any:
+    async def execute(**kwargs: Any) -> str:
         value = handler(kwargs)
-        return await value if inspect.isawaitable(value) else value
+        value = await value if inspect.isawaitable(value) else value
+        return tool_result_string(value)
 
     return execute
 
