@@ -12,5 +12,7 @@
   "packages/vercel-agents": "1.0.2",
   "packages/litellm-messages": "1.1.1",
   "packages/litellm-agents": "1.0.2",
+  "packages/bedrock-agents": "0.0.1",
+  "packages/bedrock-messages": "0.0.1",
   "packages/typesafe": "1.0.0"
 }
