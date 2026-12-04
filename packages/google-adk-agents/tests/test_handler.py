@@ -170,7 +170,10 @@ class TestFactory:
         assert handler.capture_content is True
 
     def test_capture_content_can_be_overridden(self) -> None:
-        assert create_google_adk_agents_handler(capture_content=True).capture_content is True
+        assert (
+            create_google_adk_agents_handler(capture_content=True).capture_content
+            is True
+        )
         assert (
             create_google_adk_agents_handler(capture_content=False).capture_content
             is False
