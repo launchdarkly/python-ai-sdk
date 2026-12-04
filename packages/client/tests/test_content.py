@@ -59,6 +59,12 @@ class TestToSemconvFinishReason:
         assert to_semconv_finish_reason("content_filter") == "content_filter"
         assert to_semconv_finish_reason("function_call") == "tool_calls"
 
+    def test_maps_gemini_filter_reasons(self) -> None:
+        assert to_semconv_finish_reason("SAFETY") == "content_filter"
+        assert to_semconv_finish_reason("recitation") == "content_filter"
+        assert to_semconv_finish_reason("PROHIBITED_CONTENT") == "content_filter"
+        assert to_semconv_finish_reason("spii") == "content_filter"
+
     def test_compares_lower_cased(self) -> None:
         assert to_semconv_finish_reason("END_TURN") == "stop"
         assert to_semconv_finish_reason("Max_Tokens") == "length"
