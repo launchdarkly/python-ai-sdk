@@ -6763,6 +6763,10 @@ class TestRunCreateBodyFromGitHubActions:
             ("acme/app", r"github must be a mapping or False"),
             (True, r"github must be a mapping or False"),
             ({"repository": "not a repo"}, r"github\['repository'\]"),
+            (
+                {"repository": "a" * 100 + "/" + "b" * 100},
+                r"github\['repository'\]",
+            ),
             ({"commit_sha": "ABC1234"}, r"github\['commit_sha'\]"),
             ({"pull_request_number": 0}, r"github\['pull_request_number'\]"),
             ({"pull_request_number": 1.5}, r"github\['pull_request_number'\]"),
