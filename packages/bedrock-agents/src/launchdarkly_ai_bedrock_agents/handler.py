@@ -218,17 +218,29 @@ def _structured_output_model(cfg: AiConfigRep) -> type[BaseModel] | None:
         return None
 
 
+#: Strands passes text blocks through unfiltered and Converse rejects blank ones, so a turn
+#: left with no text carries this placeholder: the provider's default for an empty user input.
+_EMPTY_TEXT = "."
+
+
+def _text_block(text: Any) -> dict[str, str]:
+    value = str(text)
+    return {"text": value if value.strip() else _EMPTY_TEXT}
+
+
 def _native_content(content: Any) -> list[dict[str, Any]]:
     if isinstance(content, str):
-        return [{"text": content}]
+        return [_text_block(content)]
     if not isinstance(content, list):
-        return [{"text": str(content or "")}]
+        return [_text_block(content or "")]
     result: list[dict[str, Any]] = []
     for block in content:
         if not isinstance(block, dict):
             continue
         if block.get("type") == "text":
-            result.append({"text": str(block.get("text", ""))})
+            text = str(block.get("text", ""))
+            if text.strip():
+                result.append({"text": text})
         elif block.get("type") == "image":
             source = block.get("source") or {}
             image_format = (
@@ -260,7 +272,7 @@ def _native_content(content: Any) -> list[dict[str, Any]]:
                 raise ValueError(
                     "Bedrock does not accept remote image URLs; use base64 or s3"
                 )
-    return result
+    return result or [_text_block("")]
 
 
 def _prompt(
@@ -277,11 +289,11 @@ def _prompt(
                     {
                         "role": message["role"],
                         "content": [
-                            {
-                                "text": parse_template(
+                            _text_block(
+                                parse_template(
                                     str(message.get("content", "")), variables
                                 )
-                            }
+                            )
                         ],
                     }
                 )
@@ -294,9 +306,13 @@ def _prompt(
                 }
             )
     if not messages:
-        return user_input or ""
-    if user_input or messages[-1]["role"] != "user":
-        messages.append({"role": "user", "content": [{"text": user_input or ""}]})
+        return _text_block(user_input or "")["text"]
+    # Some Bedrock models reject adjacent user turns, so a non-empty input following a user
+    # turn joins that turn as another text block rather than starting a new one.
+    if user_input and messages[-1]["role"] == "user":
+        messages[-1]["content"].append(_text_block(user_input))
+    elif user_input or messages[-1]["role"] != "user":
+        messages.append({"role": "user", "content": [_text_block(user_input or "")]})
     return messages
 
 

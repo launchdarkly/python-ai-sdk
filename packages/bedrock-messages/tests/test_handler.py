@@ -696,8 +696,9 @@ class TestBlankTextBlocks:
         )
 
         messages = client.converse.await_args.kwargs["messages"]
-        assert messages[0] == {"role": "user", "content": [{"text": "."}]}
-        assert messages[1] == {"role": "user", "content": [{"text": "hello"}]}
+        assert messages == [
+            {"role": "user", "content": [{"text": "."}, {"text": "hello"}]}
+        ]
 
     async def test_stream_instructions_only_with_empty_input_sends_placeholder(
         self,
@@ -723,6 +724,38 @@ OUTPUT_FORMAT: dict[str, Any] = {
     "properties": {"name": {"type": "string"}},
     "required": ["name"],
 }
+
+
+class TestConsecutiveUserTurns:
+    async def test_user_input_following_user_history_merges_into_one_turn(self) -> None:
+        client = MagicMock()
+        client.converse = AsyncMock(return_value=response())
+
+        await create_bedrock_messages_handler(client=client)(
+            BASE_CONFIG, "later", {}, {}, [{"role": "user", "content": "earlier"}]
+        )
+
+        assert client.converse.await_args.kwargs["messages"] == [
+            {"role": "user", "content": [{"text": "earlier"}, {"text": "later"}]}
+        ]
+
+    async def test_user_input_following_assistant_history_appends_a_turn(self) -> None:
+        client = MagicMock()
+        client.converse = AsyncMock(return_value=response())
+        history = [
+            {"role": "user", "content": "earlier"},
+            {"role": "assistant", "content": "reply"},
+        ]
+
+        await create_bedrock_messages_handler(client=client)(
+            BASE_CONFIG, "later", {}, {}, history
+        )
+
+        assert client.converse.await_args.kwargs["messages"] == [
+            {"role": "user", "content": [{"text": "earlier"}]},
+            {"role": "assistant", "content": [{"text": "reply"}]},
+            {"role": "user", "content": [{"text": "later"}]},
+        ]
 
 
 class TestStructuredOutput:

@@ -149,7 +149,11 @@ def _build_prompt(
                 }
             )
 
-    if user_input or not messages or messages[-1]["role"] != "user":
+    # Some Bedrock models reject adjacent user turns, so a non-empty input following a user
+    # turn joins that turn as another text block rather than starting a new one.
+    if user_input and messages and messages[-1]["role"] == "user":
+        messages[-1]["content"].append(_text_block(user_input))
+    elif user_input or not messages or messages[-1]["role"] != "user":
         messages.append({"role": "user", "content": [_text_block(user_input or "")]})
 
     if output_format and cfg.get("outputFormat"):

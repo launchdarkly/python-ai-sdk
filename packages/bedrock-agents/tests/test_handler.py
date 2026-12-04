@@ -858,6 +858,128 @@ class SpanRecorder:
         return [span for span in self.spans if span.name.startswith(prefix)]
 
 
+class TestBlankTextBlocks:
+    async def test_empty_input_sends_placeholder(self) -> None:
+        agent = MagicMock()
+        agent.invoke_async = AsyncMock(return_value=agent_result())
+
+        with (
+            patch("strands.models.BedrockModel"),
+            patch("strands.Agent", return_value=agent),
+        ):
+            await create_bedrock_agents_handler()(BASE_CONFIG, "")
+
+        assert agent.invoke_async.await_args.args[0] == "."
+
+    async def test_whitespace_input_is_replaced(self) -> None:
+        agent = MagicMock()
+        agent.invoke_async = AsyncMock(return_value=agent_result())
+
+        with (
+            patch("strands.models.BedrockModel"),
+            patch("strands.Agent", return_value=agent),
+        ):
+            await create_bedrock_agents_handler()(BASE_CONFIG, "   ")
+
+        assert agent.invoke_async.await_args.args[0] == "."
+
+    async def test_blank_message_content_renders_as_placeholder(self) -> None:
+        agent = MagicMock()
+        agent.invoke_async = AsyncMock(return_value=agent_result())
+        config = {
+            **BASE_CONFIG,
+            "instructions": None,
+            "messages": [{"role": "user", "content": ""}],
+        }
+
+        with (
+            patch("strands.models.BedrockModel"),
+            patch("strands.Agent", return_value=agent),
+        ):
+            await create_bedrock_agents_handler()(config, "")
+
+        assert agent.invoke_async.await_args.args[0] == [
+            {"role": "user", "content": [{"text": "."}]}
+        ]
+
+    async def test_history_message_with_only_blank_blocks_sends_placeholder(
+        self,
+    ) -> None:
+        agent = MagicMock()
+        agent.invoke_async = AsyncMock(return_value=agent_result())
+        history = [
+            {"role": "user", "content": [{"type": "text", "text": "  "}]},
+            {"role": "assistant", "content": "reply"},
+        ]
+
+        with (
+            patch("strands.models.BedrockModel"),
+            patch("strands.Agent", return_value=agent),
+        ):
+            await create_bedrock_agents_handler()(BASE_CONFIG, "hello", {}, {}, history)
+
+        assert agent.invoke_async.await_args.args[0] == [
+            {"role": "user", "content": [{"text": "."}]},
+            {"role": "assistant", "content": [{"text": "reply"}]},
+            {"role": "user", "content": [{"text": "hello"}]},
+        ]
+
+    async def test_empty_input_after_assistant_sends_placeholder_turn(self) -> None:
+        agent = MagicMock()
+        agent.invoke_async = AsyncMock(return_value=agent_result())
+
+        with (
+            patch("strands.models.BedrockModel"),
+            patch("strands.Agent", return_value=agent),
+        ):
+            await create_bedrock_agents_handler()(
+                BASE_CONFIG, "", {}, {}, [{"role": "assistant", "content": "reply"}]
+            )
+
+        assert agent.invoke_async.await_args.args[0] == [
+            {"role": "assistant", "content": [{"text": "reply"}]},
+            {"role": "user", "content": [{"text": "."}]},
+        ]
+
+
+class TestConsecutiveUserTurns:
+    async def test_user_input_following_user_turn_merges_into_one_turn(self) -> None:
+        agent = MagicMock()
+        agent.invoke_async = AsyncMock(return_value=agent_result())
+
+        with (
+            patch("strands.models.BedrockModel"),
+            patch("strands.Agent", return_value=agent),
+        ):
+            await create_bedrock_agents_handler()(
+                BASE_CONFIG, "later", {}, {}, [{"role": "user", "content": "earlier"}]
+            )
+
+        assert agent.invoke_async.await_args.args[0] == [
+            {"role": "user", "content": [{"text": "earlier"}, {"text": "later"}]}
+        ]
+
+    async def test_user_input_following_assistant_turn_appends_a_turn(self) -> None:
+        agent = MagicMock()
+        agent.invoke_async = AsyncMock(return_value=agent_result())
+        history = [
+            {"role": "user", "content": "earlier"},
+            {"role": "assistant", "content": "reply"},
+        ]
+
+        with (
+            patch("strands.models.BedrockModel"),
+            patch("strands.Agent", return_value=agent),
+        ):
+            await create_bedrock_agents_handler()(BASE_CONFIG, "later", {}, {}, history)
+
+        assert agent.invoke_async.await_args.args[0] == [
+            {"role": "user", "content": [{"text": "earlier"}]},
+            {"role": "assistant", "content": [{"text": "reply"}]},
+            {"role": "user", "content": [{"text": "later"}]},
+        ]
+
+
 def _recording() -> Any:
     import launchdarkly_ai_bedrock_agents.spans as spans_mod
 
