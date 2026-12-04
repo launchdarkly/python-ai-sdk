@@ -852,3 +852,22 @@ class TestSessionSeeding:
             for call in appended
         ] == [("user", "Hi Ada"), ("model", "Hello."), ("user", "earlier")]
         assert handler_mod.LlmAgent.call_args.kwargs["instruction"] == "Be brief."
+
+    async def test_instructions_suppress_config_turns(self) -> None:
+        config = {
+            "model": {"name": "gemini-2.5-flash"},
+            "provider": {"name": "Google"},
+            "instructions": "Be brief.",
+            "messages": [
+                {"role": "user", "content": "Hi {{name}}"},
+                {"role": "assistant", "content": "Hello."},
+            ],
+        }
+        await create_google_adk_agents_handler()(
+            config,
+            "hello",
+            variables={"name": "Ada"},
+            history=[{"role": "user", "content": "earlier"}],
+        )
+        appended = _FakeRunner.last.session_service.append_event.await_args_list
+        assert [_message_text(call.args[1].content) for call in appended] == ["earlier"]
