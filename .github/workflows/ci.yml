@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Weekly, so an advisory published against an unchanged uv.lock still gets reported.
+  schedule:
+    - cron: "0 13 * * 1"
 
 permissions:
   contents: read
@@ -14,8 +17,8 @@ jobs:
     name: Lint & format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
       - run: uv lock
@@ -23,13 +26,27 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
 
+  # ─── Dependency audit ───────────────────────────────────────────────────────
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    # A new advisory must not block unrelated PRs; push and the weekly schedule still fail on it.
+    continue-on-error: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      # Audits the committed uv.lock as-is (no `uv lock` first), so a vulnerable pin fails here.
+      - run: make audit
+
   # ─── Setup ──────────────────────────────────────────────────────────────────
   setup:
     name: Install & sync
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
       - run: uv lock
@@ -41,8 +58,8 @@ jobs:
     needs: setup
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
       - run: uv lock
@@ -58,8 +75,8 @@ jobs:
     needs: setup
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
       - run: uv lock
@@ -68,14 +85,35 @@ jobs:
       # holds the invariants no single package can own. `make test` runs this same bare command.
       - run: uv run pytest
 
+  # The lock pins the lowest anthropic the Claude packages allow, so `test` never sees a newer
+  # one. anthropic 1.0 removed keyword arguments the handler used to pass (AIC-3735); this runs
+  # the full suite, whose Claude Messages drift tests read the SDK's own signatures, on the
+  # newest anthropic claude-messages allows. `uv pip install anthropic` alone ignores that
+  # package's cap, so the requirement is read from its pyproject.toml, and --upgrade-package
+  # upgrades anthropic only, not its dependencies.
+  test-latest-anthropic:
+    name: Tests (newest anthropic)
+    needs: setup
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - run: uv lock
+      - run: uv sync --all-packages
+      - run: uv pip install --upgrade-package anthropic -r packages/claude-messages/pyproject.toml
+      - run: uv run --no-sync python -c "import anthropic; print('anthropic', anthropic.__version__)"
+      - run: uv run --no-sync pytest
+
   # ─── Build ────────────────────────────────────────────────────────────────
   build:
     name: Build all packages
     needs: [lint, typecheck, test]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
       - run: uv lock
@@ -86,3 +124,21 @@ jobs:
             echo "Building $pkg..."
             (cd "$pkg" && uv build --out-dir dist)
           done
+
+  # ─── Packaging ──────────────────────────────────────────────────────────────
+  # Installs each wheel into an empty virtualenv with its documented install
+  # command, then imports its public modules and every module its source
+  # imports, lazy ones included. The workspace test run cannot catch an
+  # undeclared dependency, because it installs every package's at once.
+  packaging:
+    name: Packaging check
+    needs: [lint, typecheck, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - run: uv lock
+      - run: uv sync --all-packages
+      - run: make check-packaging

@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from typing import Any
 
 from launchdarkly_ai_server import (
     AiConfigRep,
     LDContext,
+    NativeTool,
     ProviderHandler,
     SpanMessage,
     SpanMessagePart,
@@ -18,6 +19,7 @@ from launchdarkly_ai_server import (
     end_span_once,
     end_unfinished_spans,
     is_content_blocks,
+    is_function_tool,
     parse_template,
     report_usage,
     set_input_content_attributes,
@@ -25,6 +27,7 @@ from launchdarkly_ai_server import (
     set_tool_call_content_attributes,
     to_semconv_finish_reason,
     tool_result_string,
+    validate_max_retries,
 )
 from launchdarkly_ai_server.agui import TurnEmitter
 from launchdarkly_ai_server.lifecycle import effective_capture_content
@@ -55,7 +58,7 @@ from .spans import (
 #: ``TestMessagesStreamAcceptsExactlyTheseKeys`` in this package's tests assert this
 #: classification stays exhaustive as the SDK's own signatures change.
 #:
-#: This is the cross-SDK list for Claude Messages (TESTING.md section 1.12). A top-level
+#: This is the cross-SDK list for Claude Messages. A top-level
 #: ``effort`` is also accepted and moved into ``output_config.effort`` before this list applies
 #: (see :func:`_rename_effort_to_output_config`), ``output_config`` keeps only its ``effort`` (see
 #: :func:`_rebuild_output_config`), and ``max_tokens`` defaults to 1024. The same list
@@ -75,6 +78,12 @@ _MESSAGES_FORWARDED_KEYS = frozenset(
         "top_p",
     }
 )
+
+#: Forwarded keys that ``anthropic`` 1.0 removed from ``messages.create``/``.stream`` (a ``TypeError``
+#: if passed as keyword arguments). The API still honours them for models that predate the change,
+#: and ``extra_body`` is merged into the request JSON as-is on every ``anthropic`` release, so
+#: :func:`_forwarded_parameters` sends them there rather than branching on the installed version.
+_MESSAGES_SAMPLING_KEYS = frozenset({"temperature", "top_k", "top_p"})
 
 #: Forwarded keys whose value must be an object. A config value of any other type is malformed
 #: and dropped rather than passed to the API.
@@ -168,6 +177,12 @@ _MESSAGES_EXCLUDED_KEYS = frozenset(
         "extra_headers",
         "extra_query",
         "extra_body",
+        # Added after anthropic 0.113: a per-request diagnostics opt-in, a header that picks the
+        # workspace for a credential, and an inference speed (price/latency) mode. None of them
+        # shapes what the model generates.
+        "diagnostics",
+        "speed",
+        "workspace_id",
     }
 )
 
@@ -216,9 +231,10 @@ def _forwarded_parameters(config: AiConfigRep) -> dict[str, Any]:
     moved into ``output_config``, then only :data:`_MESSAGES_FORWARDED_KEYS`, with malformed
     object values dropped, typed objects rebuilt (see :data:`_TYPED_OBJECT_SHAPES`), and
     ``output_config`` narrowed to ``effort`` (see :func:`_rebuild_output_config`). ``invoke`` and
-    ``stream`` both call this, so they forward the same keys.
+    ``stream`` both call this, so they forward the same keys. The sampling keys
+    (:data:`_MESSAGES_SAMPLING_KEYS`) come back inside ``extra_body``, not as top-level keys.
     """
-    return _rebuild_output_config(
+    params = _rebuild_output_config(
         _rebuild_typed_objects(
             select_forwarded_parameters(
                 _rename_effort_to_output_config(model_parameters(config)),
@@ -227,9 +243,15 @@ def _forwarded_parameters(config: AiConfigRep) -> dict[str, Any]:
             )
         )
     )
+    sampling = {k: params.pop(k) for k in _MESSAGES_SAMPLING_KEYS & params.keys()}
+    if sampling:
+        params["extra_body"] = sampling
+    return params
 
 
-def _build_tools(config_tools: dict[str, Any]) -> list[dict[str, Any]]:
+def _build_tools(
+    config_tools: dict[str, Any], tool_handlers: Mapping[str, Any]
+) -> list[dict[str, Any]]:
     return [
         {
             "name": name,
@@ -237,6 +259,9 @@ def _build_tools(config_tools: dict[str, Any]) -> list[dict[str, Any]]:
             "input_schema": tool.get("parameters", {}),
         }
         for name, tool in config_tools.items()
+        # Only a config tool with a function handler is offered: a missing handler or a
+        # NativeTool never reaches the model.
+        if is_function_tool(tool_handlers.get(name), name)
     ]
 
 
@@ -361,7 +386,7 @@ async def _run_tool_loop(
     config: AiConfigRep,
     messages: list[dict[str, Any]],
     system: str | None,
-    tool_handlers: dict[str, Any],
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
     *,
     capture_content: bool = False,
     parent: Any = None,
@@ -376,10 +401,9 @@ async def _run_tool_loop(
     *run_usage* is owned by the caller rather than created here, so a turn that raises does not take
     the run's spend with it.
     """
-    # Not filtered to the tools that have a registered handler, unlike the TypeScript SDK. That
-    # difference predates this span work and changes what the model is offered, not what the span
-    # reports, so it stays as it is: the catalog recorded below is the catalog actually sent.
-    tools = _build_tools(config.get("tools") or {})
+    tools = _build_tools(config.get("tools") or {}, tool_handlers or {})
+    # A tool name in a model response is untrusted: resolve it only against what was offered.
+    offered = {tool["name"] for tool in tools}
     extra_params = _forwarded_parameters(config)
     max_tokens = extra_params.pop("max_tokens", 1024)
     conversation = list(messages)
@@ -481,7 +505,11 @@ async def _run_tool_loop(
                     tool_span, capture_content, arguments=block.input
                 )
                 try:
-                    handler_fn = tool_handlers.get(block.name)
+                    handler_fn = (
+                        (tool_handlers or {}).get(block.name)
+                        if block.name in offered
+                        else None
+                    )
                     if not handler_fn or not callable(handler_fn):
                         raise ValueError(
                             f'No handler registered for tool "{block.name}"'
@@ -529,7 +557,7 @@ _MAX_STEPS = 10
 
 
 def create_claude_messages_handler(
-    *, capture_content: bool | None = None
+    *, capture_content: bool | None = None, max_retries: int | None = None
 ) -> ProviderHandler:
     """Creates a ``ProviderHandler`` for Anthropic Claude (messages API).
 
@@ -537,31 +565,46 @@ def create_claude_messages_handler(
 
     Set *capture_content* to put prompts, model output, tool arguments and tool results on the
     emitted spans. ``None`` (the default) reads the process-wide default at invocation,
-    which is off until ``configure`` sets it. ``True`` or ``False`` overrides that default
-    for this handler. Conversation content is PII, so a run emits only metadata, meaning
-    models, token counts, timings and tool names, until capture is turned on. Turning this
+    which is on until ``configure`` turns it off. ``True`` or ``False`` overrides that default
+    for this handler. Conversation content is PII. An explicit ``False`` emits only metadata,
+    meaning models, token counts, timings and tool names. Turning this
     on sends the text of every request and response to whatever collector the SDK is pointed at.
+
+    Set *max_retries* to change how many times the ``AsyncAnthropic`` client retries a failed
+    request (a rate limit, an overload, a timeout, a 5xx) before the error reaches the handler.
+    ``None`` (the default) leaves the client's own default of 2 in place. Raise it when many calls
+    share one rate-limit window, as an evaluation run with many concurrent workers does: two
+    retries is thin when a whole batch hits the same window at once. The retries happen inside the
+    client, so a retried turn is still one ``chat`` span. Raises ``TypeError`` or ``ValueError``
+    when it is not a non-negative int.
     """
     report_usage(
         "claude-messages.createClaudeMessagesHandler", PACKAGE_NAME, __version__
     )
-    return _create_claude_messages_handler(capture_content=capture_content)
+    return _create_claude_messages_handler(
+        capture_content=capture_content, max_retries=max_retries
+    )
 
 
 def _create_claude_messages_handler(
-    *, capture_content: bool | None = None
+    *, capture_content: bool | None = None, max_retries: int | None = None
 ) -> ProviderHandler:
     """Non-reporting :func:`create_claude_messages_handler`, used by this package's wrappers."""
+    max_retries = validate_max_retries(max_retries)
     content_override = capture_content
     import importlib
 
     anthropic_mod = importlib.import_module("anthropic")
-    client = anthropic_mod.AsyncAnthropic()
+    # Passed only when set, so an omitted value keeps the vendor default rather than a copy of it.
+    client_options: dict[str, Any] = {}
+    if max_retries is not None:
+        client_options["max_retries"] = max_retries
+    client = anthropic_mod.AsyncAnthropic(**client_options)
 
     async def _call_impl(
         config: AiConfigRep,
         user_input: str = "",
-        tool_handlers: dict[str, Any] | None = None,
+        tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
         variables: dict[str, Any] | None = None,
         history: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
@@ -570,7 +613,7 @@ def _create_claude_messages_handler(
         th = tool_handlers or {}
         vs = variables or {}
 
-        span = start_root_span(config, vs)
+        span = start_root_span(config, vs, capture_content=capture_content)
         parent = parent_context_of(span)
         # Cleared by whichever path ends the root, so the `finally` can tell an open root from a
         # closed one without asking the span. A mock span answers `is_recording()` truthily, and the
@@ -639,7 +682,7 @@ def _create_claude_messages_handler(
     def _stream_impl(
         config: AiConfigRep,
         user_input: str = "",
-        tool_handlers: dict[str, Any] | None = None,
+        tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
         variables: dict[str, Any] | None = None,
         history: list[dict[str, Any]] | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
@@ -696,7 +739,7 @@ async def _stream_gen(
     client: Any,
     config: AiConfigRep,
     user_input: str,
-    tool_handlers: dict[str, Any],
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
     variables: dict[str, Any],
     history: list[dict[str, Any]] | None = None,
     *,
@@ -712,14 +755,16 @@ async def _stream_gen(
 
     ``ended`` stops the success, failure and abandonment paths from ending the same span twice.
     """
-    span = start_root_span(config, variables)
+    span = start_root_span(config, variables, capture_content=capture_content)
     parent = parent_context_of(span)
 
     messages, system = _build_messages(
         config, user_input, variables, include_output_format=False, history=history
     )
 
-    tools = _build_tools(config.get("tools") or {})
+    tools = _build_tools(config.get("tools") or {}, tool_handlers or {})
+    # A tool name in a model response is untrusted: resolve it only against what was offered.
+    offered = {tool["name"] for tool in tools}
     tool_definitions = to_tool_definitions(tools)
     extra_params = _forwarded_parameters(config)
     max_tokens = extra_params.pop("max_tokens", 1024)
@@ -860,7 +905,11 @@ async def _stream_gen(
                     tool_span, capture_content, arguments=block.input
                 )
                 try:
-                    handler_fn = tool_handlers.get(block.name)
+                    handler_fn = (
+                        (tool_handlers or {}).get(block.name)
+                        if block.name in offered
+                        else None
+                    )
                     if not handler_fn or not callable(handler_fn):
                         raise ValueError(
                             f'No handler registered for tool "{block.name}"'
@@ -950,14 +999,17 @@ def claude_messages(
     **kwargs: Any,
 ) -> Any:
     """Convenience wrapper: creates a handler and calls config(...).invoke()."""
-    # Both are lifted out of kwargs: capture_content configures the handler, variables belong to
-    # the invocation. Leaving either in would pass it to config(), which takes neither, so a caller
-    # asking for content on spans got a TypeError instead of content.
+    # All three are lifted out of kwargs: capture_content and max_retries configure the handler,
+    # variables belong to the invocation. Leaving any in would pass it to config(), which takes
+    # none of them, so a caller asking for content on spans got a TypeError instead of content.
     report_usage("claude-messages.claudeMessages", PACKAGE_NAME, __version__)
     variables = kwargs.pop("variables", None)
     capture_content = kwargs.pop("capture_content", None)
+    max_retries = kwargs.pop("max_retries", None)
     return _config(
         key=config_key,
-        handler=_create_claude_messages_handler(capture_content=capture_content),
+        handler=_create_claude_messages_handler(
+            capture_content=capture_content, max_retries=max_retries
+        ),
         **kwargs,
     ).invoke(user_input, context, variables=variables)

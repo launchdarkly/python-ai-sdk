@@ -8,7 +8,7 @@ Provider-agnostic LaunchDarkly AI Config handler backed by LiteLLM's in-process
 ## Installation
 
 ```bash
-pip install launchdarkly-ai-server launchdarkly-server-sdk launchdarkly-ai-litellm-messages
+pip install "launchdarkly-ai-server[ld]" launchdarkly-ai-litellm-messages
 ```
 
 Python uses LiteLLM in-process; no proxy endpoint is required. Set the provider
@@ -34,7 +34,11 @@ result = await config(
 ```
 
 The evaluated AI Config model name is passed directly to LiteLLM, so standard
-LiteLLM model prefixes, gateways, and aliases are supported. Tool calls,
+LiteLLM model prefixes, gateways, and aliases are supported. The one rewrite is
+for Bedrock: a `bedrock/...` name, or a bare name when the provider is Bedrock,
+gets `model.region` (`us`, `global`, ...) prepended to the model id as its
+cross-region inference-profile prefix, unless the id already has one. A name
+containing an ARN is sent as configured. Tool calls,
 structured output, multimodal history, and streaming are supported without
 constructing a provider-native client.
 

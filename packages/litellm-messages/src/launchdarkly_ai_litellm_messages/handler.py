@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from typing import Any
 
 from opentelemetry import trace
@@ -12,6 +12,7 @@ from opentelemetry.trace import StatusCode
 from launchdarkly_ai_server import (
     AiConfigRep,
     LDContext,
+    NativeTool,
     ProviderHandler,
     SpanUsage,
     _config,
@@ -19,6 +20,7 @@ from launchdarkly_ai_server import (
     content_to_text,
     end_span_once,
     image_block_to_url,
+    is_function_tool,
     parse_template,
     report_usage,
     set_input_content_attributes,
@@ -29,10 +31,11 @@ from launchdarkly_ai_server import (
     set_usage_span_attributes,
     text_message,
     to_semconv_finish_reason,
+    validate_max_retries,
 )
 from launchdarkly_ai_server.lifecycle import effective_capture_content
 from launchdarkly_ai_server.parameter_forwarding import select_forwarded_parameters
-from launchdarkly_ai_server.utils import model_parameters
+from launchdarkly_ai_server.utils import litellm_model_name, model_parameters
 
 from ._version import PACKAGE_NAME, __version__
 
@@ -46,10 +49,11 @@ def _json_schema(output_format: dict[str, Any]) -> dict[str, Any]:
     return schema
 
 
-#: The cross-SDK list for LiteLLM Messages (TESTING.md section 1.12): the ``model.parameters``
+#: The cross-SDK list for LiteLLM Messages: the ``model.parameters``
 #: keys forwarded to ``litellm.acompletion``. Every other key is dropped. The handler sets
 #: ``model``, ``messages``, ``stream``, ``stream_options``, ``tools`` and ``response_format`` itself,
-#: and ``api_key`` (with ``api_base``) comes from the handler's options, never from the config.
+#: and ``api_key`` (with ``api_base``) and the retry count (``max_retries`` or ``num_retries``,
+#: by route) come from the handler's options, never from the config.
 #: ``TestAcompletionAcceptsExactlyTheseKeys`` in this package's tests asserts every named parameter
 #: of ``acompletion`` is classified as forwarded, handler-owned or excluded.
 _COMPLETION_FORWARDED_KEYS = frozenset(
@@ -131,11 +135,40 @@ def _value(value: Any, name: str, default: Any = None) -> Any:
 
 
 def _model_name(config_value: AiConfigRep) -> str:
-    return str((config_value.get("model") or {}).get("name") or "")
+    return litellm_model_name(config_value)
+
+
+#: LiteLLM routes that build an OpenAI SDK client, the only code in LiteLLM that reads
+#: ``max_retries`` (checked against litellm 1.106.2). Every other route ignores it
+#: and gets ``num_retries`` instead. Adding a provider here is a spec change.
+_OPENAI_CLIENT_PROVIDERS = frozenset({"openai", "azure"})
+
+
+def _retry_option(model: str) -> str:
+    """The ``acompletion`` keyword that carries the retry count on *model*'s route.
+
+    ``max_retries`` on an OpenAI-client route, where the client retries. ``num_retries`` everywhere
+    else, where LiteLLM's own retry loop is the only retry layer. Never both: on an OpenAI-client
+    route ``completion()`` copies ``num_retries`` into the client's ``max_retries``, so a failure
+    would be retried at two layers.
+    """
+    import litellm
+
+    # A model LiteLLM cannot resolve (a proxy alias behind a custom completion, say) raises here.
+    # It gets LiteLLM's own loop, the retry layer that works whatever the route turns out to be.
+    try:
+        provider = litellm.get_llm_provider(model)[1]
+    except Exception:
+        return "num_retries"
+    return "max_retries" if provider in _OPENAI_CLIENT_PROVIDERS else "num_retries"
 
 
 def _provider_name(config_value: AiConfigRep) -> str:
-    return str((config_value.get("provider") or {}).get("name") or "litellm").lower()
+    """The configured provider, lower-cased, with Bedrock as its semconv value ``aws.bedrock``."""
+    provider = str(
+        (config_value.get("provider") or {}).get("name") or "litellm"
+    ).lower()
+    return "aws.bedrock" if provider == "bedrock" else provider
 
 
 def _usage(value: Any) -> SpanUsage:
@@ -205,7 +238,8 @@ def _build_messages(
 
 
 def _build_tools(
-    config_value: AiConfigRep, tool_handlers: dict[str, Any]
+    config_value: AiConfigRep,
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
 ) -> list[dict[str, Any]]:
     return [
         {
@@ -217,7 +251,7 @@ def _build_tools(
             },
         }
         for name, tool in (config_value.get("tools") or {}).items()
-        if callable(tool_handlers.get(name))
+        if is_function_tool(tool_handlers.get(name), name)
     ]
 
 
@@ -244,6 +278,7 @@ def _request(
     stream: bool,
     base_url: str | None = None,
     api_key: str | None = None,
+    max_retries: int | None = None,
 ) -> dict[str, Any]:
     parameters = select_forwarded_parameters(
         model_parameters(config_value), _COMPLETION_FORWARDED_KEYS
@@ -260,6 +295,9 @@ def _request(
         parameters["api_base"] = base_url
     if api_key is not None:
         parameters["api_key"] = api_key
+    # Chosen per turn because the route comes from the variation's model, not from the factory.
+    if max_retries is not None:
+        parameters[_retry_option(parameters["model"])] = max_retries
     if tools:
         parameters["tools"] = tools
     if stream:
@@ -277,7 +315,12 @@ def _request(
     return parameters
 
 
-def _root_span(config_value: AiConfigRep, variables: dict[str, Any]) -> Any:
+def _root_span(
+    config_value: AiConfigRep,
+    variables: dict[str, Any],
+    *,
+    capture_content: bool = False,
+) -> Any:
     span = trace.get_tracer("@launchdarkly/ai-litellm-messages").start_span(
         "invoke_agent"
     )
@@ -285,7 +328,7 @@ def _root_span(config_value: AiConfigRep, variables: dict[str, Any]) -> Any:
     set_model_identity_attributes(
         span, _provider_name(config_value), _model_name(config_value), "litellm"
     )
-    set_ld_span_attributes(span, variables)
+    set_ld_span_attributes(span, variables, capture_content=capture_content)
     return span
 
 
@@ -366,7 +409,7 @@ async def _invoke_tool(handler: Any, arguments: dict[str, Any]) -> Any:
 
 async def _execute_tools(
     calls: list[Any],
-    handlers: dict[str, Any],
+    handlers: Mapping[str, Any],
     parent: Any,
     ended: set[int],
     *,
@@ -426,7 +469,20 @@ def create_litellm_messages_handler(
     capture_content: bool | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
+    max_retries: int | None = None,
 ) -> ProviderHandler:
+    """Creates a ``ProviderHandler`` for any model LiteLLM can route to.
+
+    Set *max_retries* to change how many times a failed request (a rate limit, a timeout, a 5xx)
+    is retried before the error reaches the handler. It is passed to ``acompletion`` on every model
+    turn, as ``max_retries`` when the model routes through LiteLLM's OpenAI client (``openai`` and
+    ``azure``) and as ``num_retries``, LiteLLM's own retry loop, for every other provider.
+    ``None`` (the default) passes neither, so LiteLLM's own default applies. Raise it when many
+    calls share one rate-limit window, as an evaluation run with many concurrent workers does: two
+    retries is thin when a whole batch hits the same window at once. A custom *completion*
+    receives the same keyword the route would get. Raises ``TypeError`` or ``ValueError`` when it
+    is not a non-negative int.
+    """
     report_usage(
         "litellm-messages.createLiteLLMMessagesHandler", PACKAGE_NAME, __version__
     )
@@ -435,6 +491,7 @@ def create_litellm_messages_handler(
         capture_content=capture_content,
         base_url=base_url,
         api_key=api_key,
+        max_retries=max_retries,
     )
 
 
@@ -444,8 +501,10 @@ def _create_litellm_messages_handler(
     capture_content: bool | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
+    max_retries: int | None = None,
 ) -> ProviderHandler:
     """Non-reporting :func:`create_litellm_messages_handler`, used by this package's wrappers."""
+    max_retries = validate_max_retries(max_retries)
     content_override = capture_content
     if completion is None:
         from litellm import acompletion
@@ -455,7 +514,7 @@ def _create_litellm_messages_handler(
     async def call(
         config_value: AiConfigRep,
         user_input: str | None = None,
-        tool_handlers: dict[str, Any] | None = None,
+        tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
         variables: dict[str, Any] | None = None,
         history: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
@@ -464,7 +523,11 @@ def _create_litellm_messages_handler(
         values = variables or {}
         messages = _build_messages(config_value, user_input, values, history)
         tools = _build_tools(config_value, handlers)
-        root = _root_span(config_value, values)
+        # A tool name in a model response is untrusted: dispatch only to what was offered.
+        offered = {
+            t["function"]["name"]: handlers[t["function"]["name"]] for t in tools
+        }
+        root = _root_span(config_value, values, capture_content=capture_content)
         parent = _parent_context(root)
         total = SpanUsage()
         usage_reported = False
@@ -495,6 +558,7 @@ def _create_litellm_messages_handler(
                             stream=False,
                             base_url=base_url,
                             api_key=api_key,
+                            max_retries=max_retries,
                         )
                     )
                     turn_usage = _usage(response)
@@ -546,7 +610,7 @@ def _create_litellm_messages_handler(
                 messages.extend(
                     await _execute_tools(
                         calls,
-                        handlers,
+                        offered,
                         parent,
                         ended,
                         capture_content=capture_content,
@@ -567,7 +631,7 @@ def _create_litellm_messages_handler(
     def stream(
         config_value: AiConfigRep,
         user_input: str | None = None,
-        tool_handlers: dict[str, Any] | None = None,
+        tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
         variables: dict[str, Any] | None = None,
         history: list[dict[str, Any]] | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
@@ -581,6 +645,7 @@ def _create_litellm_messages_handler(
             capture_content=effective_capture_content(content_override),
             base_url=base_url,
             api_key=api_key,
+            max_retries=max_retries,
         )
 
     return _create_handler(
@@ -595,17 +660,20 @@ async def _stream(
     completion: Completion,
     config_value: AiConfigRep,
     user_input: str | None,
-    handlers: dict[str, Any],
+    handlers: Mapping[str, Any],
     variables: dict[str, Any],
     history: list[dict[str, Any]] | None,
     *,
     capture_content: bool,
     base_url: str | None = None,
     api_key: str | None = None,
+    max_retries: int | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     messages = _build_messages(config_value, user_input, variables, history)
     tools = _build_tools(config_value, handlers)
-    root = _root_span(config_value, variables)
+    # A tool name in a model response is untrusted: dispatch only to what was offered.
+    offered = {t["function"]["name"]: handlers[t["function"]["name"]] for t in tools}
+    root = _root_span(config_value, variables, capture_content=capture_content)
     parent = _parent_context(root)
     total = SpanUsage()
     usage_reported = False
@@ -641,6 +709,7 @@ async def _stream(
                         stream=True,
                         base_url=base_url,
                         api_key=api_key,
+                        max_retries=max_retries,
                     )
                 )
                 fragments: dict[int, dict[str, Any]] = {}
@@ -722,7 +791,7 @@ async def _stream(
             messages.extend(
                 await _execute_tools(
                     calls,
-                    handlers,
+                    offered,
                     parent,
                     ended,
                     capture_content=capture_content,
@@ -764,11 +833,15 @@ def litellm_messages(
     capture_content = kwargs.pop("capture_content", None)
     base_url = kwargs.pop("base_url", None)
     api_key = kwargs.pop("api_key", None)
+    max_retries = kwargs.pop("max_retries", None)
     report_usage("litellm-messages.litellmMessages", PACKAGE_NAME, __version__)
     return _config(
         key=config_key,
         handler=_create_litellm_messages_handler(
-            capture_content=capture_content, base_url=base_url, api_key=api_key
+            capture_content=capture_content,
+            base_url=base_url,
+            api_key=api_key,
+            max_retries=max_retries,
         ),
         **kwargs,
     ).invoke(user_input, context, variables)

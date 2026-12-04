@@ -13,6 +13,7 @@ from typing import Any
 from launchdarkly_ai_server import (
     AiConfigRep,
     SpanUsage,
+    end_span_once,
     set_ld_span_attributes,
     set_model_identity_attributes,
     set_usage_span_attributes,
@@ -40,24 +41,35 @@ def model_name(config: AiConfigRep) -> str:
 
 
 def provider_name(config: AiConfigRep) -> str:
-    """Who served the model, from the variation, or ``opencode`` when it is blank."""
+    """Who served the model, from the variation (Bedrock as its semconv value ``aws.bedrock``),
+    or ``opencode`` when it is blank."""
     if isinstance(config, dict):
         provider = config.get("provider")
         if isinstance(provider, dict):
             name = provider.get("name")
             if isinstance(name, str) and name.strip():
-                return name.strip().lower()
+                lowered = name.strip().lower()
+                return "aws.bedrock" if lowered == "bedrock" else lowered
     return "opencode"
 
 
-def start_root_span(config: AiConfigRep, variables: dict[str, Any]) -> Any:
+def start_root_span(
+    config: AiConfigRep,
+    variables: dict[str, Any],
+    *,
+    capture_content: bool = False,
+    bedrock_request_model: str | None = None,
+) -> Any:
     """Opens the ``invoke_agent`` root and returns it, or ``None`` when OTel is absent."""
     if not _HAS_OTEL:
         return None
     span = trace.get_tracer(TRACER_NAME).start_span("invoke_agent")
     span.set_attribute("gen_ai.operation.name", "invoke_agent")
-    set_model_identity_attributes(span, provider_name(config), model_name(config))
-    set_ld_span_attributes(span, variables)
+    if bedrock_request_model is None:
+        set_model_identity_attributes(span, provider_name(config), model_name(config))
+    else:
+        set_model_identity_attributes(span, "aws.bedrock", bedrock_request_model)
+    set_ld_span_attributes(span, variables, capture_content=capture_content)
     return span
 
 
@@ -68,14 +80,19 @@ def parent_context_of(span: Any) -> Any:
     return trace.set_span_in_context(span)
 
 
-def start_model_span(config: AiConfigRep, parent: Any) -> Any:
+def start_model_span(
+    config: AiConfigRep, parent: Any, *, bedrock_request_model: str | None = None
+) -> Any:
     """Opens one ``chat {model}`` span for one model turn."""
     if not _HAS_OTEL:
         return None
-    name = model_name(config)
+    name = (
+        model_name(config) if bedrock_request_model is None else bedrock_request_model
+    )
+    provider = provider_name(config) if bedrock_request_model is None else "aws.bedrock"
     span = trace.get_tracer(TRACER_NAME).start_span(f"chat {name}", context=parent)
     span.set_attribute("gen_ai.operation.name", "chat")
-    set_model_identity_attributes(span, provider_name(config), name)
+    set_model_identity_attributes(span, provider, name)
     return span
 
 
@@ -92,11 +109,18 @@ def start_tool_span(tool_name: str, tool_call_id: str, parent: Any) -> Any:
     return span
 
 
-def finish_root_span(span: Any, config: AiConfigRep, usage: SpanUsage) -> None:
-    """Writes the requested model and token totals onto the root. Does not end it."""
+def finish_root_span(
+    span: Any,
+    config: AiConfigRep,
+    usage: SpanUsage,
+    *,
+    include_response_model: bool = True,
+) -> None:
+    """Writes model metadata and token totals onto the root. Does not end it."""
     if span is None:
         return
-    span.set_attribute("gen_ai.response.model", model_name(config))
+    if include_response_model:
+        span.set_attribute("gen_ai.response.model", model_name(config))
     set_usage_span_attributes(span, usage)
 
 
@@ -105,11 +129,14 @@ def finish_model_span(
     config: AiConfigRep,
     usage: SpanUsage,
     finish_reason: str | None = None,
+    *,
+    include_response_model: bool = True,
 ) -> None:
     """Ends one ``chat`` span successfully."""
     if span is None:
         return
-    span.set_attribute("gen_ai.response.model", model_name(config))
+    if include_response_model:
+        span.set_attribute("gen_ai.response.model", model_name(config))
     if finish_reason:
         span.set_attribute("gen_ai.response.finish_reasons", [finish_reason])
     set_usage_span_attributes(span, usage)
@@ -139,8 +166,49 @@ def fail_span(span: Any, error: BaseException, tracker: set[int] | None = None) 
     span.record_exception(error)
     span.set_status(SpanStatusCode.ERROR, str(error))
     if tracker is not None:
-        from launchdarkly_ai_server import end_span_once
-
         end_span_once(span, tracker)
     else:
         span.end()
+
+
+#: A call id (tool spans) or message id (model spans) to its still-open span.
+Spans = dict[str, Any]
+
+
+def close_open_spans(tools: Spans, models: Spans, error: BaseException) -> None:
+    """Fails every ``execute_tool`` and ``chat`` span still open.
+
+    For the path where the run raises mid-stream: the reducer's own closing
+    logic never got to run for a call or a message that was still in flight,
+    so whatever is left in either dict would otherwise export as a span that
+    never ended.
+    """
+    for span in list(tools.values()):
+        fail_span(span, error)
+    tools.clear()
+    for span in list(models.values()):
+        fail_span(span, error)
+    models.clear()
+
+
+# The parity suite's body extractor is indentation-based. A signature that
+# wraps, then returns to column 0 for ``) -> None:``, is read as the whole
+# body, and that body no longer contains ``abandoned=True``. Keep this
+# definition on one physical line. E501 is ignored; ruff format is not.
+# fmt: off
+def abandon_open_spans(tools: Spans, models: Spans, ended: set[int], cancelled: bool = False) -> None:
+# fmt: on
+    """Ends every ``execute_tool`` and ``chat`` span still open.
+
+    A consumer who stopped reading leaves each span UNSET and marked
+    ``launchdarkly.stream.abandoned``. A ``CancelledError`` (a timeout, or
+    ``task.cancel()``) passes *cancelled*: ``end_span_once`` then writes
+    ``launchdarkly.run.cancelled`` and does not write the abandoned
+    attribute. *cancelled* wins when both are set.
+    """
+    for span in list(tools.values()):
+        end_span_once(span, ended, abandoned=True, cancelled=cancelled)
+    tools.clear()
+    for span in list(models.values()):
+        end_span_once(span, ended, abandoned=True, cancelled=cancelled)
+    models.clear()

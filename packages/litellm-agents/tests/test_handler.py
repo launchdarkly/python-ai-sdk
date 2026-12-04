@@ -148,7 +148,7 @@ class TestFactoryAndModelBinding:
         handler = create_litellm_agents_handler(capture_content=True)
         assert handler.provides_for == ("*", "agent")
         assert handler.capture_content is True
-        assert create_litellm_agents_handler().capture_content is False
+        assert create_litellm_agents_handler().capture_content is True
 
     async def test_evaluated_model_constructs_agents_sdk_litellm_model(self) -> None:
         agents = _agents_module()
@@ -163,6 +163,59 @@ class TestFactoryAndModelBinding:
         assert "base_url" not in litellm_model.call_args.kwargs
         assert "api_key" not in litellm_model.call_args.kwargs
         assert FakeAgent.created[0]["model"] is litellm_model.return_value
+
+    @pytest.mark.parametrize(
+        ("provider", "model", "expected"),
+        [
+            (
+                "LiteLLM",
+                {"name": "bedrock/anthropic.claude-opus-5-5", "region": "us"},
+                "bedrock/us.anthropic.claude-opus-5-5",
+            ),
+            (
+                "Bedrock",
+                {"name": "anthropic.claude-opus-5-5", "region": "global"},
+                "global.anthropic.claude-opus-5-5",
+            ),
+            (
+                "LiteLLM",
+                {"name": "bedrock/us.anthropic.claude-opus-5-5", "region": "us"},
+                "bedrock/us.anthropic.claude-opus-5-5",
+            ),
+            (
+                "LiteLLM",
+                {"name": "bedrock/anthropic.claude-opus-5-5"},
+                "bedrock/anthropic.claude-opus-5-5",
+            ),
+            (
+                "Anthropic",
+                {"name": "anthropic/claude-sonnet-4", "region": "us"},
+                "anthropic/claude-sonnet-4",
+            ),
+        ],
+    )
+    async def test_bedrock_region_is_the_inference_profile_prefix(
+        self, provider: str, model: dict[str, Any], expected: str
+    ) -> None:
+        agents = _agents_module()
+        litellm_model = MagicMock(return_value=object())
+        span = MagicMock()
+        trace = MagicMock()
+        trace.get_tracer.return_value.start_span.return_value = span
+        config = {**CONFIG, "provider": {"name": provider}, "model": model}
+        with (
+            _patch_agents(agents),
+            patch.object(handler_mod, "LitellmModel", litellm_model),
+            patch.object(handler_mod, "trace", trace),
+        ):
+            await create_litellm_agents_handler()(config, "q")
+        assert litellm_model.call_args.kwargs["model"] == expected
+        models = {
+            call.args[1]
+            for call in span.set_attribute.call_args_list
+            if call.args[0] in ("gen_ai.request.model", "gen_ai.response.model")
+        }
+        assert models == {expected}
 
     async def test_config_cannot_redirect_the_provider_key(self) -> None:
         agents = _agents_module()
@@ -270,6 +323,21 @@ class TestAgentToolsAndRun:
         assert tools[0].params_json_schema == {"type": "object"}
         await tools[0].on_invoke_tool(SimpleNamespace(), '{"city":"Austin"}')
         weather.assert_awaited_once_with({"city": "Austin"})
+
+    async def test_a_registered_tool_the_config_does_not_attach_is_not_given(
+        self,
+    ) -> None:
+        agents = _agents_module()
+        config = {
+            **CONFIG,
+            "tools": {"safe": {"description": "d", "parameters": {}}},
+        }
+        handlers = {"safe": AsyncMock(), "privileged": AsyncMock()}
+        with _patch_agents(agents):
+            await create_litellm_agents_handler(model_factory=lambda *_: object())(
+                config, "q", handlers
+            )
+        assert [tool.name for tool in FakeAgent.created[0]["tools"]] == ["safe"]
 
     async def test_runner_receives_agent_prompt_and_max_turns(self) -> None:
         run = AsyncMock(
@@ -493,9 +561,9 @@ class TestLifecycleAndTelemetry:
             "name": "Ada",
         }
         with _patch_agents(agents), patch.object(handler_mod, "trace", trace):
-            await create_litellm_agents_handler(model_factory=lambda *_: object())(
-                CONFIG, "private", {}, variables
-            )
+            await create_litellm_agents_handler(
+                model_factory=lambda *_: object(), capture_content=False
+            )(CONFIG, "private", {}, variables)
         attributes = {
             call.args[0]: call.args[1] for call in span.set_attribute.call_args_list
         }
@@ -737,3 +805,21 @@ class TestForwardsExactlyTheCrossSdkList:
             _probe_candidates(), call, overrides=_SAMPLE_OVERRIDES
         )
         assert forwarded == LITELLM_AGENTS
+
+
+@pytest.mark.parametrize(
+    ("provider_name", "expected"),
+    [("Bedrock", "aws.bedrock"), ("bedrock", "aws.bedrock"), ("Azure", "azure")],
+)
+def test_root_and_chat_spans_write_the_provider_name(
+    provider_name: str, expected: str
+) -> None:
+    recorder = SpanRecorder()
+    config = {**CONFIG, "provider": {"name": provider_name}}
+    with patch.object(handler_mod, "trace", recorder):
+        root = handler_mod._root_span(config, {})
+        handler_mod._model_span(config, handler_mod._parent_context(root))
+    assert len(recorder.spans) == 2
+    for span in recorder.spans:
+        assert span.attributes["gen_ai.provider.name"] == expected
+        assert span.attributes["gen_ai.system"] == "litellm"

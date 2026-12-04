@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from typing import Any
 
 from launchdarkly_ai_server import (
     AiConfigRep,
     LDContext,
+    NativeTool,
     ProviderHandler,
     RunUsage,
     SpanMessage,
@@ -21,12 +22,14 @@ from launchdarkly_ai_server import (
     end_unfinished_spans,
     image_block_to_url,
     is_content_blocks,
+    is_function_tool,
     parse_template,
     report_usage,
     set_input_content_attributes,
     set_output_content_attributes,
     set_tool_call_content_attributes,
     tool_result_string,
+    validate_max_retries,
 )
 from launchdarkly_ai_server.agui import TurnEmitter
 from launchdarkly_ai_server.lifecycle import effective_capture_content
@@ -69,7 +72,7 @@ from .spans import (
 #: so ``reasoning`` is forwarded with its ``effort`` and ``summary`` (see :func:`_rebuild_reasoning`)
 #: and no top-level ``reasoning_effort`` is read.
 #:
-#: This is the cross-SDK list for OpenAI Messages (TESTING.md section 1.12). The same list serves
+#: This is the cross-SDK list for OpenAI Messages. The same list serves
 #: ``invoke`` and ``stream`` (both read :func:`_forwarded_parameters`), so one config behaves the
 #: same whichever is called. ``max_tool_calls`` is marked not supported in TypeScript there: the JS
 #: ``openai`` SDK's ``responses.create`` has no such parameter, while this SDK's ``create`` and
@@ -105,8 +108,8 @@ _RESPONSES_MAPPING_KEYS = frozenset({"reasoning"})
 #:   builds.
 #: * ``response_id``, ``starting_after``: server-side state. Only ``.stream`` accepts them, to
 #:   resume an existing response rather than start a new one, and ``invoke`` has no equivalent.
-#: * ``store``, ``prompt_cache_retention``: data retention. They decide whether, and for how long,
-#:   the request and its cache stay on the server.
+#: * ``store``, ``prompt_cache_retention``, ``prompt_cache_options``: data retention. They decide
+#:   whether, and for how long, the request and its cache stay on the server.
 #: * ``metadata``, ``user``, ``safety_identifier``: identity and attribution. They say who the
 #:   request is for.
 #: * ``prompt``, ``instructions``: prompt content beyond the config's instructions. The handler
@@ -134,6 +137,7 @@ _RESPONSES_EXCLUDED_KEYS = frozenset(
         "starting_after",
         "store",
         "prompt_cache_retention",
+        "prompt_cache_options",
         "metadata",
         "user",
         "safety_identifier",
@@ -214,10 +218,9 @@ def _forwarded_parameters(config: AiConfigRep) -> dict[str, Any]:
     )
 
 
-def _build_tools(config_tools: dict[str, Any]) -> list[dict[str, Any]]:
-    # Not filtered to the tools that have a registered handler, unlike the TypeScript SDK. That
-    # difference predates this span work and changes what the model is offered, not what the span
-    # reports, so it stays as it is: the catalog recorded on the span is the catalog actually sent.
+def _build_tools(
+    config_tools: dict[str, Any], tool_handlers: Mapping[str, Any]
+) -> list[dict[str, Any]]:
     return [
         {
             "type": "function",
@@ -227,6 +230,9 @@ def _build_tools(config_tools: dict[str, Any]) -> list[dict[str, Any]]:
             "strict": False,
         }
         for name, tool in config_tools.items()
+        # Only a config tool with a function handler is offered: a missing handler or a
+        # NativeTool never reaches the model.
+        if is_function_tool(tool_handlers.get(name), name)
     ]
 
 
@@ -378,7 +384,7 @@ async def _run_model_turn(
 
 
 def create_openai_messages_handler(
-    *, capture_content: bool | None = None
+    *, capture_content: bool | None = None, max_retries: int | None = None
 ) -> ProviderHandler:
     """
     Creates a ``ProviderHandler`` for OpenAI (responses API).
@@ -386,28 +392,45 @@ def create_openai_messages_handler(
 
     Set *capture_content* to put prompts, model output, tool arguments and tool results on the
     emitted spans. ``None`` (the default) reads the process-wide default at invocation,
-    which is off until ``configure`` sets it. ``True`` or ``False`` overrides that default
-    for this handler. Conversation content is PII, so a run emits only metadata, meaning
-    models, token counts, timings and tool names, until capture is turned on.
+    which is on until ``configure`` turns it off. ``True`` or ``False`` overrides that default
+    for this handler. Conversation content is PII. An explicit ``False`` emits only metadata,
+    meaning models, token counts, timings and tool names.
+
+    Set *max_retries* to change how many times the ``AsyncOpenAI`` client retries a failed
+    request (a rate limit, a timeout, a 5xx) before the error reaches the handler. ``None`` (the
+    default) leaves the client's own default of 2 in place. Raise it when many calls share one
+    rate-limit window, as an evaluation run with many concurrent workers does: two retries is thin
+    when a whole batch hits the same window at once. The retries happen inside the client, so a
+    retried turn is still one ``chat`` span. Raises ``TypeError`` or ``ValueError`` when it is not
+    a non-negative int.
     """
-    report_usage("openai-messages.createOpenAIHandler", PACKAGE_NAME, __version__)
-    return _create_openai_messages_handler(capture_content=capture_content)
+    report_usage(
+        "openai-messages.createOpenAIMessagesHandler", PACKAGE_NAME, __version__
+    )
+    return _create_openai_messages_handler(
+        capture_content=capture_content, max_retries=max_retries
+    )
 
 
 def _create_openai_messages_handler(
-    *, capture_content: bool | None = None
+    *, capture_content: bool | None = None, max_retries: int | None = None
 ) -> ProviderHandler:
     """Non-reporting :func:`create_openai_messages_handler`, used by this package's wrappers."""
+    max_retries = validate_max_retries(max_retries)
     content_override = capture_content
     import importlib
 
     openai_mod = importlib.import_module("openai")
-    client = openai_mod.AsyncOpenAI()
+    # Passed only when set, so an omitted value keeps the vendor default rather than a copy of it.
+    client_options: dict[str, Any] = {}
+    if max_retries is not None:
+        client_options["max_retries"] = max_retries
+    client = openai_mod.AsyncOpenAI(**client_options)
 
     async def _call_impl(
         config: AiConfigRep,
         user_input: str = "",
-        tool_handlers: dict[str, Any] | None = None,
+        tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
         variables: dict[str, Any] | None = None,
         history: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
@@ -416,7 +439,7 @@ def _create_openai_messages_handler(
         th = tool_handlers or {}
         vs = variables or {}
 
-        span = start_root_span(config, vs)
+        span = start_root_span(config, vs, capture_content=capture_content)
         parent = parent_context_of(span)
         # Cleared by whichever path ends the root, so the `finally` can tell an open root from a
         # closed one without asking the span. A mock span answers `is_recording()` truthily, and
@@ -431,7 +454,10 @@ def _create_openai_messages_handler(
         run_usage = create_run_usage()
 
         try:
-            tools = _build_tools(config.get("tools") or {})
+            tools = _build_tools(config.get("tools") or {}, tool_handlers or {})
+            # A tool name in a model response is untrusted: resolve it only against what was
+            # offered.
+            offered = {tool["name"] for tool in tools}
             input_messages = _build_input_messages(config, user_input, vs, history)
             tool_definitions = to_tool_definitions(tools)
 
@@ -491,7 +517,7 @@ def _create_openai_messages_handler(
                     )
                     try:
                         args = json.loads(tc.arguments)
-                        handler_fn = th.get(tc.name)
+                        handler_fn = th.get(tc.name) if tc.name in offered else None
                         if not handler_fn or not callable(handler_fn):
                             raise ValueError(
                                 f'No handler registered for tool "{tc.name}"'
@@ -578,7 +604,7 @@ def _create_openai_messages_handler(
     def _stream_impl(
         config: AiConfigRep,
         user_input: str = "",
-        tool_handlers: dict[str, Any] | None = None,
+        tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
         variables: dict[str, Any] | None = None,
         history: list[dict[str, Any]] | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
@@ -612,7 +638,7 @@ async def _stream_gen(
     client: Any,
     config: AiConfigRep,
     user_input: str,
-    tool_handlers: dict[str, Any],
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
     variables: dict[str, Any],
     history: list[dict[str, Any]] | None = None,
     *,
@@ -626,7 +652,7 @@ async def _stream_gen(
     the root span is never ended, so it is never exported, and the whole run disappears from AI
     Config Monitoring along with the ``feature_flag`` event it carries.
     """
-    span = start_root_span(config, variables)
+    span = start_root_span(config, variables, capture_content=capture_content)
     parent = parent_context_of(span)
 
     ended: set[int] = set()
@@ -645,7 +671,9 @@ async def _stream_gen(
     cancelled = False
     emitter = TurnEmitter(capture_content=capture_content)
     try:
-        tools = _build_tools(config.get("tools") or {})
+        tools = _build_tools(config.get("tools") or {}, tool_handlers or {})
+        # A tool name in a model response is untrusted: resolve it only against what was offered.
+        offered = {tool["name"] for tool in tools}
         input_messages = _build_input_messages(config, user_input, variables, history)
         tool_definitions = to_tool_definitions(tools)
 
@@ -756,7 +784,11 @@ async def _stream_gen(
                 )
                 try:
                     args = json.loads(tc.arguments)
-                    handler_fn = tool_handlers.get(tc.name)
+                    handler_fn = (
+                        (tool_handlers or {}).get(tc.name)
+                        if tc.name in offered
+                        else None
+                    )
                     if not handler_fn or not callable(handler_fn):
                         raise ValueError(f'No handler registered for tool "{tc.name}"')
                     result = (
@@ -847,14 +879,17 @@ def openai_messages(
     **kwargs: Any,
 ) -> Any:
     """Convenience wrapper: creates a handler and calls config(...).invoke()."""
-    # Both are lifted out of kwargs: capture_content configures the handler, variables belong to
-    # the invocation. Leaving either in would pass it to config(), which takes neither, so a caller
-    # asking for content on spans got a TypeError instead of content.
+    # All three are lifted out of kwargs: capture_content and max_retries configure the handler,
+    # variables belong to the invocation. Leaving any in would pass it to config(), which takes
+    # none of them, so a caller asking for content on spans got a TypeError instead of content.
     report_usage("openai-messages.openaiMessages", PACKAGE_NAME, __version__)
     variables = kwargs.pop("variables", None)
     capture_content = kwargs.pop("capture_content", None)
+    max_retries = kwargs.pop("max_retries", None)
     return _config(
         key=config_key,
-        handler=_create_openai_messages_handler(capture_content=capture_content),
+        handler=_create_openai_messages_handler(
+            capture_content=capture_content, max_retries=max_retries
+        ),
         **kwargs,
     ).invoke(user_input, context, variables=variables)

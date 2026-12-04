@@ -54,16 +54,20 @@ def serving_provider(config: AiConfigRep) -> str:
 
     ``gen_ai.provider.name`` names who served the request, and its semconv enum has no
     ``langchain`` member, because LangChain is the framework, not the provider. Empty or
-    missing names fall back to ``openai``. ``gen_ai.system`` stays the literal ``langchain``.
+    missing names fall back to ``openai``, and Bedrock is written ``aws.bedrock``, its semconv
+    value. ``gen_ai.system`` stays the literal ``langchain``.
     See TELEMETRY-CONTRACT.md section 9.
     """
-    return str((config.get("provider") or {}).get("name") or "openai").lower()
+    provider = str((config.get("provider") or {}).get("name") or "openai").lower()
+    return "aws.bedrock" if provider == "bedrock" else provider
 
 
 # ─── Span starts ─────────────────────────────────────────────────────────────
 
 
-def start_root_span(config: AiConfigRep, variables: dict[str, Any]) -> Any:
+def start_root_span(
+    config: AiConfigRep, variables: dict[str, Any], *, capture_content: bool = False
+) -> Any:
     """Opens the ``invoke_agent`` root and returns it, or ``None`` when OTel is absent.
 
     The root is the only span carrying ``launchdarkly.*`` and the ``feature_flag`` event, so it is
@@ -76,7 +80,7 @@ def start_root_span(config: AiConfigRep, variables: dict[str, Any]) -> Any:
     set_model_identity_attributes(
         span, serving_provider(config), model_name(config), LEGACY_SYSTEM
     )
-    set_ld_span_attributes(span, variables)
+    set_ld_span_attributes(span, variables, capture_content=capture_content)
     return span
 
 

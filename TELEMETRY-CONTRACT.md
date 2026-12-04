@@ -98,6 +98,7 @@ able to tell from the trace which path ran.
 | `launchdarkly.stream.abandoned` | `True`, only when abandoned | `end_span_once` |
 | `gen_ai.evaluation.name` | judge config key, judge roots only | `with_judge_evaluation`, see section 4a |
 | `gen_ai.evaluation.score.value` | numeric score, judge roots only | `with_judge_evaluation`, see section 4a |
+| `gen_ai.evaluation.explanation` | judge reasoning, judge roots only, gated by section 7 | `with_judge_evaluation`, see section 4a |
 
 The root also carries one span event, `feature_flag`, with these event attributes:
 
@@ -105,6 +106,8 @@ The root also carries one span event, `feature_flag`, with these event attribute
 |---|---|
 | `feature_flag.key` | config key |
 | `feature_flag.provider.name` | `LaunchDarkly` |
+| `feature_flag.result.variant` | variation key, only when non-empty (graph spans may have none) |
+| `feature_flag.result.value` | with content capture on (the existing `capture_content` setting, including the `configure()` default) and a raw variation present: `json.dumps` of the variation as the LaunchDarkly SDK returned it (`_ldMeta` included), the same serialization as the `ldotel` tracing hook with value inclusion on. Otherwise, when the variation key is non-empty: `json.dumps` of the key (for example `"\"v1\""`), which also covers `graph()` roots. Otherwise absent (native-graph spans) |
 | `feature_flag.set.id` | environment id, only when present |
 | `feature_flag.context.id` | canonical context key, only when `variables.ldContext` has a usable identity |
 | `feature_flag.contextKeys` | compact JSON of per-kind keys, only when identity is present |
@@ -151,6 +154,11 @@ response, and one other reports a real per-turn model. Copy this table exactly.
 
 So four of the six handlers write the requested name everywhere, and section 3's table must be
 read through this one.
+
+For OpenCode's managed Bedrock route, `invoke_agent` and `chat` use the resolved OpenCode
+request ID, which can include the inference profile prefix. OpenCode assigns the assistant's
+`modelID` from its selected model before inference. Bedrock Converse does not expose a standard
+executed model field, so these spans omit `gen_ai.response.model`.
 
 ### `gen_ai.request.model` has one exception too
 
@@ -226,17 +234,38 @@ SDK writes a `gen_ai.evaluation.result` span event on that `invoke_agent` span:
 |---|---|
 | `gen_ai.evaluation.name` | judge config key |
 | `gen_ai.evaluation.score.value` | numeric score, only when the judge returned a finite number |
+| `gen_ai.evaluation.explanation` | the judge's reasoning, gated. See section 7 |
 
 The same keys are mirrored as span attributes, so section 2 lists them too.
 `gen_ai.evaluation.score.label` is not invented.
 The existing `track(evaluationMetricKey)` call is unchanged and still feeds AI Config Monitoring —
 a judge that returns a non-numeric score emits no evaluation event but still tracks the metric.
 
-`gen_ai.evaluation.explanation` is deliberately **not** emitted. The judge's reasoning is
-model-generated prose about the user's conversation — content, under section 7 — and content
-attributes require `captureContent` / `capture_content`, a handler-factory option this layer does
-not receive. The reasoning is still returned to the caller in `judgeResults` / `judge_results`;
-only the telemetry copy is withheld. Exporting it needs its own opt-in.
+`gen_ai.evaluation.explanation` is content under section 7. The judge's reasoning is
+model-generated prose about the user's conversation, so it follows the judge handler's own
+`capture_content` decision. It is written by default, and an explicit `False` on the judge's
+handler or the process default withholds it. The reasoning is always returned to the caller in
+`judgeResults` / `judge_results`; only the telemetry copy is gated.
+
+### Judge spans point at the run they graded
+
+A judge runs after the graded handler has ended its span, so its spans start a trace of their own,
+with their own `launchdarkly.run.id`. To tie them back, `run_judges` (inline) and `run_judge`
+(deferred) wrap each judge's run in `stamp_span_attributes`, so every SDK span of that run carries
+the graded run's identity, write-if-absent:
+
+| Span attribute | Value |
+|---|---|
+| `launchdarkly.judge.target.run.id` | graded run's `TrackData.runId` |
+| `launchdarkly.judge.target.config.key` | graded run's `TrackData.configKey` |
+| `launchdarkly.judge.target.variation.key` | graded run's `TrackData.variationKey` |
+
+The constants are `LD_JUDGE_TARGET_*` in `launchdarkly_ai_server/judges.py`. Inline judges read
+`base_track_data`; deferred judges read `JudgeTask.parent_track_data`. Each key is written only when
+its value is a non-empty string. They are identifiers, not content, so capture settings do not gate
+them. The judge's metric event already carries the graded `runId` in its `TrackData`; these
+attributes put the same link on the trace. Offline evaluations stamp `launchdarkly.evaluation_run.id`
+on every span of a row the same way.
 
 ---
 
@@ -397,12 +426,13 @@ error for an abandoned stream, so two dashboards would describe the same run dif
 Every handler factory takes `capture_content: bool | None = None`.
 
 `None` reads the process-wide default at invocation (`configure(options=SDKOptions(...))`), which
-is off. `True` or `False` overrides that default for the handler, and an explicit `False` wins
-over a configured `True`. A convenience wrapper's `capture_content` is the per-call override: when
-the caller passes it, that value is what the handler is built with; when they omit it, the wrapper
-passes `None` and the process default applies. Conversation content is personal data. A run emits
-only metadata, meaning models, token counts, timings and tool names, until capture is turned on.
-Turning it on sends the text of every request and response to whatever collector the SDK points at.
+is on. `True` or `False` overrides that default for the handler, and an explicit `False` wins
+over a configured `True`, including on offline evaluation spans. A convenience wrapper's
+`capture_content` is the per-call override: when the caller passes it, that value is what the
+handler is built with; when they omit it, the wrapper passes `None` and the process default
+applies. Conversation content is personal data. The default sends the text of every request and
+response to whatever collector the SDK points at. An explicit `False` emits only metadata, meaning
+models, token counts, timings and tool names.
 
 Guard twice, on purpose. The helper returns without writing when capture is off, which makes a
 forgotten call site harmless. The call site also checks before building the argument, which avoids
@@ -625,21 +655,17 @@ The two keys do not always hold the same value. In TypeScript the LangChain hand
 literal `langchain` on `gen_ai.system`, because `gen_ai.provider.name` means who served the model
 and its enumeration has no `langchain` member.
 
-Python does something different today, and this is a real behaviour change, not a port detail.
-The Python LangChain handlers set `gen_ai.system` to the configured provider name, lower-cased,
-falling back to the string `langchain` only when no provider is configured. So a Python span for
-an Anthropic-backed LangChain config currently reads `anthropic` where TypeScript reads
-`langchain`. Change Python to match TypeScript.
+Python matches TypeScript here. The Python LangChain handlers put the literal `langchain` on
+`gen_ai.system` (`LEGACY_SYSTEM` in `launchdarkly_ai_langchain_messages/spans.py`).
 
-And `gen_ai.provider.name` on the two LangChain handlers is not a passthrough of the configured
-provider. It is a binary choice: the configured name lower-cased if it equals `anthropic`,
-otherwise `openai`. Anything else, including Bedrock, Azure, Cohere, a typo, or an unset value,
-reports `openai`.
+`gen_ai.provider.name` on the two LangChain handlers is a passthrough of the configured provider
+(`serving_provider`): the name lower-cased, `openai` when it is unset or empty, with one mapping:
+a name that lower-cases to `bedrock` is written `aws.bedrock`, its semconv value. Azure, Cohere,
+a typo and any other name pass through lower-cased.
 
-That looks wrong and is deliberate. It mirrors which model class the handler actually
-instantiates, which is `ChatAnthropic` for Anthropic and `ChatOpenAI` for everything else. The
-attribute names who served the model, so it has to follow the class, not the config. Do not
-implement this as a passthrough.
+Evaluation spans write the configured provider on both keys (`_provider_name` in
+`launchdarkly_ai_server/evaluations/spans.py`): lower-cased, `aws.bedrock` for Bedrock, and
+empty, not `openai`, when no provider is configured.
 
 ---
 

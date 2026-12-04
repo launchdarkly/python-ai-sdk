@@ -4,7 +4,7 @@ import inspect
 import os
 import time
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -20,7 +20,14 @@ from .types import (
     TrackData,
     VariationMeta,
 )
-from .utils import model_stamps_from_meta, parse_usage, to_ld_context
+from .utils import (
+    _NO_FEATURE_FLAG_EVENT_KEY,
+    _SPAN_ATTRIBUTES_KEY,
+    _without_span_attributes,
+    model_stamps_from_meta,
+    parse_usage,
+    to_ld_context,
+)
 
 
 @asynccontextmanager
@@ -52,8 +59,12 @@ def _try_get_environment_id() -> str | None:
     return os.environ.get("LD_ENVIRONMENT_ID") or None
 
 
+def _same_event_key(key: str) -> str:
+    return key
+
+
 def wrap_tool_handlers(
-    tool_handlers: dict[str, Callable[..., Any] | NativeTool] | None,
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None,
     user_context: LDContext,
     track_data: TrackData,
 ) -> dict[str, Callable[..., Any]]:
@@ -126,22 +137,39 @@ def wrap_tool_handlers(
     return wrapped
 
 
+def _scope_tool_handlers(
+    config: AiConfigRep,
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None,
+) -> dict[str, Callable[..., Any] | NativeTool]:
+    """The registered tools the active config attaches, and no others.
+
+    ``config()`` and ``graph()`` resolve every tool the application registered,
+    across all variations. ``config["tools"]`` is the allowlist for this one, so
+    a handler only ever receives the tools in it: a tool the model names that
+    this variation did not attach has no implementation to reach. No ``tools``
+    means no tools.
+    """
+    tools = config.get("tools") if isinstance(config, dict) else None
+    if not isinstance(tools, dict) or not tool_handlers:
+        return {}
+    return {key: tool_handlers[key] for key in tools if key in tool_handlers}
+
+
 def _exposed_tool_keys(
     config: AiConfigRep,
-    tool_handlers: dict[str, Callable[..., Any] | NativeTool] | None,
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None,
 ) -> list[str]:
     """The tool keys this config offered the model, in declaration order.
 
-    The map handed to a handler can be wider -- ``config()`` merges a
-    ``Registry``'s tools in -- and only the offered set belongs in a trajectory.
-    Doubles as the "Tools available" list itself: a tool the config declares
-    but no implementation was registered for is still one the model could
-    call, so it belongs there even though the recorder can never observe it.
-    Excludes a routed graph node's synthetic ``__handoff_`` tools, for the
-    same reason ``TrajectoryRecorder.wrap`` excludes them from what it
-    records, and a ``NativeTool``: the provider executes it directly, so no
-    local recording is possible and listing it as available would read as
-    unused even when the model used it.
+    Doubles as the "Tools available" list itself, so it holds only what the
+    model could call: a config tool with a function implementation. A tool the
+    config declares but nothing implements is never offered, so listing it
+    would show a judge a tool the model never had. Excludes a routed graph
+    node's synthetic ``__handoff_`` tools, for the same reason
+    ``TrajectoryRecorder.wrap`` excludes them from what it records, and a
+    ``NativeTool``: the provider executes it directly, so no local recording is
+    possible and listing it as available would read as unused even when the
+    model used it.
     """
     tools = config.get("tools") if isinstance(config, dict) else None
     if not isinstance(tools, dict):
@@ -151,32 +179,38 @@ def _exposed_tool_keys(
         key
         for key in tools
         if not key.startswith(HANDOFF_TOOL_PREFIX)
+        and callable(handlers.get(key))
         and not isinstance(handlers.get(key), NativeTool)
     ]
 
 
-async def execute_and_track(
+def _handler_captures_content(handler: Any) -> bool:
+    """Effective content capture for a call made through *handler*.
+
+    A :class:`ProviderHandler` answers with its own override, else the process
+    default. A plain function has no setting, so it follows the process
+    default. The raw variation only reaches a handler that captures content.
+    """
+    capture = getattr(handler, "capture_content", None)
+    if isinstance(capture, bool):
+        return capture
+    from .lifecycle import effective_capture_content
+
+    return effective_capture_content(None)
+
+
+def make_track_data(
     *,
     config_key: str,
     config: AiConfigRep,
     meta: VariationMeta,
-    user_context: LDContext,
-    handler: ProviderHandler,
-    user_input: str | None = None,
-    tool_handlers: dict[str, Callable[..., Any] | NativeTool] | None = None,
-    variables: dict[str, Any] | None = None,
     graph_key: str | None = None,
-    history: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """
-    Calls *handler*, emits LD telemetry events, and returns
-    ``{usage, response, track_data}``.
-    """
-    from .lifecycle import get_client
-
-    environment_id = _try_get_environment_id()
+    run_id: str | None = None,
+    extra_track_data: dict[str, Any] | None = None,
+) -> TrackData:
+    """The ``TrackData`` every event of one run of *config* carries."""
     track_data: TrackData = {
-        "runId": str(uuid.uuid4()),
+        "runId": run_id or str(uuid.uuid4()),
         "configKey": config_key,
         "variationKey": meta.get("variationKey", "") if isinstance(meta, dict) else "",
         "version": meta.get("version", 1) if isinstance(meta, dict) else 1,
@@ -190,8 +224,91 @@ async def execute_and_track(
     }
     if graph_key:
         track_data["graphKey"] = graph_key
+    environment_id = _try_get_environment_id()
     if environment_id:
         track_data["environmentId"] = environment_id
+    if extra_track_data:
+        track_data.update(extra_track_data)
+    return track_data
+
+
+async def execute_and_track(
+    *,
+    config_key: str,
+    config: AiConfigRep,
+    meta: VariationMeta,
+    user_context: LDContext,
+    handler: ProviderHandler,
+    user_input: str | None = None,
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
+    variables: dict[str, Any] | None = None,
+    graph_key: str | None = None,
+    history: list[dict[str, Any]] | None = None,
+    run_id: str | None = None,
+    extra_track_data: dict[str, Any] | None = None,
+    span_attributes: dict[str, Any] | None = None,
+    feature_flag_event: bool = True,
+    evaluated_value: Any = None,
+) -> dict[str, Any]:
+    """
+    Calls *handler*, emits LD telemetry events, and returns
+    ``{usage, response, track_data}``. *evaluated_value* is the variation as
+    the LD SDK returned it; with content capture on it becomes the root
+    span's ``feature_flag.result.value``. ``feature_flag_event=False`` keeps
+    the ``feature_flag`` event off the handler's root span.
+    """
+    return await _execute_and_track(
+        config_key=config_key,
+        config=config,
+        meta=meta,
+        user_context=user_context,
+        handler=handler,
+        user_input=user_input,
+        tool_handlers=tool_handlers,
+        variables=variables,
+        graph_key=graph_key,
+        history=history,
+        run_id=run_id,
+        extra_track_data=extra_track_data,
+        span_attributes=span_attributes,
+        feature_flag_event=feature_flag_event,
+        evaluated_value=evaluated_value,
+    )
+
+
+async def _execute_and_track(
+    *,
+    config_key: str,
+    config: AiConfigRep,
+    meta: VariationMeta,
+    user_context: LDContext,
+    handler: ProviderHandler,
+    user_input: str | None = None,
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
+    variables: dict[str, Any] | None = None,
+    graph_key: str | None = None,
+    history: list[dict[str, Any]] | None = None,
+    run_id: str | None = None,
+    extra_track_data: dict[str, Any] | None = None,
+    span_attributes: dict[str, Any] | None = None,
+    feature_flag_event: bool = True,
+    evaluated_value: Any = None,
+    event_key: Callable[[str], str] | None = None,
+) -> dict[str, Any]:
+    """:func:`execute_and_track`, with each event key passed through
+    *event_key* before it is tracked. By default every key is sent as is. The
+    handler's tool-call events are not mapped."""
+    event_key = event_key or _same_event_key
+    from .lifecycle import get_client
+
+    track_data = make_track_data(
+        config_key=config_key,
+        config=config,
+        meta=meta,
+        graph_key=graph_key,
+        run_id=run_id,
+        extra_track_data=extra_track_data,
+    )
 
     client = get_client()
     ld_ctx = to_ld_context(client, user_context)
@@ -200,18 +317,28 @@ async def execute_and_track(
     # the recorder still sees a NativeTool and skips it -- wrapping the tracked
     # map would record the callable stub instead and show a judge a tool call
     # with an empty result. One recorder per invocation; they run concurrently.
+    tool_handlers = _scope_tool_handlers(config, tool_handlers)
     exposed_tool_keys = _exposed_tool_keys(config, tool_handlers)
     recorder = TrajectoryRecorder()
     tracked_tool_handlers = wrap_tool_handlers(
-        recorder.wrap(tool_handlers or {}, exposed=exposed_tool_keys),
+        recorder.wrap(tool_handlers, exposed=exposed_tool_keys),
         ld_ctx,
         track_data,
     )
     merged_variables: dict[str, Any] = {
-        **(variables or {}),
+        **_without_span_attributes(variables),
         "ldContext": {**user_context},
         "__ld": track_data,
     }
+    if span_attributes:
+        merged_variables[_SPAN_ATTRIBUTES_KEY] = dict(span_attributes)
+    if not feature_flag_event:
+        merged_variables[_NO_FEATURE_FLAG_EVENT_KEY] = True
+    # ``__ldValue`` is SDK-owned like ``__ld``: a caller-supplied one never
+    # reaches the handler.
+    merged_variables.pop("__ldValue", None)
+    if evaluated_value is not None and _handler_captures_content(handler):
+        merged_variables["__ldValue"] = evaluated_value
 
     start_time = time.monotonic()
 
@@ -221,22 +348,28 @@ async def execute_and_track(
         )
     except Exception:
         elapsed_ms = int((time.monotonic() - start_time) * 1000)
-        client.track("$ld:ai:duration:total", ld_ctx, track_data, elapsed_ms)
-        client.track("$ld:ai:generation:error", ld_ctx, track_data, 1)
+        client.track(event_key("$ld:ai:duration:total"), ld_ctx, track_data, elapsed_ms)
+        client.track(event_key("$ld:ai:generation:error"), ld_ctx, track_data, 1)
         raise
 
     elapsed_ms = int((time.monotonic() - start_time) * 1000)
-    client.track("$ld:ai:duration:total", ld_ctx, track_data, elapsed_ms)
-    client.track("$ld:ai:generation:success", ld_ctx, track_data, 1)
+    client.track(event_key("$ld:ai:duration:total"), ld_ctx, track_data, elapsed_ms)
+    client.track(event_key("$ld:ai:generation:success"), ld_ctx, track_data, 1)
 
     usage = parse_usage(result.get("usage") or {})
 
     if usage["total"] > 0:
-        client.track("$ld:ai:tokens:total", ld_ctx, track_data, usage["total"])
+        client.track(
+            event_key("$ld:ai:tokens:total"), ld_ctx, track_data, usage["total"]
+        )
     if usage["input"] > 0:
-        client.track("$ld:ai:tokens:input", ld_ctx, track_data, usage["input"])
+        client.track(
+            event_key("$ld:ai:tokens:input"), ld_ctx, track_data, usage["input"]
+        )
     if usage["output"] > 0:
-        client.track("$ld:ai:tokens:output", ld_ctx, track_data, usage["output"])
+        client.track(
+            event_key("$ld:ai:tokens:output"), ld_ctx, track_data, usage["output"]
+        )
 
     raw_output = result.get("output")
     response = raw_output if raw_output is not None else ""
@@ -262,10 +395,11 @@ async def execute_and_stream(
     user_context: LDContext,
     handler: ProviderHandler,
     user_input: str | None = None,
-    tool_handlers: dict[str, Callable[..., Any] | NativeTool] | None = None,
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
     variables: dict[str, Any] | None = None,
     graph_key: str | None = None,
     history: list[dict[str, Any]] | None = None,
+    evaluated_value: Any = None,
 ) -> AsyncGenerator[ExecuteStreamEvent, None]:
     """
     Streaming counterpart to ``execute_and_track``. Yields ``chunk`` events,
@@ -278,40 +412,31 @@ async def execute_and_stream(
     """
     from .lifecycle import get_client
 
-    environment_id = _try_get_environment_id()
-    track_data: TrackData = {
-        "runId": str(uuid.uuid4()),
-        "configKey": config_key,
-        "variationKey": meta.get("variationKey", "") if isinstance(meta, dict) else "",
-        "version": meta.get("version", 1) if isinstance(meta, dict) else 1,
-        "modelName": config.get("model", {}).get("name", "")
-        if isinstance(config, dict)
-        else "",
-        "providerName": config.get("provider", {}).get("name", "")
-        if isinstance(config, dict)
-        else "",
-        **model_stamps_from_meta(meta),
-    }
-    if graph_key:
-        track_data["graphKey"] = graph_key
-    if environment_id:
-        track_data["environmentId"] = environment_id
+    track_data = make_track_data(
+        config_key=config_key, config=config, meta=meta, graph_key=graph_key
+    )
 
     client = get_client()
     ld_ctx = to_ld_context(client, user_context)
 
+    tool_handlers = _scope_tool_handlers(config, tool_handlers)
     exposed_tool_keys = _exposed_tool_keys(config, tool_handlers)
     recorder = TrajectoryRecorder()
     tracked_tool_handlers = wrap_tool_handlers(
-        recorder.wrap(tool_handlers or {}, exposed=exposed_tool_keys),
+        recorder.wrap(tool_handlers, exposed=exposed_tool_keys),
         ld_ctx,
         track_data,
     )
     merged_variables: dict[str, Any] = {
-        **(variables or {}),
+        **_without_span_attributes(variables),
         "ldContext": {**user_context},
         "__ld": track_data,
     }
+    # ``__ldValue`` is SDK-owned like ``__ld``: a caller-supplied one never
+    # reaches the handler.
+    merged_variables.pop("__ldValue", None)
+    if evaluated_value is not None and _handler_captures_content(handler):
+        merged_variables["__ldValue"] = evaluated_value
 
     start_time = time.monotonic()
     full_text = ""

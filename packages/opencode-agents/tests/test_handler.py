@@ -80,6 +80,7 @@ def tool_part(
     name: str = "bash",
     raw_input: Any = None,
     output: Any = None,
+    error: str | None = None,
     part_id: str | None = None,
 ) -> dict[str, Any]:
     state: dict[str, Any] = {"status": status}
@@ -87,6 +88,8 @@ def tool_part(
         state["input"] = raw_input
     if output is not None:
         state["output"] = output
+    if error is not None:
+        state["error"] = error
     return bus(
         "message.part.updated",
         part={
@@ -209,6 +212,27 @@ class Script:
             found.extend(record.get("requests") or [])
         return found
 
+    @property
+    def session_bodies(self) -> list[dict[str, Any]]:
+        found: list[dict[str, Any]] = []
+        for record in self._records():
+            found.extend(record.get("session_bodies") or [])
+        return found
+
+    @property
+    def mcp_calls(self) -> list[dict[str, Any]]:
+        found: list[dict[str, Any]] = []
+        for record in self._records():
+            found.extend(record.get("mcp_calls") or [])
+        return found
+
+    @property
+    def mcp_disconnects(self) -> list[str]:
+        found: list[str] = []
+        for record in self._records():
+            found.extend(record.get("mcp_disconnects") or [])
+        return found
+
 
 _scripts: list[Script] = []
 
@@ -280,6 +304,68 @@ class TestSurface:
             }
         ) == ("amazon-bedrock", "claude")
 
+    @pytest.mark.parametrize(
+        ("provider", "model", "expected"),
+        [
+            (
+                "Bedrock",
+                {"name": "anthropic.claude-opus-5-5", "region": "us"},
+                ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
+            ),
+            (
+                "Bedrock",
+                {"name": "anthropic.claude-opus-5-5", "region": "global"},
+                ("amazon-bedrock", "global.anthropic.claude-opus-5-5"),
+            ),
+            (
+                "Bedrock",
+                {"name": "us.anthropic.claude-opus-5-5", "region": "us"},
+                ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
+            ),
+            (
+                "Bedrock",
+                {"name": "anthropic.claude-opus-5-5"},
+                ("amazon-bedrock", "anthropic.claude-opus-5-5"),
+            ),
+            (
+                "Anthropic",
+                {"name": "amazon-bedrock/anthropic.claude-opus-5-5", "region": "eu"},
+                ("amazon-bedrock", "eu.anthropic.claude-opus-5-5"),
+            ),
+            (
+                "Anthropic",
+                {"name": "bedrock/anthropic.claude-opus-5-5", "region": "us"},
+                ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
+            ),
+            (
+                "Bedrock",
+                {"name": "Bedrock/anthropic.claude-opus-5-5", "region": "global"},
+                ("amazon-bedrock", "global.anthropic.claude-opus-5-5"),
+            ),
+            (
+                "Bedrock",
+                {"name": "bedrock/anthropic.claude-opus-5-5"},
+                ("amazon-bedrock", "anthropic.claude-opus-5-5"),
+            ),
+            (
+                "Anthropic",
+                {"name": "claude-opus-5-5", "region": "us"},
+                ("anthropic", "claude-opus-5-5"),
+            ),
+            (
+                "Bedrock",
+                {"name": "anthropic/claude-opus-5-5", "region": "us"},
+                ("anthropic", "claude-opus-5-5"),
+            ),
+        ],
+    )
+    def test_bedrock_region_is_the_inference_profile_prefix(
+        self, provider: str, model: dict[str, Any], expected: tuple[str, str]
+    ) -> None:
+        assert (
+            default_model({"provider": {"name": provider}, "model": model}) == expected
+        )
+
     def test_provides_for_is_any_provider_in_agent_mode(self) -> None:
         handler, _script = playing([])
         assert handler.provides_for == ("*", "agent")
@@ -288,7 +374,19 @@ class TestSurface:
         import launchdarkly_ai_opencode_agents as package
 
         assert set(package.__all__) == {
+            "OpenCodeApplyPatch",
+            "OpenCodeBash",
+            "OpenCodeEdit",
+            "OpenCodeGlob",
+            "OpenCodeGrep",
+            "OpenCodeRead",
             "OpenCodeSessionError",
+            "OpenCodeSkill",
+            "OpenCodeTask",
+            "OpenCodeTodoWrite",
+            "OpenCodeWebFetch",
+            "OpenCodeWebSearch",
+            "OpenCodeWrite",
             "create_opencode_handler",
             "opencode_agents",
         }
@@ -776,6 +874,211 @@ class TestText:
         assert "done" not in seen
 
 
+@pytest.mark.parametrize("capture_content", [False, True])
+async def test_failed_tool_span(
+    monkeypatch: pytest.MonkeyPatch, capture_content: bool
+) -> None:
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+    from opentelemetry.trace import StatusCode
+
+    from launchdarkly_ai_opencode_agents import spans as span_module
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(span_module.trace, "get_tracer", provider.get_tracer)
+    error = "synthetic tool failure detail"
+    handler, _script = playing(
+        [
+            assistant_open("m1"),
+            tool_part("c1", "running", raw_input={"query": "example"}),
+            tool_part("c1", "error", error=error),
+            assistant_completed("m1"),
+        ],
+        capture_content=capture_content,
+    )
+    try:
+        await handler({"instructions": "Be brief.", "model": {"name": "m"}}, "hi")
+        spans = exporter.get_finished_spans()
+    finally:
+        provider.shutdown()
+
+    (tool,) = [span for span in spans if span.name == "execute_tool bash"]
+    (root,) = [span for span in spans if span.name == "invoke_agent"]
+    assert tool.parent == root.context
+    assert tool.end_time is not None
+    assert tool.status.status_code == StatusCode.ERROR
+    assert error not in str(tool.status.description)
+    assert error not in str([event.attributes for event in tool.events])
+    assert tool.attributes["gen_ai.operation.name"] == "execute_tool"
+    assert tool.attributes["gen_ai.tool.name"] == "bash"
+    assert tool.attributes["gen_ai.tool.call.id"] == "c1"
+    assert tool.attributes["error.type"] == "tool_error"
+    if capture_content:
+        assert tool.attributes["gen_ai.tool.call.result"] == error
+        assert json.loads(tool.attributes["gen_ai.tool.call.arguments"]) == {
+            "query": "example"
+        }
+    else:
+        assert "gen_ai.tool.call.result" not in tool.attributes
+        assert "gen_ai.tool.call.arguments" not in tool.attributes
+        assert error not in str(dict(tool.attributes))
+
+
+async def test_failed_tool_span_without_error_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An error state with no ``error`` field writes no result at all.
+
+    ``None`` must not become ``""`` or ``"null"``: a missing detail is not a
+    captured one, and the result attribute stays absent even with capture on.
+    """
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+    from opentelemetry.trace import StatusCode
+
+    from launchdarkly_ai_opencode_agents import spans as span_module
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(span_module.trace, "get_tracer", provider.get_tracer)
+    handler, _script = playing(
+        [
+            assistant_open("m1"),
+            tool_part("c1", "running", raw_input={"query": "example"}),
+            tool_part("c1", "error"),
+            assistant_completed("m1"),
+        ],
+        capture_content=True,
+    )
+    try:
+        await handler({"instructions": "Be brief.", "model": {"name": "m"}}, "hi")
+        spans = exporter.get_finished_spans()
+    finally:
+        provider.shutdown()
+
+    (tool,) = [span for span in spans if span.name == "execute_tool bash"]
+    assert tool.end_time is not None
+    assert tool.status.status_code == StatusCode.ERROR
+    assert tool.attributes["error.type"] == "tool_error"
+    assert "gen_ai.tool.call.result" not in tool.attributes
+    assert tool.attributes.get("gen_ai.tool.call.result") is None
+    assert json.loads(tool.attributes["gen_ai.tool.call.arguments"]) == {
+        "query": "example"
+    }
+
+
+@pytest.mark.parametrize("custom_resolver", [False, True])
+async def test_bedrock_model_spans_match_posted_request(
+    monkeypatch: pytest.MonkeyPatch, custom_resolver: bool
+) -> None:
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from launchdarkly_ai_opencode_agents import spans as span_module
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(span_module.trace, "get_tracer", provider.get_tracer)
+    model_id = (
+        "global.anthropic.claude-example"
+        if custom_resolver
+        else "us.anthropic.claude-example"
+    )
+    completion = assistant_completed("m1")
+    completion["properties"]["info"]["modelID"] = model_id
+    options = (
+        {"model": lambda _: ("amazon-bedrock", model_id)} if custom_resolver else {}
+    )
+    handler, script = playing([assistant_open("m1"), completion], **options)
+    try:
+        await handler(
+            {
+                "instructions": "Be brief.",
+                "model": {"name": "anthropic.claude-example", "region": "us"},
+                "provider": {"name": "Bedrock"},
+            },
+            "hi",
+        )
+        spans = exporter.get_finished_spans()
+    finally:
+        provider.shutdown()
+
+    assert script.messages[0]["model"] == {
+        "providerID": "amazon-bedrock",
+        "modelID": model_id,
+    }
+    assert {span.name for span in spans} == {"invoke_agent", f"chat {model_id}"}
+    for span in spans:
+        assert span.attributes["gen_ai.request.model"] == model_id
+        assert "gen_ai.response.model" not in span.attributes
+
+
+@pytest.mark.parametrize("capture_content", [False, True])
+async def test_completed_tool_span(
+    monkeypatch: pytest.MonkeyPatch, capture_content: bool
+) -> None:
+    """A completed tool spans OK, with its result behind the capture gate."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+    from opentelemetry.trace import StatusCode
+
+    from launchdarkly_ai_opencode_agents import spans as span_module
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(span_module.trace, "get_tracer", provider.get_tracer)
+    output = "file.txt"
+    handler, _script = playing(
+        [
+            assistant_open("m1"),
+            tool_part("c1", "running", raw_input={"command": "ls"}),
+            tool_part("c1", "completed", raw_input={"command": "ls"}, output=output),
+            assistant_completed("m1"),
+        ],
+        capture_content=capture_content,
+    )
+    try:
+        await handler({"instructions": "Be brief.", "model": {"name": "m"}}, "hi")
+        spans = exporter.get_finished_spans()
+    finally:
+        provider.shutdown()
+
+    (tool,) = [span for span in spans if span.name == "execute_tool bash"]
+    (root,) = [span for span in spans if span.name == "invoke_agent"]
+    assert tool.parent == root.context
+    assert tool.end_time is not None
+    assert tool.status.status_code == StatusCode.OK
+    assert "error.type" not in tool.attributes
+    assert tool.attributes["gen_ai.operation.name"] == "execute_tool"
+    assert tool.attributes["gen_ai.tool.name"] == "bash"
+    assert tool.attributes["gen_ai.tool.call.id"] == "c1"
+    if capture_content:
+        assert tool.attributes["gen_ai.tool.call.result"] == output
+        assert json.loads(tool.attributes["gen_ai.tool.call.arguments"]) == {
+            "command": "ls"
+        }
+    else:
+        assert "gen_ai.tool.call.result" not in tool.attributes
+        assert "gen_ai.tool.call.arguments" not in tool.attributes
+
+
 class TestStableStream:
     async def test_a_tool_does_not_close_the_stream(
         self, mock_ld_client: MagicMock
@@ -1184,6 +1487,10 @@ class TestInvocation:
         assert "{{response_to_evaluate}}" not in systems[1]
         assert "{{message_history}}" not in systems[1]
         assert "Hi" in systems[1]
+        # The judge calls with tool_handlers=None, so its session is deny-all.
+        assert script.session_bodies[1]["permission"] == [
+            {"permission": "*", "action": "deny", "pattern": "*"}
+        ]
 
     async def test_the_wrapper_posts_history_on_a_fresh_session(
         self, mock_ld_client: MagicMock
@@ -1539,8 +1846,11 @@ class TestProcess:
         assert argv[argv.index("--hostname") + 1] == "127.0.0.1"
         assert "--print-logs" not in argv
         assert "--log-level" not in argv
-        assert records[0]["cwd"] == str(script.cwd.resolve())
-        assert records[0]["config"] == str(script.config.resolve())
+        # The child records getcwd() and OPENCODE_CONFIG. On macOS /var is
+        # /private/var, and abspath does not resolve that symlink. Compare
+        # the resolved path on both sides.
+        assert Path(records[0]["cwd"]).resolve() == script.cwd.resolve()
+        assert Path(records[0]["config"]).resolve() == script.config.resolve()
         paths = [item["path"] for item in script.requests]
         assert "/event" in paths
         assert "/session" in paths
@@ -1605,11 +1915,13 @@ class TestProcess:
                 text_delta("m1", "p1", "Hi"),
                 assistant_completed("m1"),
             ],
-            delay_ready=0.6,
+            delay_ready=2.0,
         )
         handler = create_opencode_handler(**script.handler_args())
         async with handler:
-            async with asyncio.timeout(0.2):
+            # The boot is twice the timeout, so the test fails if boot moves inside it. The
+            # 1 s timeout leaves the stream itself room on a slow runner.
+            async with asyncio.timeout(1.0):
                 seen = [
                     event
                     async for event in await handler.stream(

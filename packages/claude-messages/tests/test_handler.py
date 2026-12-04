@@ -1,7 +1,6 @@
 """
 Tests for launchdarkly-ai-claude-messages handler.
-Covers §1.1–1.9 (generic handler tests).
-Reference: TESTING.md §1
+Covers the generic handler tests.
 """
 
 from __future__ import annotations
@@ -13,7 +12,7 @@ from types import SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
+import anthropic._base_client as _anthropic_base_client
 import pytest
 
 from tests.forwarding_spec import (
@@ -26,6 +25,10 @@ from tests.never_forwarded import (
     NEVER_FORWARDED_KEYS,
     find_leaks,
 )
+
+# anthropic>=1 builds its client on httpx2 and rejects an httpx client; use whichever it imports.
+httpx = getattr(_anthropic_base_client, "httpx2", None) or _anthropic_base_client.httpx
+
 
 # ---------------------------------------------------------------------------
 # Fake anthropic response helpers
@@ -90,6 +93,11 @@ CONFIG = {
     "provider": {"name": "Anthropic"},
     "instructions": "Be helpful.",
 }
+# A handler offers, and runs, only the tools its config attaches.
+CONFIG_WITH_TOOL = {
+    **CONFIG,
+    "tools": {"myTool": {"type": "function", "parameters": {}}},
+}
 
 
 @pytest.fixture
@@ -104,7 +112,7 @@ def mock_anthropic(mocker):
 
 
 # ---------------------------------------------------------------------------
-# §1.1 Factory function and metadata
+# Factory function and metadata
 # ---------------------------------------------------------------------------
 
 
@@ -138,7 +146,7 @@ class TestFactory:
 
 
 # ---------------------------------------------------------------------------
-# §1.2 Prompt construction
+# Prompt construction
 # ---------------------------------------------------------------------------
 
 
@@ -294,7 +302,7 @@ class TestPromptConstruction:
 
 
 # ---------------------------------------------------------------------------
-# §1.3 Tool conversion
+# Tool conversion
 # ---------------------------------------------------------------------------
 
 
@@ -317,7 +325,7 @@ class TestToolConversion:
             },
         }
         h = create_claude_messages_handler()
-        await h(config, "q", {}, {})
+        await h(config, "q", {name: lambda _: "" for name in config["tools"]}, {})
         call_kwargs = mock_anthropic.messages.create.call_args.kwargs
         tools = call_kwargs.get("tools", [])
         assert len(tools) == 1
@@ -336,7 +344,7 @@ class TestToolConversion:
             },
         }
         h = create_claude_messages_handler()
-        await h(config, "q", {}, {})
+        await h(config, "q", {name: lambda _: "" for name in config["tools"]}, {})
         call_kwargs = mock_anthropic.messages.create.call_args.kwargs
         assert len(call_kwargs.get("tools", [])) == 2
 
@@ -367,13 +375,13 @@ class TestToolConversion:
             },
         }
         h = create_claude_messages_handler()
-        await h(config, "q", {}, {})
+        await h(config, "q", {name: lambda _: "" for name in config["tools"]}, {})
         tools = mock_anthropic.messages.create.call_args.kwargs.get("tools", [])
         assert "custom" in tools[0]["input_schema"].get("properties", {})
 
 
 # ---------------------------------------------------------------------------
-# §1.4 Tool execution loop
+# Tool execution loop
 # ---------------------------------------------------------------------------
 
 
@@ -390,7 +398,7 @@ class TestModelParametersForwarding:
         h = create_claude_messages_handler()
         await h(config, "q", {}, {})
         call_kwargs = mock_anthropic.messages.create.call_args.kwargs
-        assert call_kwargs["top_p"] == 0.5
+        assert call_kwargs["extra_body"]["top_p"] == 0.5
 
     async def test_max_tokens_default_preserved_without_parameters(
         self, mock_anthropic: MagicMock
@@ -423,17 +431,21 @@ class TestModelParametersForwarding:
 
         config = {
             **CONFIG,
+            "tools": {
+                "search": {"name": "search", "type": "function", "parameters": {}}
+            },
             "model": {
                 **CONFIG["model"],
                 "parameters": {
                     "model": "not-the-real-model",
                     "messages": "not-the-real-messages",
                     "system": "not-the-real-system",
+                    "tools": [{"name": "not-the-real-tool", "input_schema": {}}],
                 },
             },
         }
         h = create_claude_messages_handler()
-        await h(config, "q", {}, {})
+        await h(config, "q", {"search": lambda _: ""}, {})
         call_kwargs = mock_anthropic.messages.create.call_args.kwargs
         assert call_kwargs["model"] == CONFIG["model"]["name"]
         assert call_kwargs["messages"] != "not-the-real-messages"
@@ -441,6 +453,8 @@ class TestModelParametersForwarding:
             "system" not in call_kwargs
             or call_kwargs["system"] != "not-the-real-system"
         )
+        assert [t["name"] for t in call_kwargs["tools"]] == ["search"]
+        assert "not-the-real-tool" not in str(call_kwargs)
 
     async def test_call_unchanged_when_no_parameters_set(
         self, mock_anthropic: MagicMock
@@ -470,7 +484,7 @@ class TestModelParametersForwarding:
         async for _event in gen:
             pass
         call_kwargs = mock_anthropic.messages.stream.call_args.kwargs
-        assert call_kwargs["top_p"] == 0.3
+        assert call_kwargs["extra_body"]["top_p"] == 0.3
 
     async def test_top_p_and_max_tokens_reach_the_wire(self) -> None:
         """Intercepts the real outgoing HTTP request with an httpx MockTransport, rather than
@@ -507,13 +521,15 @@ class TestModelParametersForwarding:
             **CONFIG,
             "model": {
                 **CONFIG["model"],
-                "parameters": {"top_p": 0.4, "max_tokens": 256},
+                "parameters": {"temperature": 0.2, "top_p": 0.4, "max_tokens": 256},
             },
         }
         with patch("anthropic.AsyncAnthropic", return_value=real_client):
             h = create_claude_messages_handler()
         await h(config, "q", {}, {})
 
+        # anthropic>=1 rejects these as keyword arguments; they still reach the wire via extra_body.
+        assert captured["body"]["temperature"] == 0.2
         assert captured["body"]["top_p"] == 0.4
         assert captured["body"]["max_tokens"] == 256
 
@@ -550,8 +566,7 @@ class TestModelParametersForwarding:
         h = create_claude_messages_handler()
         await h(config, "q", {}, {})
         call_kwargs = mock_anthropic.messages.create.call_args.kwargs
-        assert call_kwargs["top_p"] == 0.5
-        assert "extra_body" not in call_kwargs
+        assert call_kwargs["extra_body"] == {"top_p": 0.5}
 
     async def test_stream_key_is_never_forwarded(
         self, mock_anthropic: MagicMock
@@ -740,7 +755,7 @@ class TestToolExecutionLoop:
 
 
 # ---------------------------------------------------------------------------
-# §1.5 Telemetry
+# Telemetry
 # ---------------------------------------------------------------------------
 # Span recording
 # ---------------------------------------------------------------------------
@@ -886,7 +901,7 @@ class TestSpanTree:
 
         with ctx:
             await create_claude_messages_handler()(
-                CONFIG, "q", {"myTool": lambda _: "result"}, {}
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "result"}, {}
             )
         assert len(rec.named("chat ")) == 2
 
@@ -906,7 +921,7 @@ class TestSpanTree:
 
         with ctx:
             await create_claude_messages_handler()(
-                CONFIG, "q", {"myTool": lambda _: "result"}, {}
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "result"}, {}
             )
         tools = rec.named("execute_tool ")
         assert len(tools) == 1
@@ -932,7 +947,7 @@ class TestSpanTree:
 
         with ctx:
             await create_claude_messages_handler()(
-                CONFIG, "q", {"myTool": lambda _: "r"}, {}
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "r"}, {}
             )
         assert rec.named("execute_tool ")[0].context == ("context-of", rec.root)
 
@@ -950,7 +965,7 @@ class TestSpanTree:
 
         with ctx:
             await create_claude_messages_handler()(
-                CONFIG, "q", {"myTool": lambda _: "r"}, {}
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "r"}, {}
             )
         assert [s.ended for s in rec.spans] == [1] * len(rec.spans)
 
@@ -1007,7 +1022,9 @@ class TestRootSpanAttributes:
         assert attrs["launchdarkly.variation.key"] == "v"
         assert attrs["launchdarkly.run.id"] == "r"
         assert attrs["launchdarkly.graph.key"] == "g"
-        assert [n for n, _ in rec.root.events] == ["feature_flag"]
+        assert [
+            name for name, _ in rec.root.events if not name.startswith("gen_ai.content")
+        ] == ["feature_flag"]
 
     async def test_child_spans_carry_no_launchdarkly_identity(
         self, mock_anthropic: MagicMock
@@ -1027,7 +1044,7 @@ class TestRootSpanAttributes:
         variables = {"__ld": {"configKey": "k", "variationKey": "v", "runId": "r"}}
         with ctx:
             await create_claude_messages_handler()(
-                CONFIG, "q", {"myTool": lambda _: "r"}, variables
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "r"}, variables
             )
         for child in rec.spans[1:]:
             assert not [k for k in child.attributes if k.startswith("launchdarkly.")]
@@ -1054,7 +1071,7 @@ class TestRootSpanAttributes:
 
         with ctx:
             await create_claude_messages_handler()(
-                CONFIG, "q", {"myTool": lambda _: "r"}, {}
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "r"}, {}
             )
         assert rec.root.attributes["gen_ai.usage.input_tokens"] == 30
         assert rec.root.attributes["gen_ai.usage.output_tokens"] == 3
@@ -1154,7 +1171,7 @@ class TestChatSpanAttributes:
 
         with ctx:
             await create_claude_messages_handler()(
-                CONFIG, "q", {"myTool": lambda _: "r"}, {}
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "r"}, {}
             )
         first = rec.named("chat ")[0]
         assert first.attributes["gen_ai.response.finish_reasons"] == ["tool_calls"]
@@ -1188,15 +1205,29 @@ class TestChatSpanAttributes:
 class TestContentCapture:
     """TELEMETRY-CONTRACT.md section 7."""
 
-    async def test_emits_no_content_at_all_by_default(
-        self, mock_anthropic: MagicMock
-    ) -> None:
-        # Conversation content is PII. This is the assertion worth pinning hardest.
+    async def test_emits_content_by_default(self, mock_anthropic: MagicMock) -> None:
         ctx, rec = _recording()
         from launchdarkly_ai_claude_messages import create_claude_messages_handler
 
         with ctx:
             await create_claude_messages_handler()(CONFIG, "q", {}, {})
+        assert any(
+            "gen_ai.input.messages" in span.attributes
+            or any(key.startswith("gen_ai.prompt") for key in span.attributes)
+            for span in rec.spans
+        )
+
+    async def test_emits_no_content_when_capture_content_is_false(
+        self, mock_anthropic: MagicMock
+    ) -> None:
+        # An explicit false still strips conversation content. This is the opt-out.
+        ctx, rec = _recording()
+        from launchdarkly_ai_claude_messages import create_claude_messages_handler
+
+        with ctx:
+            await create_claude_messages_handler(capture_content=False)(
+                CONFIG, "q", {}, {}
+            )
         for span in rec.spans:
             content_keys = [
                 k
@@ -1269,7 +1300,7 @@ class TestContentCapture:
 
         with ctx:
             await create_claude_messages_handler(capture_content=True)(
-                CONFIG, "q", {"myTool": lambda _: "72F"}, {}
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "72F"}, {}
             )
         tool = rec.named("execute_tool ")[0]
         assert tool.attributes["gen_ai.tool.call.arguments"] == '{"city": "NYC"}'
@@ -1292,7 +1323,7 @@ class TestContentCapture:
 
 
 # ---------------------------------------------------------------------------
-# §1.6 Error handling
+# Error handling
 # ---------------------------------------------------------------------------
 
 
@@ -1350,7 +1381,9 @@ class TestErrorHandling:
         from launchdarkly_ai_claude_messages import create_claude_messages_handler
 
         with ctx, pytest.raises(RuntimeError, match="tool exploded"):
-            await create_claude_messages_handler()(CONFIG, "q", {"myTool": _boom}, {})
+            await create_claude_messages_handler()(
+                CONFIG_WITH_TOOL, "q", {"myTool": _boom}, {}
+            )
         tool = rec.named("execute_tool ")[0]
         assert len(tool.exceptions) == 1
         assert StatusCode.ERROR in tool.statuses
@@ -1376,7 +1409,7 @@ class TestErrorHandling:
 
         with ctx, pytest.raises(RuntimeError):
             await create_claude_messages_handler()(
-                CONFIG, "q", {"myTool": lambda _: "r"}, {}
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "r"}, {}
             )
         assert rec.root.attributes["gen_ai.usage.input_tokens"] == 40
         assert rec.root.attributes["gen_ai.usage.output_tokens"] == 7
@@ -1406,7 +1439,7 @@ class TestErrorHandling:
 
 
 # ---------------------------------------------------------------------------
-# §1.9 Structured output (outputFormat)
+# Structured output (outputFormat)
 # ---------------------------------------------------------------------------
 
 
@@ -1460,7 +1493,7 @@ class TestOutputFormat:
 
 
 # ---------------------------------------------------------------------------
-# §1.7 Convenience export
+# Convenience export
 # ---------------------------------------------------------------------------
 
 
@@ -1508,7 +1541,7 @@ class TestConvenienceExport:
 
 
 # ---------------------------------------------------------------------------
-# §1.8 Streaming
+# Streaming
 # ---------------------------------------------------------------------------
 
 
@@ -1617,7 +1650,12 @@ class TestStreaming:
                 return [
                     event
                     async for event in await handler.stream(
-                        CONFIG, "q", {"search": search}
+                        {
+                            **CONFIG,
+                            "tools": {"search": {"type": "function", "parameters": {}}},
+                        },
+                        "q",
+                        {"search": search},
                     )
                 ]
 
@@ -1706,7 +1744,15 @@ class TestStreaming:
         ):
             handler = create_claude_messages_handler()
             async for event in await handler.stream(
-                CONFIG, "q", {"boom": boom, "later": lambda _args: "ok"}
+                {
+                    **CONFIG,
+                    "tools": {
+                        "boom": {"type": "function", "parameters": {}},
+                        "later": {"type": "function", "parameters": {}},
+                    },
+                },
+                "q",
+                {"boom": boom, "later": lambda _args: "ok"},
             ):
                 seen.append(event)
         results = {
@@ -1828,12 +1874,12 @@ class TestStreaming:
 
 
 # ---------------------------------------------------------------------------
-# §1.2 Path C — None user_input must not produce None content
+# None user_input must not produce None content
 # ---------------------------------------------------------------------------
 
 
 class TestNoneUserInput:
-    """TESTING.md §1.2 Path C: When user_input is None, the user-role message
+    """When user_input is None, the user-role message
     content sent to the provider must be '' not None."""
 
     async def test_none_user_input_instructions_path_no_none_content(
@@ -1864,12 +1910,12 @@ class TestNoneUserInput:
 
 
 # ---------------------------------------------------------------------------
-# §1.10 MAX_STEPS cap
+# MAX_STEPS cap
 # ---------------------------------------------------------------------------
 
 
 class TestMaxStepsCap:
-    """TESTING.md §1.10: The tool loop must break with an error after MAX_STEPS (5) iterations."""
+    """The tool loop must break with an error after MAX_STEPS (5) iterations."""
 
     def _tool_use_response(self, id: str = "tu1") -> MagicMock:
         return _anthropic_response(
@@ -1957,7 +2003,7 @@ class TestMaxStepsCap:
 
 
 # ---------------------------------------------------------------------------
-# §1.5 Streaming telemetry (Appendix A.5 — do not patch _HAS_OTEL=False)
+# Streaming telemetry (do not patch _HAS_OTEL=False)
 # ---------------------------------------------------------------------------
 
 
@@ -2089,7 +2135,7 @@ class TestStreamingTelemetry:
         assert StatusCode.ERROR in rec.root.statuses
         assert rec.root.ended == 1
 
-    async def test_emits_no_content_by_default_on_the_streaming_path(
+    async def test_emits_content_by_default_on_the_streaming_path(
         self, mock_anthropic: MagicMock
     ) -> None:
         self._patch_stream(mock_anthropic, ["hi"])
@@ -2098,6 +2144,20 @@ class TestStreamingTelemetry:
 
         with ctx:
             async for _ in await create_claude_messages_handler().stream(CONFIG, "q"):
+                pass
+        assert any("gen_ai.input.messages" in span.attributes for span in rec.spans)
+
+    async def test_emits_no_content_when_capture_is_false_on_the_streaming_path(
+        self, mock_anthropic: MagicMock
+    ) -> None:
+        self._patch_stream(mock_anthropic, ["hi"])
+        ctx, rec = _recording()
+        from launchdarkly_ai_claude_messages import create_claude_messages_handler
+
+        with ctx:
+            async for _ in await create_claude_messages_handler(
+                capture_content=False
+            ).stream(CONFIG, "q"):
                 pass
         for span in rec.spans:
             assert [k for k in span.attributes if k.startswith("gen_ai.prompt")] == []
@@ -2334,7 +2394,7 @@ class TestToolSpanNeverLeaks:
 
         with ctx, pytest.raises(TypeError):
             await create_claude_messages_handler(capture_content=True)(
-                CONFIG, "q", {"myTool": lambda _: _Unserialisable()}, {}
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: _Unserialisable()}, {}
             )
 
         tool_spans = rec.named("execute_tool ")
@@ -2387,7 +2447,7 @@ class TestOpenToolSpanIsNeverLeaked:
         ctx, rec = _recording()
         with ctx, pytest.raises(asyncio.CancelledError):
             async for _ in await create_claude_messages_handler().stream(
-                CONFIG, "q", {"myTool": _cancelled_tool}
+                CONFIG_WITH_TOOL, "q", {"myTool": _cancelled_tool}
             ):
                 pass
 
@@ -2831,7 +2891,7 @@ class TestInvokeAndStreamForwardTheSameKeys:
         call_kwargs = mock_anthropic.messages.create.call_args.kwargs
         assert "output_format" not in call_kwargs
         assert call_kwargs["output_config"] == {"effort": "low"}
-        assert call_kwargs["top_p"] == 0.4
+        assert call_kwargs["extra_body"]["top_p"] == 0.4
 
     async def test_stream(self, mock_anthropic: MagicMock) -> None:
         import launchdarkly_ai_claude_messages.spans as spans_mod
@@ -2847,7 +2907,7 @@ class TestInvokeAndStreamForwardTheSameKeys:
         call_kwargs = mock_anthropic.messages.stream.call_args.kwargs
         assert "output_format" not in call_kwargs
         assert call_kwargs["output_config"] == {"effort": "low"}
-        assert call_kwargs["top_p"] == 0.4
+        assert call_kwargs["extra_body"]["top_p"] == 0.4
 
 
 class TestOutputConfigKeepsOnlyEffort:
@@ -2998,7 +3058,9 @@ class TestTypedObjectsAreRebuilt:
     def test_a_missing_or_unknown_type_or_required_sub_key_is_dropped(
         self, parameters: dict[str, Any]
     ) -> None:
-        assert self._forwarded({**parameters, "top_p": 0.4}) == {"top_p": 0.4}
+        assert self._forwarded({**parameters, "top_p": 0.4}) == {
+            "extra_body": {"top_p": 0.4}
+        }
 
     @pytest.mark.parametrize(
         ("key", "value", "expected"),
@@ -3050,6 +3112,11 @@ class TestTypedObjectsAreRebuilt:
 
         from launchdarkly_ai_claude_messages.handler import _TYPED_OBJECT_SHAPES
 
+        # Thinking variants newer anthropic releases declare that the handler does not forward yet
+        # (the API takes them; a config that sets one is dropped, not an error). Add one to
+        # ``_TYPED_OBJECT_SHAPES`` and remove it here to forward it.
+        not_forwarded_thinking = {"between_tools"}
+
         def shapes(*variants: Any) -> dict[str, tuple[frozenset[str], frozenset[str]]]:
             # The SDK's TypedDicts are total=False with ``Required[...]`` under postponed
             # annotations, so ``__required_keys__`` is empty; read ``Required`` from the hints.
@@ -3067,8 +3134,11 @@ class TestTypedObjectsAreRebuilt:
                 )
             return out
 
+        sdk_thinking = shapes(*typing.get_args(ThinkingConfigParam))
+        for kind in not_forwarded_thinking:
+            sdk_thinking.pop(kind, None)
         assert _TYPED_OBJECT_SHAPES == {
-            "thinking": shapes(*typing.get_args(ThinkingConfigParam)),
+            "thinking": sdk_thinking,
             "tool_choice": shapes(*typing.get_args(ToolChoiceParam)),
             "cache_control": shapes(CacheControlEphemeralParam),
         }
@@ -3092,7 +3162,7 @@ class TestMalformedObjectValuesAreDropped:
         assert not {"thinking", "cache_control", "output_config", "tool_choice"} & set(
             kwargs
         )
-        assert kwargs["top_p"] == 0.4
+        assert kwargs["extra_body"]["top_p"] == 0.4
 
     async def test_invoke(self, mock_anthropic: MagicMock) -> None:
         from launchdarkly_ai_claude_messages import create_claude_messages_handler
@@ -3127,3 +3197,188 @@ class TestMalformedObjectValuesAreDropped:
         await create_claude_messages_handler()(config, "q", {}, {})
         kwargs = mock_anthropic.messages.create.call_args.kwargs
         assert kwargs["output_config"] == {"effort": "low"}
+
+
+class TestMaxRetries:
+    """`max_retries` reaches the `AsyncAnthropic` client the factory builds, and only when set.
+
+    The client's own retries are the right layer for rate limits, so an omitted value must leave the
+    vendor default in place rather than replace it, and nothing may ever turn retries off.
+    """
+
+    def _build(
+        self, monkeypatch: pytest.MonkeyPatch, **kwargs: Any
+    ) -> tuple[Any, Any, MagicMock]:
+        import anthropic
+
+        from launchdarkly_ai_claude_messages import create_claude_messages_handler
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+        real_client = anthropic.AsyncAnthropic
+        built: list[Any] = []
+
+        def _construct(**options: Any) -> Any:
+            built.append(real_client(**options))
+            return built[-1]
+
+        with patch("anthropic.AsyncAnthropic", side_effect=_construct) as ctor:
+            handler = create_claude_messages_handler(**kwargs)
+        return handler, built[0], ctor
+
+    def test_value_reaches_the_constructed_client(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _handler, client, _ctor = self._build(monkeypatch, max_retries=7)
+        assert client.max_retries == 7
+
+    def test_omitted_value_keeps_the_vendor_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import anthropic
+
+        _handler, client, ctor = self._build(monkeypatch)
+        assert "max_retries" not in ctor.call_args.kwargs
+        assert client.max_retries == anthropic.DEFAULT_MAX_RETRIES
+
+    def test_explicit_zero_is_the_callers_choice(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _handler, client, _ctor = self._build(monkeypatch, max_retries=0)
+        assert client.max_retries == 0
+
+    @pytest.mark.parametrize("value", [True, 2.5, "3"])
+    def test_non_integer_is_refused_at_construction(self, value: Any) -> None:
+        from launchdarkly_ai_claude_messages import create_claude_messages_handler
+
+        with patch("anthropic.AsyncAnthropic") as ctor:
+            with pytest.raises(TypeError, match="max_retries"):
+                create_claude_messages_handler(max_retries=value)
+        ctor.assert_not_called()
+
+    def test_negative_is_refused_at_construction(self) -> None:
+        from launchdarkly_ai_claude_messages import create_claude_messages_handler
+
+        with patch("anthropic.AsyncAnthropic") as ctor:
+            with pytest.raises(ValueError, match="max_retries"):
+                create_claude_messages_handler(max_retries=-1)
+        ctor.assert_not_called()
+
+    async def test_config_cannot_set_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import launchdarkly_ai_claude_messages.spans as spans_mod
+
+        handler, client, _ctor = self._build(monkeypatch, max_retries=3)
+        config = {
+            **CONFIG,
+            "model": {**CONFIG["model"], "parameters": {"max_retries": 50}},
+        }
+        create = AsyncMock(return_value=_anthropic_response([_text_block("hi")]))
+        with (
+            patch.object(spans_mod, "_HAS_OTEL", False),
+            patch.object(client.messages, "create", create),
+        ):
+            await handler(config, "q", {}, {})
+        assert client.max_retries == 3
+        # A per-request max_retries would override the client's, so it must not be forwarded.
+        assert "max_retries" not in create.call_args.kwargs
+
+    async def test_invoke_and_stream_share_the_configured_client(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import launchdarkly_ai_claude_messages.spans as spans_mod
+
+        handler, client, ctor = self._build(monkeypatch, max_retries=7)
+        create = AsyncMock(return_value=_anthropic_response([_text_block("hi")]))
+        stream = MagicMock(return_value=_make_stream_context(["hi"])[0])
+        with (
+            patch.object(spans_mod, "_HAS_OTEL", False),
+            patch.object(client.messages, "create", create),
+            patch.object(client.messages, "stream", stream),
+        ):
+            await handler(CONFIG, "q", {}, {})
+            async for _event in await handler.stream(CONFIG, "q"):
+                pass
+        create.assert_awaited_once()
+        assert "max_retries" not in create.call_args.kwargs
+        stream.assert_called_once()
+        assert "max_retries" not in stream.call_args.kwargs
+        # One client, built once, serves both paths, so both get its retry count.
+        assert ctor.call_count == 1
+        assert client.max_retries == 7
+
+    def test_convenience_wrapper_forwards_it_to_the_factory(self) -> None:
+        import launchdarkly_ai_claude_messages.handler as handler_mod
+
+        factory = MagicMock()
+        fake_config = MagicMock()
+        with (
+            patch.object(handler_mod, "_create_claude_messages_handler", factory),
+            patch.object(handler_mod, "_config", fake_config),
+        ):
+            handler_mod.claude_messages("k", "q", {}, max_retries=6)
+        assert factory.call_args.kwargs["max_retries"] == 6
+        # config() takes no such argument, so leaving it in kwargs would raise TypeError.
+        assert "max_retries" not in fake_config.call_args.kwargs
+
+
+_SAFE_TOOL = {"safe": {"type": "function", "parameters": {}}}
+
+
+class TestUnofferedToolsFailClosed:
+    """A tool name in a model response is untrusted. The handler resolves it only
+    against the tools it offered, and raises naming the tool otherwise: a name
+    registered nowhere, a registered tool the config does not attach, and an
+    attribute name all fail, and no registered handler runs."""
+
+    @pytest.mark.parametrize("path", ["invoke", "stream"])
+    @pytest.mark.parametrize("name", ["ghost", "privileged", "__class__"])
+    async def test_rejects_a_tool_it_did_not_offer(
+        self, mock_anthropic: MagicMock, path: str, name: str
+    ) -> None:
+        from launchdarkly_ai_claude_messages import create_claude_messages_handler
+
+        privileged = MagicMock(return_value="ran")
+        handlers = {"safe": MagicMock(return_value="ok"), "privileged": privileged}
+        config = {**CONFIG, "tools": _SAFE_TOOL}
+        h = create_claude_messages_handler()
+        with pytest.raises(ValueError, match=f'tool "{name}"'):
+            if path == "invoke":
+                mock_anthropic.messages.create = AsyncMock(
+                    return_value=_anthropic_response(
+                        [_tool_use_block(name)], stop_reason="tool_use"
+                    )
+                )
+                await h(config, "q", handlers, {})
+            else:
+                ctx, final = _make_stream_context([])
+                final.stop_reason = "tool_use"
+                final.content = [_tool_use_block(name)]
+                mock_anthropic.messages.stream = MagicMock(return_value=ctx)
+                async for _ in await h.stream(config, "q", handlers, {}):
+                    pass
+        privileged.assert_not_called()
+
+    @pytest.mark.parametrize("path", ["invoke", "stream"])
+    async def test_offers_only_config_tools_with_a_function_handler(
+        self, mock_anthropic: MagicMock, path: str
+    ) -> None:
+        from launchdarkly_ai_claude_messages import create_claude_messages_handler
+
+        config = {
+            **CONFIG,
+            "tools": {**_SAFE_TOOL, "missing": {"type": "function", "parameters": {}}},
+        }
+        handlers = {"safe": MagicMock(), "privileged": MagicMock()}
+        h = create_claude_messages_handler()
+        if path == "invoke":
+            mock_anthropic.messages.create = AsyncMock(
+                return_value=_anthropic_response([_text_block("done")])
+            )
+            await h(config, "q", handlers, {})
+            sent = mock_anthropic.messages.create.call_args.kwargs["tools"]
+        else:
+            ctx, _ = _make_stream_context(["done"])
+            mock_anthropic.messages.stream = MagicMock(return_value=ctx)
+            async for _ in await h.stream(config, "q", handlers, {}):
+                pass
+            sent = mock_anthropic.messages.stream.call_args.kwargs["tools"]
+        assert [t["name"] for t in sent] == ["safe"]

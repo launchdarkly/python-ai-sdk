@@ -1,15 +1,15 @@
 # `launchdarkly-ai-litellm-agents`
 
-**Experimental.** This package stays on 0.x until the Python and JavaScript LiteLLM integrations match.
-
 Provider-agnostic LaunchDarkly AI Config and graph handlers built on the OpenAI
 Agents SDK's `LitellmModel`.
 
 ## Installation
 
 ```bash
-pip install launchdarkly-ai-server launchdarkly-server-sdk launchdarkly-ai-litellm-agents
+pip install "launchdarkly-ai-server[ld]" launchdarkly-ai-litellm-agents
 ```
+
+Needs `openai-agents` 0.18.1 or later. pip installs a matching version.
 
 Python uses LiteLLM in-process; no proxy endpoint is required. Set the provider
 credentials required by the models in your AI Config, such as
@@ -29,6 +29,10 @@ result = await config(
 ```
 
 Each evaluated config model is authoritative and creates its own `LitellmModel`.
+The one rewrite is for Bedrock: a `bedrock/...` name, or a bare name when the
+provider is Bedrock, gets `model.region` (`us`, `global`, ...) prepended to the
+model id as its cross-region inference-profile prefix, unless the id already has
+one.
 The package supports callable tools, structured output, streaming, the
 `litellm_graph` convenience wrapper, and `to_litellm_agents` for native Agents
 SDK handoffs.

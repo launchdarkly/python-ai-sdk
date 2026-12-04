@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from .types import DatasetRow
 
-type ScorerFn = Callable[[DatasetRow, Any], float | bool | Awaitable[float | bool]]
+type ScorerFn = Callable[[DatasetRow, Any], float | Awaitable[float]]
 
 type SuccessDirection = Literal["higher_is_better", "lower_is_better"]
 
@@ -16,6 +16,7 @@ type SuccessDirection = Literal["higher_is_better", "lower_is_better"]
 #: it would be recorded and never ruled on; defaulting is what keeps a judge
 #: usable as a gate without every caller restating the obvious.
 DEFAULT_JUDGE_THRESHOLD = 0.5
+DEFAULT_PASS_RATE_THRESHOLD = 0.95
 
 
 @dataclass(frozen=True)
@@ -34,7 +35,7 @@ class Judge:
 
     key: str
     threshold: float | None = DEFAULT_JUDGE_THRESHOLD
-    pass_rate_threshold: float | None = None
+    pass_rate_threshold: float | None = DEFAULT_PASS_RATE_THRESHOLD
     ground_truth_context: str | None = None
 
     def __post_init__(self) -> None:
@@ -70,12 +71,13 @@ class Scorer:
     ``fn`` may be sync or async and receives ``(row, output)``, where ``row``
     is the :class:`~launchdarkly_ai_server.evaluations.types.DatasetRow` the
     output was generated from and ``output`` is the generated output. It must
-    return a boolean or a numeric score from 0 to 1. Boolean results are
-    converted to 1.0 or 0.0 before being emitted as evaluation events.
+    return a finite number from 0 to 1. A scorer that answers a yes/no
+    question returns ``1.0`` or ``0.0``. A ``bool``, a non-finite number, or
+    a number out of range gives an ``invalid_score`` result.
 
     ``threshold`` defaults to 1.0: a row passes only on a perfect score, which
-    matches the common case of boolean scorers. Pass a lower threshold for
-    graded numeric scorers.
+    is what a scorer answering a yes/no question wants. Pass a lower threshold
+    for a graded scorer.
 
     ``success_direction`` says which way the score points, and defaults to
     higher-is-better. Unlike a judge, a scorer has no LaunchDarkly-side config
@@ -88,7 +90,7 @@ class Scorer:
     name: str
     fn: ScorerFn
     threshold: float | None = 1.0
-    pass_rate_threshold: float | None = None
+    pass_rate_threshold: float | None = DEFAULT_PASS_RATE_THRESHOLD
     success_direction: SuccessDirection = "higher_is_better"
 
     def __post_init__(self) -> None:
@@ -148,8 +150,11 @@ def _criteria_options(
     options: dict[str, Any] = {}
     if threshold is not None:
         options["threshold"] = threshold
-    if pass_rate_threshold is not None:
-        options["passRateThreshold"] = pass_rate_threshold
+    options["passRateThreshold"] = (
+        DEFAULT_PASS_RATE_THRESHOLD
+        if pass_rate_threshold is None
+        else pass_rate_threshold
+    )
     if ground_truth_context is not None:
         options["groundTruthContext"] = ground_truth_context
     return options

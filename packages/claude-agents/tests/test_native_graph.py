@@ -1,6 +1,5 @@
 """
-Tests for §2.2 native graph adapter (to_claude_agents) plus Anthropic-specific specs.
-Reference: TESTING.md §2.2, §2.x (Anthropic)
+Tests for the native graph adapter (to_claude_agents) plus Anthropic-specific specs.
 """
 
 from __future__ import annotations
@@ -147,7 +146,7 @@ def _make_sdk_mock(result_text: str = "done") -> Any:
 
 
 # ---------------------------------------------------------------------------
-# §2.2 Generic topology
+# Generic topology
 # ---------------------------------------------------------------------------
 
 
@@ -445,7 +444,7 @@ class TestToClaudeAgentsTopology:
                 opts={"tool_handlers": {"my-tool": _my_handler}},
             ).invoke("input")
 
-        # create_sdk_mcp_server is called from build_tool_mcp for user config tools
+        # create_sdk_mcp_server is called from _build_tool_mcp for user config tools
         assert mock_sdk.create_sdk_mcp_server.called
 
     @pytest.mark.asyncio
@@ -497,6 +496,7 @@ class TestToClaudeAgentsHostIsolation:
     @staticmethod
     async def _root_options(
         tool_handlers: dict[str, Any] | None = None,
+        attached: list[str] | None = None,
     ) -> dict[str, Any]:
         mock_sdk = _make_sdk_mock("done")
         captured: list[dict[str, Any]] = []
@@ -509,8 +509,22 @@ class TestToClaudeAgentsHostIsolation:
                 mock_sdk if n == "claude_agent_sdk" else __import__(n)
             ),
         ):
+            # The root attaches *attached*, or else every tool the test registers.
+            keys = attached if attached is not None else list(tool_handlers or {})
+            tools = {k: {"name": k, "type": "function"} for k in keys}
+            root = {
+                "key": "root",
+                "config": {
+                    "model": {"name": "claude-3"},
+                    "instructions": "be helpful",
+                    "tools": tools,
+                },
+                "meta": {"variationKey": "v1", "version": 1},
+                "edges": [],
+                "is_terminal": True,
+            }
             await to_claude_agents(
-                _make_def_promise(_make_graph_def()),
+                _make_def_promise(_make_graph_def(nodes={"root": root})),
                 opts={"tool_handlers": tool_handlers or {}},
             ).invoke("hi")
         assert len(captured) == 1
@@ -526,14 +540,20 @@ class TestToClaudeAgentsHostIsolation:
             nodes={
                 "root": {
                     "key": "root",
-                    "config": {"model": {"name": "claude-3"}, "instructions": "root"},
+                    "config": {
+                        "model": {"name": "claude-root"},
+                        "instructions": "root",
+                    },
                     "meta": {"variationKey": "v1", "version": 1},
                     "edges": [{"source_key": "root", "target_key": "leaf"}],
                     "is_terminal": False,
                 },
                 "leaf": {
                     "key": "leaf",
-                    "config": {"model": {"name": "claude-3"}, "instructions": "leaf"},
+                    "config": {
+                        "model": {"name": "claude-leaf"},
+                        "instructions": "leaf",
+                    },
                     "meta": {"variationKey": "v1", "version": 1},
                     "edges": [],
                     "is_terminal": True,
@@ -585,6 +605,86 @@ class TestToClaudeAgentsHostIsolation:
     async def test_sends_the_native_tool_names(self) -> None:
         opts = await self._root_options({"run-bash": NativeTool("Bash")})
         assert opts["tools"] == ["Bash"]
+
+    @pytest.mark.asyncio
+    async def test_a_registered_native_tool_the_node_does_not_attach_is_not_sent(
+        self,
+    ) -> None:
+        opts = await self._root_options(
+            {"read": NativeTool("Read"), "run-bash": NativeTool("Bash")},
+            attached=["read"],
+        )
+        assert opts["tools"] == ["Read"]
+
+    @pytest.mark.asyncio
+    async def test_sends_each_node_its_configured_model(self) -> None:
+        root, leaf = await self._root_and_leaf_options()
+        assert root["model"] == "claude-root"
+        assert leaf["model"] == "claude-leaf"
+
+    @pytest.mark.asyncio
+    async def test_sends_a_bedrock_node_its_region_prefixed_model(self) -> None:
+        graph_def = _make_graph_def(
+            nodes={
+                "root": {
+                    "key": "root",
+                    "config": {
+                        "provider": {"name": "Bedrock"},
+                        "model": {"name": "anthropic.claude-opus-5-5", "region": "us"},
+                        "instructions": "root",
+                    },
+                    "meta": {"variationKey": "v1", "version": 1},
+                    "edges": [],
+                    "is_terminal": True,
+                }
+            }
+        )
+        mock_sdk = _make_sdk_mock("done")
+        captured: list[dict[str, Any]] = []
+        mock_sdk.ClaudeAgentOptions = MagicMock(
+            side_effect=lambda **kw: (captured.append(kw), kw)[1]
+        )
+        with patch(
+            "importlib.import_module",
+            side_effect=lambda n: (
+                mock_sdk if n == "claude_agent_sdk" else __import__(n)
+            ),
+        ):
+            await to_claude_agents(_make_def_promise(graph_def)).invoke("hi")
+        assert len(captured) == 1
+        assert captured[0]["model"] == "us.anthropic.claude-opus-5-5"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["", "   "])
+    async def test_omits_model_for_a_blank_model_name(self, name: str) -> None:
+        graph_def = _make_graph_def(
+            nodes={
+                "root": {
+                    "key": "root",
+                    "config": {
+                        "model": {"name": name, "region": "us"},
+                        "instructions": "root",
+                    },
+                    "meta": {"variationKey": "v1", "version": 1},
+                    "edges": [],
+                    "is_terminal": True,
+                }
+            }
+        )
+        mock_sdk = _make_sdk_mock("done")
+        captured: list[dict[str, Any]] = []
+        mock_sdk.ClaudeAgentOptions = MagicMock(
+            side_effect=lambda **kw: (captured.append(kw), kw)[1]
+        )
+        with patch(
+            "importlib.import_module",
+            side_effect=lambda n: (
+                mock_sdk if n == "claude_agent_sdk" else __import__(n)
+            ),
+        ):
+            await to_claude_agents(_make_def_promise(graph_def)).invoke("hi")
+        assert len(captured) == 1
+        assert "model" not in captured[0]
 
     @pytest.mark.asyncio
     async def test_loads_no_host_settings_and_sends_no_cwd_by_default(self) -> None:
@@ -1247,7 +1347,7 @@ class TestToClaudeAgentsAnthropicSpecific:
 
     @pytest.mark.asyncio
     async def test_build_tool_mcp_throws_when_tool_not_in_handlers(self) -> None:
-        from launchdarkly_ai_claude_agents.handler import build_tool_mcp
+        from launchdarkly_ai_claude_agents.handler import _build_tool_mcp
 
         mock_sdk = MagicMock()
         mock_sdk.tool = MagicMock(side_effect=lambda name, desc, schema: lambda fn: fn)
@@ -1261,7 +1361,7 @@ class TestToClaudeAgentsAnthropicSpecific:
         ):
             config_tools = {"missing-tool": {"description": "d", "parameters": {}}}
             handlers: dict[str, Any] = {}
-            await build_tool_mcp(config_tools, handlers)
+            await _build_tool_mcp(config_tools, handlers)
             # The actual error is raised when the fn is *called*, not when mcp is built
 
 
@@ -1366,6 +1466,73 @@ class TestNativeGraphModelParameters:
         for opts in captured_options:
             assert opts["max_turns"] == 7
             assert not find_leaks(opts)
+
+    @pytest.mark.asyncio
+    async def test_node_max_tokens_sets_the_cli_output_limit_and_thinking_is_disabled(
+        self,
+    ) -> None:
+        """A node's ``max_tokens`` reaches its CLI as
+        ``CLAUDE_CODE_MAX_OUTPUT_TOKENS``, and thinking is off unless the node's config asks."""
+
+        async def node_options(parameters: dict[str, Any]) -> dict[str, Any]:
+            mock_sdk = _make_sdk_mock("done")
+            nodes = {
+                "root": {
+                    "key": "root",
+                    "config": {
+                        "model": {"name": "claude-3", "parameters": parameters},
+                        "instructions": "be helpful",
+                    },
+                    "meta": {"variationKey": "v1", "version": 1},
+                    "edges": [],
+                    "is_terminal": True,
+                }
+            }
+            captured: list[dict[str, Any]] = []
+            mock_sdk.ClaudeAgentOptions = MagicMock(
+                side_effect=lambda **kw: (captured.append(kw), kw)[1]
+            )
+            with patch(
+                "importlib.import_module",
+                side_effect=lambda n: (
+                    mock_sdk if n == "claude_agent_sdk" else __import__(n)
+                ),
+            ):
+                await to_claude_agents(
+                    _make_def_promise(_make_graph_def(nodes=nodes))
+                ).invoke("hi")
+            assert len(captured) == 1
+            return captured[0]
+
+        limited = await node_options({"max_tokens": 200})
+        assert limited["env"] == {"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "200"}
+        assert limited["thinking"] == {"type": "disabled"}
+        # Built by the real SDK, so the node's CLI is started with thinking off.
+        command = _build_cli_command(limited)
+        assert command[command.index("--thinking") + 1] == "disabled"
+
+        invalid = await node_options({"max_tokens": 1.5})
+        assert "env" not in invalid
+        assert invalid["thinking"] == {"type": "disabled"}
+
+        malformed = await node_options({"thinking": {"type": "enabled"}})
+        assert malformed["thinking"] == {"type": "disabled"}
+
+        effort_only = await node_options({"effort": "low"})
+        assert effort_only["effort"] == "low"
+        assert effort_only["thinking"] == {"type": "disabled"}
+
+        budget_only = await node_options({"max_thinking_tokens": 2048})
+        assert budget_only["max_thinking_tokens"] == 2048
+        assert "thinking" not in budget_only
+        command = _build_cli_command(budget_only)
+        assert command[command.index("--max-thinking-tokens") + 1] == "2048"
+
+        thinking = await node_options(
+            {"thinking": {"type": "enabled", "budget_tokens": 2048}}
+        )
+        assert "env" not in thinking
+        assert thinking["thinking"] == {"type": "enabled", "budget_tokens": 2048}
 
 
 def _build_cli_command(options_kwargs: dict[str, Any]) -> list[str]:

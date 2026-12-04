@@ -1,12 +1,16 @@
 """
-Tests for §3.9 init_client / get_client / shutdown.
-Reference: TESTING.md §3.9
+Tests for init_client / get_client / shutdown.
 """
 
+import ast
 import asyncio
+import inspect
+import itertools
+import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -31,6 +35,21 @@ def reset_singleton() -> None:
     yield
     _reset_for_testing()
     reset_ai_sdk_info(clear_known=True)
+
+
+@pytest.fixture(autouse=True)
+def clear_endpoint_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    ``init_client`` passes ``LD_BASE_URI``, ``LD_STREAM_URI`` and
+    ``LD_EVENTS_URI`` to ``Config``, so tests asserting the exact ``Config``
+    call fail when any is set. A developer shell can set them, and so can a
+    ``.env`` file: importing ``litellm`` during collection runs
+    ``load_dotenv()``, which searches upward from litellm's own install
+    directory, so a ``.venv`` inside a checkout finds that checkout's
+    ``.env``. All three are cleared around each test, and restored after.
+    """
+    for name in ("LD_BASE_URI", "LD_STREAM_URI", "LD_EVENTS_URI"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture
@@ -68,6 +87,7 @@ def _make_stub_client() -> MagicMock:
     stub.flush = AsyncMock()
     stub.close = AsyncMock()
     stub.wait_for_initialization = AsyncMock()
+    stub.is_initialized = MagicMock(return_value=True)
     return stub
 
 
@@ -207,6 +227,16 @@ class TestInitClientBYOC:
             stub.track.call_args.args[2]["aiSdkName"] == "launchdarkly-ai-openai-agents"
         )
 
+    async def test_does_not_check_whether_a_passed_client_initialized(
+        self,
+    ) -> None:
+        # The caller built a passed client and owns its readiness.
+        stub = _make_stub_client()
+        stub.is_initialized = MagicMock(return_value=False)
+        with patch.object(lifecycle_module, "_setup_telemetry", return_value=None):
+            assert await init_client(client=stub) is stub
+        stub.is_initialized.assert_not_called()
+
     async def test_does_not_call_node_sdk(self) -> None:
         stub = _make_stub_client()
         mock_import = MagicMock()
@@ -240,6 +270,35 @@ class TestInitClientSDKKeyPath:
         with patch.dict(os.environ, env, clear=True):
             with pytest.raises(RuntimeError, match="SDK key"):
                 await init_client()
+
+    def test_never_loads_a_dotenv_file(self, tmp_path: Any) -> None:
+        """A library must not load the app's .env: importing and init read os.environ only."""
+        (tmp_path / ".env").write_text(
+            "LD_SDK_KEY=from-dotenv\nAIC_DOTENV_SENTINEL=1\n"
+        )
+        script = (
+            "import asyncio, os\n"
+            "import launchdarkly_ai_server\n"
+            "import launchdarkly_ai_server.experimental\n"
+            "try:\n"
+            "    asyncio.run(launchdarkly_ai_server.init_client())\n"
+            "except RuntimeError as err:\n"
+            "    print('init:', err)\n"
+            "print('sentinel:', os.environ.get('AIC_DOTENV_SENTINEL'))\n"
+            "print('key:', os.environ.get('LD_SDK_KEY'))\n"
+        )
+        env = {k: v for k, v in os.environ.items() if k != "LD_SDK_KEY"}
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "SDK key" in result.stdout
+        assert "sentinel: None" in result.stdout
+        assert "key: None" in result.stdout
 
     async def test_uses_options_sdk_key_over_env_var(self) -> None:
         stub_client = _make_stub_client()
@@ -276,18 +335,25 @@ class TestInitClientSDKKeyPath:
     async def test_a_failed_telemetry_setup_leaves_no_client_behind(
         self, restore_otel_globals: Any
     ) -> None:
-        # A malformed OTEL_EXPORTER_OTLP_TIMEOUT makes the real _setup_telemetry
-        # raise. _client used to be assigned first, so the next call returned the
-        # half-built client as a silent success with no telemetry, and its
-        # connection was never closed.
+        # _client used to be assigned before _setup_telemetry ran, so after a
+        # telemetry failure the next call returned the half-built client as a
+        # silent success with no telemetry, and its connection was never closed.
+        # The failure is injected: OpenTelemetry 1.45 logs a malformed
+        # OTEL_EXPORTER_OTLP_TIMEOUT and uses its default instead of raising.
         failed = _make_stub_client()
         healthy = _make_stub_client()
         mock_ld = MagicMock()
         mock_ld.Config = MagicMock(return_value=MagicMock())
         mock_ld.LDClient = MagicMock(side_effect=[failed, healthy])
         with patch("importlib.import_module", return_value=mock_ld):
-            bad_env = {"LD_SDK_KEY": "k", "OTEL_EXPORTER_OTLP_TIMEOUT": "soon"}
-            with patch.dict(os.environ, bad_env):
+            with (
+                patch.dict(os.environ, {"LD_SDK_KEY": "k"}),
+                patch.object(
+                    lifecycle_module,
+                    "_setup_telemetry",
+                    side_effect=ValueError("bad config"),
+                ),
+            ):
                 with pytest.raises(ValueError):
                     await init_client()
             assert lifecycle_module._client is None
@@ -298,6 +364,47 @@ class TestInitClientSDKKeyPath:
                     lifecycle_module, "_setup_telemetry", return_value=None
                 ):
                     assert await init_client() is healthy
+
+    async def test_an_sdk_client_that_did_not_initialize_fails_the_call(
+        self,
+    ) -> None:
+        # The SDK constructor returns normally when start_wait runs out or the
+        # key is rejected. Adopting that client served every AI Config
+        # disabled, with no error at startup.
+        failed = _make_stub_client()
+        failed.is_initialized = MagicMock(return_value=False)
+        healthy = _make_stub_client()
+        mock_ld = MagicMock()
+        mock_ld.Config = MagicMock(return_value=MagicMock())
+        mock_ld.LDClient = MagicMock(side_effect=[failed, healthy])
+        with patch.dict(os.environ, {"LD_SDK_KEY": "test-key"}):
+            with patch.object(lifecycle_module, "_setup_telemetry", return_value=None):
+                with patch("importlib.import_module", return_value=mock_ld):
+                    with pytest.raises(RuntimeError, match="failed to initialize"):
+                        await init_client()
+                    failed.close.assert_awaited_once()
+                    with pytest.raises(RuntimeError, match="init_client"):
+                        get_client()
+
+                    assert await init_client() is healthy
+        assert mock_ld.LDClient.call_count == 2
+        assert get_client() is healthy
+
+    async def test_a_close_error_does_not_replace_the_initialization_error(
+        self,
+    ) -> None:
+        failed = _make_stub_client()
+        failed.is_initialized = MagicMock(return_value=False)
+        failed.close = AsyncMock(side_effect=OSError("close failed"))
+        mock_ld = MagicMock()
+        mock_ld.Config = MagicMock(return_value=MagicMock())
+        mock_ld.LDClient = MagicMock(return_value=failed)
+        with patch.dict(os.environ, {"LD_SDK_KEY": "test-key"}):
+            with patch.object(lifecycle_module, "_setup_telemetry", return_value=None):
+                with patch("importlib.import_module", return_value=mock_ld):
+                    with pytest.raises(RuntimeError, match="failed to initialize"):
+                        await init_client()
+        assert lifecycle_module._client is None
 
     async def test_retries_after_a_failed_init_instead_of_replaying_it(self) -> None:
         # A failure must not be cached: an app whose first call ran before its
@@ -353,22 +460,254 @@ class TestInitClientSDKKeyPath:
         ticker.cancel()
         assert ticks >= 5
 
-    async def test_concurrent_first_calls_end_with_one_client(self) -> None:
-        first, second = _make_stub_client(), _make_stub_client()
-        built = iter([first, second])
+    @staticmethod
+    def _gated_sdk(*clients: Any) -> tuple[MagicMock, threading.Event]:
+        """An LD SDK whose LDClient blocks until the returned event is set."""
+        release = threading.Event()
+        built = iter(clients)
         mock_ld = MagicMock()
         mock_ld.Config = MagicMock(return_value=MagicMock())
         mock_ld.LDClient = MagicMock(
-            side_effect=lambda *_a, **_k: (time.sleep(0.05), next(built))[1]
+            side_effect=lambda *_a, **_k: (release.wait(5), next(built))[1]
         )
+        return mock_ld, release
+
+    @staticmethod
+    def _gated_sdk_each(*clients: Any) -> tuple[MagicMock, list[threading.Event]]:
+        """An LD SDK whose n-th LDClient blocks until the n-th returned event is set."""
+        gates = [threading.Event() for _ in clients]
+        calls = itertools.count()
+
+        def build(*_a: Any, **_k: Any) -> Any:
+            n = next(calls)
+            gates[n].wait(5)
+            return clients[n]
+
+        mock_ld = MagicMock()
+        mock_ld.Config = MagicMock(return_value=MagicMock())
+        mock_ld.LDClient = MagicMock(side_effect=build)
+        return mock_ld, gates
+
+    @staticmethod
+    async def _until(condition: Any) -> None:
+        for _ in range(500):
+            if condition():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("condition not met")
+
+    @classmethod
+    async def _waiters(cls, n: int) -> None:
+        await cls._until(
+            lambda: (
+                lifecycle_module._attempt is not None
+                and lifecycle_module._attempt.waiters == n
+            )
+        )
+
+    async def test_concurrent_first_calls_share_one_attempt(self) -> None:
+        stub = _make_stub_client()
+        mock_ld, release = self._gated_sdk(stub)
         with patch.dict(os.environ, {"LD_SDK_KEY": "test-key"}):
             with patch.object(lifecycle_module, "_setup_telemetry", return_value=None):
                 with patch("importlib.import_module", return_value=mock_ld):
-                    a, b = await asyncio.gather(init_client(), init_client())
-        assert a is b is get_client()
-        extra = second if a is first else first
-        extra.close.assert_awaited_once()
-        a.close.assert_not_called()
+                    calls = asyncio.gather(*(init_client() for _ in range(5)))
+                    await self._waiters(5)
+                    release.set()
+                    results = await calls
+        assert all(r is stub for r in results)
+        assert get_client() is stub
+        assert mock_ld.LDClient.call_count == 1
+        stub.close.assert_not_called()
+
+    async def test_concurrent_calls_during_a_failing_init_build_one_client(
+        self,
+    ) -> None:
+        # During an outage each call used to build its own client and hold a
+        # worker thread for the whole start_wait.
+        failed = _make_stub_client()
+        failed.is_initialized = MagicMock(return_value=False)
+        healthy = _make_stub_client()
+        mock_ld, release = self._gated_sdk(failed, healthy)
+        with patch.dict(os.environ, {"LD_SDK_KEY": "test-key"}):
+            with patch.object(lifecycle_module, "_setup_telemetry", return_value=None):
+                with patch("importlib.import_module", return_value=mock_ld):
+                    calls = asyncio.gather(
+                        *(init_client() for _ in range(5)), return_exceptions=True
+                    )
+                    await self._waiters(5)
+                    release.set()
+                    results = await calls
+                    assert mock_ld.LDClient.call_count == 1
+                    assert all(isinstance(r, RuntimeError) for r in results)
+                    assert all("failed to initialize" in str(r) for r in results)
+                    failed.close.assert_awaited_once()
+                    assert lifecycle_module._attempt is None
+
+                    # The failure is not cached: the next call builds afresh.
+                    assert await init_client() is healthy
+        assert mock_ld.LDClient.call_count == 2
+        assert get_client() is healthy
+
+    async def test_a_cancelled_waiter_does_not_cancel_the_shared_attempt(
+        self,
+    ) -> None:
+        stub = _make_stub_client()
+        mock_ld, release = self._gated_sdk(stub)
+        with patch.dict(os.environ, {"LD_SDK_KEY": "test-key"}):
+            with patch.object(lifecycle_module, "_setup_telemetry", return_value=None):
+                with patch("importlib.import_module", return_value=mock_ld):
+                    cancelled = asyncio.create_task(init_client())
+                    kept = asyncio.create_task(init_client())
+                    await self._waiters(2)
+                    cancelled.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await cancelled
+                    release.set()
+                    assert await kept is stub
+        assert get_client() is stub
+        assert mock_ld.LDClient.call_count == 1
+        stub.close.assert_not_called()
+
+    async def test_a_call_after_every_waiter_was_cancelled_joins_the_attempt(
+        self,
+    ) -> None:
+        # The attempt is only abandoned if nobody is waiting when it finishes.
+        stub = _make_stub_client()
+        mock_ld, release = self._gated_sdk(stub)
+        with patch.dict(os.environ, {"LD_SDK_KEY": "test-key"}):
+            with patch.object(lifecycle_module, "_setup_telemetry", return_value=None):
+                with patch("importlib.import_module", return_value=mock_ld):
+                    cancelled = asyncio.create_task(init_client())
+                    await self._waiters(1)
+                    cancelled.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await cancelled
+                    later = asyncio.create_task(init_client())
+                    await self._waiters(1)
+                    release.set()
+                    assert await later is stub
+        assert mock_ld.LDClient.call_count == 1
+        stub.close.assert_not_called()
+        assert get_client() is stub
+
+    async def test_a_call_on_another_event_loop_joins_the_attempt(self) -> None:
+        # Callers can come from other threads, each with its own loop (a skills
+        # watcher runs asyncio.run on its thread), so the attempt is tied to none.
+        stub = _make_stub_client()
+        mock_ld, release = self._gated_sdk(stub)
+        with patch.dict(os.environ, {"LD_SDK_KEY": "test-key"}):
+            with patch.object(lifecycle_module, "_setup_telemetry", return_value=None):
+                with patch("importlib.import_module", return_value=mock_ld):
+                    here = asyncio.create_task(init_client())
+                    await self._waiters(1)
+                    other = asyncio.create_task(
+                        asyncio.to_thread(lambda: asyncio.run(init_client()))
+                    )
+                    await self._waiters(2)
+                    release.set()
+                    assert await here is stub
+                    assert await other is stub
+        assert mock_ld.LDClient.call_count == 1
+
+    async def test_shutdown_abandons_an_attempt_in_flight(self) -> None:
+        # Adopting after shutdown() would bring back the client it just cleared.
+        stale, fresh = _make_stub_client(), _make_stub_client()
+        mock_ld, release = self._gated_sdk(stale, fresh)
+        with patch.dict(os.environ, {"LD_SDK_KEY": "test-key"}):
+            with patch.object(lifecycle_module, "_setup_telemetry", return_value=None):
+                with patch("importlib.import_module", return_value=mock_ld):
+                    task = asyncio.create_task(init_client())
+                    await self._waiters(1)
+                    await shutdown()
+                    release.set()
+                    with pytest.raises(RuntimeError, match="abandoned"):
+                        await task
+                    stale.close.assert_awaited_once()
+                    assert lifecycle_module._client is None
+
+                    assert await init_client() is fresh
+        assert get_client() is fresh
+
+    async def test_shutdown_then_a_new_attempt_does_not_hand_its_client_to_the_old(
+        self,
+    ) -> None:
+        stale, fresh = _make_stub_client(), _make_stub_client()
+        mock_ld, gates = self._gated_sdk_each(stale, fresh)
+        with patch.dict(os.environ, {"LD_SDK_KEY": "test-key"}):
+            with patch.object(lifecycle_module, "_setup_telemetry", return_value=None):
+                with patch("importlib.import_module", return_value=mock_ld):
+                    old = asyncio.create_task(init_client())
+                    await self._waiters(1)
+                    first_attempt = lifecycle_module._attempt
+                    await shutdown()
+                    new = asyncio.create_task(init_client())
+                    await self._until(
+                        lambda: lifecycle_module._attempt not in (None, first_attempt)
+                    )
+                    gates[1].set()
+                    assert await new is fresh
+                    gates[0].set()
+                    with pytest.raises(RuntimeError, match="abandoned"):
+                        await old
+        stale.close.assert_awaited_once()
+        fresh.close.assert_not_called()
+        assert get_client() is fresh
+
+    async def test_a_passed_client_replaces_an_attempt_whose_client_did_not_connect(
+        self,
+    ) -> None:
+        # During an outage the built client is uninitialized; the calls waiting
+        # on the replaced attempt still get the passed client, not that failure.
+        built, passed = _make_stub_client(), _make_stub_client()
+        built.is_initialized = MagicMock(return_value=False)
+        mock_ld, release = self._gated_sdk(built)
+        with patch.dict(os.environ, {"LD_SDK_KEY": "test-key"}):
+            with patch.object(lifecycle_module, "_setup_telemetry", return_value=None):
+                with patch("importlib.import_module", return_value=mock_ld):
+                    task = asyncio.create_task(init_client())
+                    await self._waiters(1)
+                    assert await init_client(client=passed) is passed
+                    release.set()
+                    assert await task is passed
+        built.close.assert_awaited_once()
+        passed.close.assert_not_called()
+        assert get_client() is passed
+
+    async def test_shutdown_after_a_passed_client_fails_the_replaced_attempt(
+        self,
+    ) -> None:
+        # The passed client already cleared the attempt, so shutdown() could not
+        # reach it; handing its calls the client shutdown() closed would be wrong.
+        built, passed = _make_stub_client(), _make_stub_client()
+        mock_ld, release = self._gated_sdk(built)
+        with patch.dict(os.environ, {"LD_SDK_KEY": "test-key"}):
+            with patch.object(lifecycle_module, "_setup_telemetry", return_value=None):
+                with patch("importlib.import_module", return_value=mock_ld):
+                    task = asyncio.create_task(init_client())
+                    await self._waiters(1)
+                    assert await init_client(client=passed) is passed
+                    await shutdown()
+                    release.set()
+                    with pytest.raises(RuntimeError, match="abandoned"):
+                        await task
+        built.close.assert_awaited_once()
+        assert lifecycle_module._client is None
+
+    async def test_a_passed_client_replaces_an_attempt_in_flight(self) -> None:
+        built, passed = _make_stub_client(), _make_stub_client()
+        mock_ld, release = self._gated_sdk(built)
+        with patch.dict(os.environ, {"LD_SDK_KEY": "test-key"}):
+            with patch.object(lifecycle_module, "_setup_telemetry", return_value=None):
+                with patch("importlib.import_module", return_value=mock_ld):
+                    task = asyncio.create_task(init_client())
+                    await self._waiters(1)
+                    assert await init_client(client=passed) is passed
+                    release.set()
+                    assert await task is passed
+        built.close.assert_awaited_once()
+        passed.close.assert_not_called()
+        assert get_client() is passed
 
     async def test_cancelled_call_closes_the_client_still_being_built(self) -> None:
         # The thread can't be stopped, so the client it finishes building after the
@@ -390,6 +729,42 @@ class TestInitClientSDKKeyPath:
                     await asyncio.sleep(0.4)
         stub.close.assert_awaited_once()
         assert lifecycle_module._client is None
+
+    @staticmethod
+    async def _config_kwargs(env: dict[str, str]) -> dict[str, Any]:
+        mock_ld = MagicMock()
+        mock_ld.Config = MagicMock(return_value=MagicMock())
+        mock_ld.LDClient = MagicMock(return_value=_make_stub_client())
+        names = ("LD_BASE_URI", "LD_STREAM_URI", "LD_EVENTS_URI")
+        base = {k: v for k, v in os.environ.items() if k not in names}
+        with patch.dict(
+            os.environ, {**base, "LD_SDK_KEY": "test-key", **env}, clear=True
+        ):
+            with patch.object(lifecycle_module, "_setup_telemetry", return_value=None):
+                with patch("importlib.import_module", return_value=mock_ld):
+                    await init_client()
+        return dict(mock_ld.Config.call_args.kwargs)
+
+    async def test_strips_whitespace_from_the_uri_variables(self) -> None:
+        kwargs = await self._config_kwargs(
+            {
+                "LD_BASE_URI": "  https://sdk.example.com\n",
+                "LD_STREAM_URI": "\thttps://stream.example.com ",
+                "LD_EVENTS_URI": " https://events.example.com ",
+            }
+        )
+        assert kwargs == {
+            "base_uri": "https://sdk.example.com",
+            "stream_uri": "https://stream.example.com",
+            "events_uri": "https://events.example.com",
+        }
+
+    @pytest.mark.parametrize("blank", ["", "   "])
+    async def test_a_blank_uri_variable_is_unset(self, blank: str) -> None:
+        kwargs = await self._config_kwargs(
+            {"LD_BASE_URI": blank, "LD_STREAM_URI": blank, "LD_EVENTS_URI": blank}
+        )
+        assert kwargs == {}
 
 
 # ---------------------------------------------------------------------------
@@ -592,7 +967,7 @@ class TestShutdown:
     async def test_a_failure_clearing_experimental_state_is_logged_not_raised(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Experimental behaviour must not break a core call (TESTING.md §0.3)."""
+        """Experimental behaviour must not break a core call."""
         stub = _make_stub_client()
         with patch.object(lifecycle_module, "_setup_telemetry", return_value=None):
             await init_client(client=stub)
@@ -613,15 +988,45 @@ class TestShutdown:
         assert "Could not clear the Failing Feature state" in caplog.messages
         later.assert_called_once()  # one failing hook does not skip the rest
 
+    @staticmethod
+    def _lifecycle_imports() -> set[str]:
+        tree = ast.parse(inspect.getsource(lifecycle_module))
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imported.add(node.module or "")
+                # `from . import skills_core` names the module in the alias, not in `module`.
+                imported.update(alias.name for alias in node.names)
+        return imported
+
+    def test_lifecycle_imports_no_skills_module(self) -> None:
+        """agents.md: lifecycle reaches Agent Skills only through the shutdown hooks."""
+        skills = sorted(
+            name
+            for name in self._lifecycle_imports()
+            if name.rsplit(".", 1)[-1].startswith("skills")
+        )
+        assert skills == []
+
+    def test_lifecycle_imports_no_evaluations_module(self) -> None:
+        """Lifecycle imports no Evaluations from Code module."""
+        evaluations = sorted(
+            name
+            for name in self._lifecycle_imports()
+            if "evaluations" in name.split(".")
+        )
+        assert evaluations == []
+
     def test_core_does_not_import_experimental_code(self) -> None:
-        """Core never hooks into experimental code (TESTING.md §0.3)."""
+        """Importing and shutting down core loads no experimental module."""
         script = (
             "import asyncio, sys\n"
             "import launchdarkly_ai_server\n"
             "asyncio.run(launchdarkly_ai_server.shutdown())\n"
-            "loaded = sorted(m for m in sys.modules if m.startswith("
-            "('launchdarkly_ai_server.skills', 'launchdarkly_ai_server.evaluations',"
-            " 'launchdarkly_ai_server.experimental')))\n"
+            "loaded = sorted(m for m in sys.modules"
+            " if m.startswith('launchdarkly_ai_server.experimental'))\n"
             "print(','.join(loaded))\n"
         )
         result = subprocess.run(
@@ -641,7 +1046,7 @@ class TestShutdown:
 
 
 # ---------------------------------------------------------------------------
-# OTel setup details (§3.9)
+# OTel setup details
 # ---------------------------------------------------------------------------
 
 
@@ -685,12 +1090,18 @@ class TestOtelSetup:
 
         return created_resources, mock_exporter_cls
 
-    def test_stamps_highlight_project_id(self) -> None:
-        """highlight.project_id resource attribute must equal the resolved SDK key."""
+    def test_stamps_launchdarkly_project_id(self) -> None:
+        """launchdarkly.project_id resource attribute must equal the resolved SDK key."""
         created_resources, _ = self._setup_with_mock_exporter("my-sdk-key")
         assert any(
-            r.get("highlight.project_id") == "my-sdk-key" for r in created_resources
+            r.get("launchdarkly.project_id") == "my-sdk-key" for r in created_resources
         )
+
+    def test_stamps_no_highlight_project_id(self) -> None:
+        """launchdarkly.project_id is the only project id the resource carries."""
+        created_resources, _ = self._setup_with_mock_exporter("my-sdk-key")
+        assert created_resources
+        assert all("highlight.project_id" not in r for r in created_resources)
 
     def test_registers_w3c_propagators(self) -> None:
         """init_client must register a CompositePropagator with W3C trace context and baggage propagators."""
@@ -870,8 +1281,8 @@ class TestInspectConfig:
         assert result["meta"] is not None
 
     async def test_a_malformed_skills_field_does_not_fail_core_calls(self) -> None:
-        """Agent Skills is experimental, so its field cannot break a core call
-        (TESTING.md §0.3). ``skill_refs`` rejects it instead."""
+        """A malformed ``skills`` field cannot break a config call that does
+        not use skills. ``skill_refs`` rejects it instead."""
         stub = _make_stub_client()
         stub.variation = AsyncMock(
             return_value={
@@ -927,6 +1338,28 @@ class TestInspectConfig:
         assert result["meta"]["modelVersion"] == 3  # type: ignore[index]
         assert extracted["meta"]["modelKey"] == "my-model"
         assert extracted["meta"]["modelVersion"] == 3
+
+    async def test_returns_the_raw_variation_beside_meta_not_on_it(self) -> None:
+        raw = {
+            "_ldMeta": {"enabled": True, "variationKey": "v1", "version": 1},
+            "model": {"name": "claude-3-5"},
+            "provider": {"name": "Anthropic"},
+            "instructions": "You are helpful.",
+        }
+        stub = _make_stub_client()
+        stub.variation = AsyncMock(return_value=raw)
+        with patch.object(lifecycle_module, "_setup_telemetry", return_value=None):
+            await init_client(client=stub)
+        ctx = {"kind": "user", "key": "user-1"}
+        with patch(
+            "launchdarkly_ai_server.utils.to_ld_context",
+            side_effect=lambda _c, ctx: ctx,
+        ):
+            extracted = await lifecycle_module.extract_variation("my-flag", ctx)
+
+        assert extracted["value"] == raw
+        assert raw not in extracted["meta"].values()
+        assert "instructions" not in json.dumps(extracted["meta"])
 
     async def test_returns_enabled_false_and_null_config_when_disabled(self) -> None:
         stub = _make_stub_client()
@@ -1036,7 +1469,7 @@ class TestInspectConfig:
 
 
 class TestExtractVariationMissingEnabled:
-    # Spec §3.10: only ``_ldMeta.enabled: true`` is enabled, as in JS and Go.
+    # Only ``_ldMeta.enabled: true`` is enabled, as in JS and Go.
     @pytest.mark.parametrize("ld_meta", [None, {}], ids=["no_ldMeta", "empty_ldMeta"])
     async def test_raises_when_enabled_is_missing(
         self, ld_meta: dict[str, Any] | None

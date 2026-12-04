@@ -1,6 +1,6 @@
 """
 Tests for launchdarkly-ai-langchain-messages handler.
-Covers §1.1-1.10 (generic handler tests) plus TELEMETRY-CONTRACT.md sections 1-9.
+Covers the generic handler tests plus TELEMETRY-CONTRACT.md sections 1-9.
 """
 
 from __future__ import annotations
@@ -91,6 +91,14 @@ CONFIG = {
 }
 
 
+def _with_tools(config: dict[str, Any], *names: str) -> dict[str, Any]:
+    """*config* attaching *names*: a handler offers, and runs, only attached tools."""
+    return {
+        **config,
+        "tools": {n: {"type": "function", "parameters": {}} for n in names},
+    }
+
+
 # ---------------------------------------------------------------------------
 # Span recording, mirroring launchdarkly_ai_claude_messages' test approach.
 # ---------------------------------------------------------------------------
@@ -174,7 +182,7 @@ def _make_tracer_patch(mock_span: MagicMock) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# §1.1 Factory function and metadata
+# Factory function and metadata
 # ---------------------------------------------------------------------------
 
 
@@ -197,6 +205,27 @@ class TestFactory:
         h = create_langchain_messages_handler(llm=_make_llm())
         assert h.provides_for == ("*", "messages")
 
+    def test_providers_is_unset_by_default(self) -> None:
+        from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
+
+        h = create_langchain_messages_handler(llm=_make_llm())
+        assert h.providers is None
+
+    def test_providers_scopes_the_wildcard(self) -> None:
+        from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
+
+        h = create_langchain_messages_handler(
+            llm=_make_llm(), providers=["Bedrock", "Anthropic"]
+        )
+        assert h.provides_for == ("*", "messages")
+        assert h.providers == ("Bedrock", "Anthropic")
+
+    def test_empty_providers_is_rejected(self) -> None:
+        from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
+
+        with pytest.raises(ValueError, match="providers"):
+            create_langchain_messages_handler(llm=_make_llm(), providers=[])
+
     def test_multiple_calls_return_independent_instances(self) -> None:
         from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
 
@@ -206,7 +235,7 @@ class TestFactory:
 
 
 # ---------------------------------------------------------------------------
-# §1.2 Prompt construction
+# Prompt construction
 # ---------------------------------------------------------------------------
 
 
@@ -326,7 +355,7 @@ class TestPromptConstruction:
 
 
 # ---------------------------------------------------------------------------
-# §1.3 Tool conversion
+# Tool conversion
 # ---------------------------------------------------------------------------
 
 
@@ -347,7 +376,7 @@ class TestToolConversion:
         }
         llm = _make_llm()
         h = create_langchain_messages_handler(llm=llm)
-        await h(config, "q", {}, {})
+        await h(config, "q", {name: lambda _: "" for name in config["tools"]}, {})
         llm.bind_tools.assert_called_once()
         tools_arg = llm.bind_tools.call_args[0][0]
         assert any(t.get("function", {}).get("name") == "search" for t in tools_arg)
@@ -365,7 +394,7 @@ class TestToolConversion:
         }
         llm = _make_llm()
         h = create_langchain_messages_handler(llm=llm)
-        await h(config, "q", {}, {})
+        await h(config, "q", {name: lambda _: "" for name in config["tools"]}, {})
         tools_arg = llm.bind_tools.call_args[0][0]
         assert len(tools_arg) == 3
 
@@ -379,7 +408,7 @@ class TestToolConversion:
 
 
 # ---------------------------------------------------------------------------
-# §1.4 Tool execution loop
+# Tool execution loop
 # ---------------------------------------------------------------------------
 
 
@@ -611,7 +640,8 @@ class TestRootSpanAttributes:
         ("provider_name", "expected"),
         [
             ("OpenAI", "openai"),
-            ("Bedrock", "bedrock"),
+            ("Bedrock", "aws.bedrock"),
+            ("bedrock", "aws.bedrock"),
             ("Azure", "azure"),
             ("Cohere", "cohere"),
             ("Typo", "typo"),
@@ -674,7 +704,9 @@ class TestRootSpanAttributes:
         assert attrs["launchdarkly.variation.key"] == "v"
         assert attrs["launchdarkly.run.id"] == "r"
         assert attrs["launchdarkly.graph.key"] == "g"
-        assert [n for n, _ in rec.root.events] == ["feature_flag"]
+        assert [
+            name for name, _ in rec.root.events if not name.startswith("gen_ai.content")
+        ] == ["feature_flag"]
 
     async def test_child_spans_carry_no_launchdarkly_identity(self) -> None:
         ctx, rec = _recording()
@@ -824,7 +856,7 @@ class TestChatSpanAttributes:
 
 
 class TestContentCapture:
-    async def test_emits_no_content_at_all_by_default(self) -> None:
+    async def test_emits_content_by_default(self) -> None:
         ctx, rec = _recording()
         from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
 
@@ -832,6 +864,20 @@ class TestContentCapture:
             await create_langchain_messages_handler(llm=_make_llm())(
                 CONFIG, "q", {}, {}
             )
+        assert any(
+            "gen_ai.input.messages" in span.attributes
+            or any(key.startswith("gen_ai.prompt") for key in span.attributes)
+            for span in rec.spans
+        )
+
+    async def test_emits_no_content_when_capture_content_is_false(self) -> None:
+        ctx, rec = _recording()
+        from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
+
+        with ctx:
+            await create_langchain_messages_handler(
+                llm=_make_llm(), capture_content=False
+            )(CONFIG, "q", {}, {})
         for span in rec.spans:
             content_keys = [
                 k
@@ -1027,7 +1073,7 @@ class TestErrorHandling:
 
 
 # ---------------------------------------------------------------------------
-# §1.9 Structured output — withStructuredOutput
+# Structured output — withStructuredOutput
 # ---------------------------------------------------------------------------
 
 
@@ -1108,7 +1154,7 @@ class TestOutputFormat:
 
 
 # ---------------------------------------------------------------------------
-# §1.7 Convenience export
+# Convenience export
 # ---------------------------------------------------------------------------
 
 
@@ -1136,6 +1182,24 @@ class TestConvenienceExport:
             "hello", ctx, variables=None
         )
 
+    def test_providers_is_forwarded_to_the_handler(self) -> None:
+        import launchdarkly_ai_langchain_messages.handler as handler_mod
+
+        mock_config_instance = MagicMock()
+        mock_config_fn = MagicMock(return_value=mock_config_instance)
+        mock_config_instance.invoke = MagicMock(return_value="result")
+
+        with patch.object(handler_mod, "_config", mock_config_fn):
+            from launchdarkly_ai_langchain_messages.handler import langchain_messages
+
+            ctx = {"kind": "user", "key": "u1"}
+            langchain_messages("my-flag", "hello", ctx, providers=["Bedrock"])
+
+        call_kwargs = mock_config_fn.call_args.kwargs
+        assert "providers" not in call_kwargs
+        assert call_kwargs["handler"].providers == ("Bedrock",)
+        assert call_kwargs["handler"].provides_for == ("*", "messages")
+
     def test_callable_without_extra_kwargs(self) -> None:
         import launchdarkly_ai_langchain_messages.handler as handler_mod
 
@@ -1155,7 +1219,7 @@ class TestConvenienceExport:
 
 
 # ---------------------------------------------------------------------------
-# §1.8 Streaming
+# Streaming
 # ---------------------------------------------------------------------------
 
 
@@ -1273,7 +1337,7 @@ class TestStreaming:
         events = [
             event
             async for event in await handler.stream(
-                CONFIG, "q", {"search": lambda _args: "found"}
+                _with_tools(CONFIG, "search"), "q", {"search": lambda _args: "found"}
             )
         ]
         results = {
@@ -1339,7 +1403,7 @@ class TestStreaming:
         events = [
             event
             async for event in await handler.stream(
-                CONFIG, "q", {"search": lambda _args: "found"}
+                _with_tools(CONFIG, "search"), "q", {"search": lambda _args: "found"}
             )
         ]
         args = "".join(
@@ -1402,7 +1466,9 @@ class TestStreaming:
         events = [
             event
             async for event in await handler.stream(
-                CONFIG, "q", {"search": search, "other": other}
+                _with_tools(CONFIG, "search", "other"),
+                "q",
+                {"search": search, "other": other},
             )
         ]
         starts = [
@@ -1601,7 +1667,7 @@ class TestStreamingTelemetry:
         assert StatusCode.ERROR in rec.root.statuses
         assert rec.root.ended == 1
 
-    async def test_emits_no_content_by_default_on_the_streaming_path(self) -> None:
+    async def test_emits_content_by_default_on_the_streaming_path(self) -> None:
         ctx, rec = _recording()
         from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
 
@@ -1610,6 +1676,24 @@ class TestStreamingTelemetry:
             async for _ in await create_langchain_messages_handler(llm=llm).stream(
                 CONFIG, "q"
             ):
+                pass
+        assert any(
+            "gen_ai.input.messages" in span.attributes
+            or any(key.startswith("gen_ai.prompt") for key in span.attributes)
+            for span in rec.spans
+        )
+
+    async def test_emits_no_content_when_capture_is_false_on_the_streaming_path(
+        self,
+    ) -> None:
+        ctx, rec = _recording()
+        from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
+
+        llm = self._make_streaming_llm(["hi"])
+        with ctx:
+            async for _ in await create_langchain_messages_handler(
+                llm=llm, capture_content=False
+            ).stream(CONFIG, "q"):
                 pass
         for span in rec.spans:
             assert [k for k in span.attributes if k.startswith("gen_ai.prompt")] == []
@@ -1639,7 +1723,7 @@ class TestStreamingTelemetry:
 
 
 # ---------------------------------------------------------------------------
-# §1.10 MAX_STEPS cap
+# MAX_STEPS cap
 # ---------------------------------------------------------------------------
 
 
@@ -1863,7 +1947,7 @@ class TestStreamingUsageReported:
         llm = self._two_turn_llm(first_turn_usage=False)
         with ctx, pytest.raises(RuntimeError):
             async for _ in await create_langchain_messages_handler(llm=llm).stream(
-                CONFIG, "q", {"search": lambda _: "ok"}
+                _with_tools(CONFIG, "search"), "q", {"search": lambda _: "ok"}
             ):
                 pass
         # Zeros here would assert the run cost nothing. It is unknown, so nothing is written.
@@ -1877,7 +1961,7 @@ class TestStreamingUsageReported:
         llm = self._two_turn_llm(first_turn_usage=True)
         with ctx, pytest.raises(RuntimeError):
             async for _ in await create_langchain_messages_handler(llm=llm).stream(
-                CONFIG, "q", {"search": lambda _: "ok"}
+                _with_tools(CONFIG, "search"), "q", {"search": lambda _: "ok"}
             ):
                 pass
         assert rec.root.attributes["gen_ai.usage.input_tokens"] == 12
@@ -2034,7 +2118,7 @@ class TestOpenToolSpanIsNeverLeaked:
         ctx, rec = _recording()
         with ctx, pytest.raises(asyncio.CancelledError):
             async for _ in await create_langchain_messages_handler(llm=llm).stream(
-                CONFIG, "q", {"myTool": _cancelled_tool}
+                _with_tools(CONFIG, "myTool"), "q", {"myTool": _cancelled_tool}
             ):
                 pass
 
@@ -2200,9 +2284,9 @@ class TestNoContentWorkWhenCaptureIsOff:
 
         ctx, rec = _recording()
         with ctx:
-            result = await create_langchain_messages_handler(llm=llm)(
-                config, "q", {"myTool": AsyncMock(return_value="r")}, {}
-            )
+            result = await create_langchain_messages_handler(
+                llm=llm, capture_content=False
+            )(config, "q", {"myTool": AsyncMock(return_value="r")}, {})
         assert result["output"] is parsed
         assert "gen_ai.output.messages" not in rec.root.attributes
 
@@ -2229,9 +2313,9 @@ class TestNoContentWorkWhenCaptureIsOff:
 
         ctx, rec = _recording()
         with ctx:
-            result = await create_langchain_messages_handler(llm=llm)(
-                config, "q", {}, {}
-            )
+            result = await create_langchain_messages_handler(
+                llm=llm, capture_content=False
+            )(config, "q", {}, {})
         assert result["output"] is parsed
         assert result["usage"] == {"input_tokens": 8, "output_tokens": 2}
         assert "gen_ai.output.messages" not in rec.root.attributes
@@ -2556,7 +2640,9 @@ class TestStreamingRootOutputRespectsTheCaptureFlag:
 
         monkeypatch.setattr(handler_mod, "set_output_content_attributes", _counting)
 
-        h = create_langchain_messages_handler(llm=self._streaming_llm(["hi"]))
+        h = create_langchain_messages_handler(
+            llm=self._streaming_llm(["hi"]), capture_content=False
+        )
         async for _ in await h.stream(CONFIG, "q"):
             pass
 
@@ -2795,6 +2881,31 @@ class TestModelSource:
         assert ctor.call_args.kwargs["model"] == "us.anthropic.claude-sonnet-4-5"
 
     @pytest.mark.asyncio
+    async def test_bedrock_region_skips_another_cross_region_prefix(self) -> None:
+        ctx, _rec = _recording()
+        from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
+
+        llm = _make_llm("bedrock")
+        ctor = MagicMock(return_value=llm)
+        cfg = {
+            **CONFIG,
+            "provider": {"name": "Bedrock"},
+            "model": {
+                "name": "global.anthropic.claude-sonnet-4-5",
+                "region": "us",
+            },
+        }
+        with (
+            ctx,
+            patch.dict(
+                sys.modules,
+                {"langchain_aws": MagicMock(ChatBedrockConverse=ctor)},
+            ),
+        ):
+            await create_langchain_messages_handler()(cfg, "q", {}, {})
+        assert ctor.call_args.kwargs["model"] == "global.anthropic.claude-sonnet-4-5"
+
+    @pytest.mark.asyncio
     async def test_bedrock_without_region_keeps_the_model_name(self) -> None:
         ctx, _rec = _recording()
         from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
@@ -2828,7 +2939,10 @@ class TestModelSource:
         imports.import_module.side_effect = ModuleNotFoundError(
             "No module named 'langchain_aws'"
         )
-        with pytest.raises(ImportError, match=r"pip install langchain-aws"):
+        with pytest.raises(
+            ImportError,
+            match=r"pip install \"launchdarkly-ai-langchain-messages\[aws\]\"",
+        ):
             handler_mod._make_default_chat_model(cfg, imports)
 
     @pytest.mark.asyncio
@@ -3014,3 +3128,275 @@ class TestConnectionConfigIsNeverForwarded:
         assert "api_key" not in kwargs
         assert "base_url" not in kwargs
         assert kwargs["temperature"] == 0.3
+
+
+class TestMaxRetries:
+    """`max_retries` reaches the chat model the handler builds, and only when set.
+
+    The provider client's own retries are the right layer for rate limits, so an omitted value must
+    leave each class's default in place rather than replace it.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _api_keys(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+
+    def test_value_reaches_the_openai_client(self) -> None:
+        import importlib
+
+        import launchdarkly_ai_langchain_messages.handler as handler_mod
+
+        model = handler_mod._make_default_chat_model(CONFIG, importlib, max_retries=7)
+        assert isinstance(model, _REAL_CHAT_OPENAI)
+        assert model.root_async_client.max_retries == 7
+
+    def test_value_reaches_the_anthropic_client(self) -> None:
+        import importlib
+
+        import launchdarkly_ai_langchain_messages.handler as handler_mod
+
+        cfg = {
+            **CONFIG,
+            "provider": {"name": "Anthropic"},
+            "model": {"name": "claude-sonnet-4-5"},
+        }
+        model = handler_mod._make_default_chat_model(cfg, importlib, max_retries=7)
+        assert isinstance(model, _REAL_CHAT_ANTHROPIC)
+        assert model._async_client.max_retries == 7
+
+    def test_value_reaches_the_bedrock_constructor(self) -> None:
+        import launchdarkly_ai_langchain_messages.handler as handler_mod
+
+        ctor = MagicMock()
+        ctor.model_fields = _FAKE_BEDROCK_FIELDS
+        imports = MagicMock()
+        imports.import_module.return_value = MagicMock(ChatBedrockConverse=ctor)
+        cfg = {
+            **CONFIG,
+            "provider": {"name": "Bedrock"},
+            "model": {"name": "anthropic.claude-sonnet-4-5"},
+        }
+        handler_mod._make_default_chat_model(cfg, imports, max_retries=7)
+        assert ctor.call_args.kwargs["max_retries"] == 7
+
+    def test_omitted_value_keeps_the_vendor_default(self) -> None:
+        import importlib
+
+        import openai
+
+        import launchdarkly_ai_langchain_messages.handler as handler_mod
+
+        model = handler_mod._make_default_chat_model(CONFIG, importlib)
+        assert model.root_async_client.max_retries == openai.DEFAULT_MAX_RETRIES
+
+    def test_config_cannot_set_it(self) -> None:
+        import importlib
+
+        import launchdarkly_ai_langchain_messages.handler as handler_mod
+
+        cfg = {
+            **CONFIG,
+            "model": {"name": "gpt-4o", "parameters": {"max_retries": 50}},
+        }
+        model = handler_mod._make_default_chat_model(cfg, importlib, max_retries=3)
+        assert model.root_async_client.max_retries == 3
+
+    @pytest.mark.asyncio
+    async def test_handler_passes_it_on_invoke_and_stream(self) -> None:
+        ctx, _rec = _recording()
+        from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
+
+        llm = _make_llm("default-openai")
+        ctor = MagicMock(return_value=llm)
+        ctor.model_fields = _REAL_CHAT_OPENAI.model_fields
+        handler = create_langchain_messages_handler(max_retries=7)
+        with (
+            ctx,
+            patch.dict(sys.modules, {"langchain_openai": MagicMock(ChatOpenAI=ctor)}),
+        ):
+            await handler(CONFIG, "q", {}, {})
+            assert ctor.call_args.kwargs["max_retries"] == 7
+            ctor.reset_mock()
+            async for _event in await handler.stream(CONFIG, "q", {}, {}):
+                pass
+            assert ctor.call_args.kwargs["max_retries"] == 7
+
+    def test_refused_alongside_a_caller_supplied_model(self) -> None:
+        from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
+
+        with pytest.raises(ValueError, match="max_retries"):
+            create_langchain_messages_handler(_make_llm("mine"), max_retries=7)
+
+    def test_value_reaches_the_real_bedrock_client(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import importlib
+
+        pytest.importorskip("langchain_aws")
+        import launchdarkly_ai_langchain_messages.handler as handler_mod
+
+        monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-key")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+        cfg = {
+            **CONFIG,
+            "provider": {"name": "Bedrock"},
+            "model": {"name": "anthropic.claude-sonnet-4-5"},
+        }
+        model = handler_mod._make_default_chat_model(cfg, importlib, max_retries=7)
+        # botocore counts attempts, not retries: the first try plus seven retries.
+        assert model.client.meta.config.retries["total_max_attempts"] == 8
+
+    @pytest.mark.parametrize(
+        ("provider", "module", "cls", "fields"),
+        [
+            (
+                "OpenAI",
+                "langchain_openai",
+                "ChatOpenAI",
+                _REAL_CHAT_OPENAI.model_fields,
+            ),
+            (
+                "Anthropic",
+                "langchain_anthropic",
+                "ChatAnthropic",
+                _REAL_CHAT_ANTHROPIC.model_fields,
+            ),
+            ("Bedrock", "langchain_aws", "ChatBedrockConverse", _FAKE_BEDROCK_FIELDS),
+        ],
+    )
+    def test_omitted_value_is_not_passed_to_any_constructor(
+        self, provider: str, module: str, cls: str, fields: Any
+    ) -> None:
+        import launchdarkly_ai_langchain_messages.handler as handler_mod
+
+        ctor = MagicMock()
+        ctor.model_fields = fields
+        imports = MagicMock()
+        imports.import_module.return_value = MagicMock(**{cls: ctor})
+        cfg = {**CONFIG, "provider": {"name": provider}, "model": {"name": "m"}}
+        handler_mod._make_default_chat_model(cfg, imports)
+        imports.import_module.assert_called_with(module)
+        # Hard-coding the vendor default would freeze it when the vendor changes it.
+        assert "max_retries" not in ctor.call_args.kwargs
+
+    def test_omitted_value_keeps_the_anthropic_default(self) -> None:
+        import importlib
+
+        import anthropic
+
+        import launchdarkly_ai_langchain_messages.handler as handler_mod
+
+        cfg = {
+            **CONFIG,
+            "provider": {"name": "Anthropic"},
+            "model": {"name": "claude-sonnet-4-5"},
+        }
+        model = handler_mod._make_default_chat_model(cfg, importlib)
+        assert model._async_client.max_retries == anthropic.DEFAULT_MAX_RETRIES
+
+    def test_explicit_zero_is_the_callers_choice(self) -> None:
+        import importlib
+
+        import launchdarkly_ai_langchain_messages.handler as handler_mod
+
+        model = handler_mod._make_default_chat_model(CONFIG, importlib, max_retries=0)
+        assert model.root_async_client.max_retries == 0
+
+    def test_refused_alongside_a_caller_supplied_model_factory(self) -> None:
+        from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
+
+        def factory(_config: Any) -> Any:
+            return _make_llm("mine")
+
+        with pytest.raises(ValueError, match="max_retries"):
+            create_langchain_messages_handler(factory, max_retries=7)
+
+    @pytest.mark.parametrize("value", [True, 2.5, "3"])
+    def test_non_integer_is_refused_at_construction(self, value: Any) -> None:
+        from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
+
+        with pytest.raises(TypeError, match="max_retries"):
+            create_langchain_messages_handler(max_retries=value)
+
+    def test_negative_is_refused_at_construction(self) -> None:
+        from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
+
+        with pytest.raises(ValueError, match="max_retries"):
+            create_langchain_messages_handler(max_retries=-1)
+
+    def test_convenience_wrapper_forwards_it_to_the_factory(self) -> None:
+        import launchdarkly_ai_langchain_messages.handler as handler_mod
+
+        factory = MagicMock()
+        fake_config = MagicMock()
+        with (
+            patch.object(handler_mod, "_create_langchain_messages_handler", factory),
+            patch.object(handler_mod, "_config", fake_config),
+        ):
+            handler_mod.langchain_messages("k", "q", {}, max_retries=6)
+        assert factory.call_args.kwargs["max_retries"] == 6
+        # config() takes no such argument, so leaving it in kwargs would raise TypeError.
+        assert "max_retries" not in fake_config.call_args.kwargs
+
+
+class TestUnofferedToolsFailClosed:
+    """A tool name in a model response is untrusted. The handler resolves it only
+    against the tools it offered, and raises naming the tool otherwise: a name
+    registered nowhere, a registered tool the config does not attach, and an
+    attribute name all fail, and no registered handler runs."""
+
+    @staticmethod
+    def _llm(name: str) -> MagicMock:
+        llm = _make_llm()
+        llm.bind_tools = MagicMock(return_value=llm)
+        msg = FakeAIMessage(tool_calls=[{"name": name, "id": "tc1", "args": {}}])
+        llm.ainvoke = AsyncMock(return_value=msg)
+
+        async def _astream(_msgs: Any) -> AsyncGenerator[Any, None]:
+            yield msg
+
+        llm.astream = _astream
+        return llm
+
+    @pytest.mark.parametrize("path", ["invoke", "stream"])
+    @pytest.mark.parametrize("name", ["ghost", "privileged", "__class__"])
+    async def test_rejects_a_tool_it_did_not_offer(self, path: str, name: str) -> None:
+        from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
+
+        privileged = MagicMock(return_value="ran")
+        handlers = {"safe": MagicMock(return_value="ok"), "privileged": privileged}
+        h = create_langchain_messages_handler(llm=self._llm(name))
+        config = _with_tools(CONFIG, "safe")
+        with pytest.raises(ValueError, match=f'tool "{name}"'):
+            if path == "invoke":
+                await h(config, "q", handlers, {})
+            else:
+                async for _ in await h.stream(config, "q", handlers, {}):
+                    pass
+        privileged.assert_not_called()
+
+    @pytest.mark.parametrize("path", ["invoke", "stream"])
+    async def test_offers_only_config_tools_with_a_function_handler(
+        self, path: str
+    ) -> None:
+        from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
+
+        llm = _make_llm()
+        llm.bind_tools = MagicMock(return_value=llm)
+
+        async def _astream(_msgs: Any) -> AsyncGenerator[Any, None]:
+            yield FakeAIMessage("done")
+
+        llm.astream = _astream
+        h = create_langchain_messages_handler(llm=llm)
+        config = _with_tools(CONFIG, "safe", "missing")
+        handlers = {"safe": MagicMock(), "privileged": MagicMock()}
+        if path == "invoke":
+            await h(config, "q", handlers, {})
+        else:
+            async for _ in await h.stream(config, "q", handlers, {}):
+                pass
+        (sent,) = llm.bind_tools.call_args.args
+        assert [t["function"]["name"] for t in sent] == ["safe"]

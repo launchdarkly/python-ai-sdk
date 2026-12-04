@@ -1,4 +1,4 @@
-.PHONY: start test typecheck lint format format-check lint-fix build clean api-report api-report-check
+.PHONY: start test typecheck lint format format-check lint-fix build check-packaging clean api-report api-report-check audit
 
 # Run main.py (uv run python main.py)
 start:
@@ -49,6 +49,21 @@ build:
 		(cd $$pkg && uv build --out-dir dist); \
 	done
 
+# Install each built wheel into an empty virtualenv and check its imports resolve there
+check-packaging:
+	rm -rf dist
+	@for pkg in packages/*/; do \
+		(cd $$pkg && uv build --quiet --wheel --out-dir ../../dist); \
+	done
+	uv run python scripts/check_packaging.py dist
+
 # Clean build artifacts
 clean:
 	rm -rf packages/*/dist
+
+# Report known vulnerabilities in the locked dependency set (pip-audit on uv.lock)
+# Exports to a file, not a pipe: make's /bin/sh has no pipefail, so a failed export would audit nothing and pass
+audit:
+	reqs=$$(mktemp) && trap 'rm -f "$$reqs"' EXIT && \
+	uv export --all-packages --no-emit-workspace --frozen -q -o "$$reqs" && \
+	uvx pip-audit@2.9.0 --disable-pip --no-deps -r "$$reqs"

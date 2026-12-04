@@ -1,7 +1,7 @@
 """
 Tests for launchdarkly-ai-openai-messages handler.
-Covers §1.1-1.9.
-Reference: TESTING.md §1, TELEMETRY-CONTRACT.md
+Covers the generic handler tests.
+Reference: TELEMETRY-CONTRACT.md
 """
 
 from __future__ import annotations
@@ -95,6 +95,17 @@ CONFIG = {
 }
 
 
+def _with_tools(config: dict[str, Any], *names: str) -> dict[str, Any]:
+    """*config* attaching *names*: a handler offers, and runs, only attached tools."""
+    return {
+        **config,
+        "tools": {n: {"type": "function", "parameters": {}} for n in names},
+    }
+
+
+CONFIG_WITH_TOOL = _with_tools(CONFIG, "myTool")
+
+
 @pytest.fixture
 def mock_openai(mocker):
     mock_client = MagicMock()
@@ -105,7 +116,7 @@ def mock_openai(mocker):
 
 
 # ---------------------------------------------------------------------------
-# §1.1 Factory function and metadata
+# Factory function and metadata
 # ---------------------------------------------------------------------------
 
 
@@ -139,7 +150,7 @@ class TestFactory:
 
 
 # ---------------------------------------------------------------------------
-# §1.2 Prompt construction
+# Prompt construction
 # ---------------------------------------------------------------------------
 
 
@@ -276,7 +287,7 @@ class TestPromptConstruction:
 
 
 # ---------------------------------------------------------------------------
-# §1.3 Tool conversion
+# Tool conversion
 # ---------------------------------------------------------------------------
 
 
@@ -299,7 +310,7 @@ class TestToolConversion:
             },
         }
         h = create_openai_messages_handler()
-        await h(config, "q", {}, {})
+        await h(config, "q", {name: lambda _: "" for name in config["tools"]}, {})
         kwargs = mock_openai.responses.create.call_args.kwargs
         tools = kwargs.get("tools", [])
         assert len(tools) == 1
@@ -317,7 +328,7 @@ class TestToolConversion:
             },
         }
         h = create_openai_messages_handler()
-        await h(config, "q", {}, {})
+        await h(config, "q", {name: lambda _: "" for name in config["tools"]}, {})
         tools = mock_openai.responses.create.call_args.kwargs.get("tools", [])
         assert len(tools) == 2
 
@@ -331,7 +342,7 @@ class TestToolConversion:
 
 
 # ---------------------------------------------------------------------------
-# §1.4 Tool execution loop
+# Tool execution loop
 # ---------------------------------------------------------------------------
 
 
@@ -439,7 +450,7 @@ class TestToolExecutionLoop:
 
 
 # ---------------------------------------------------------------------------
-# §1.5 Telemetry — span recording
+# Telemetry — span recording
 # ---------------------------------------------------------------------------
 
 
@@ -575,7 +586,7 @@ class TestSpanTree:
 
         with ctx:
             await create_openai_messages_handler()(
-                CONFIG, "q", {"myTool": lambda _: "result"}, {}
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "result"}, {}
             )
         assert len(rec.named("chat ")) == 2
 
@@ -593,7 +604,7 @@ class TestSpanTree:
 
         with ctx:
             await create_openai_messages_handler()(
-                CONFIG, "q", {"myTool": lambda _: "result"}, {}
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "result"}, {}
             )
         tools = rec.named("execute_tool ")
         assert len(tools) == 1
@@ -616,7 +627,7 @@ class TestSpanTree:
 
         with ctx:
             await create_openai_messages_handler()(
-                CONFIG, "q", {"myTool": lambda _: "r"}, {}
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "r"}, {}
             )
         assert rec.named("execute_tool ")[0].context == ("context-of", rec.root)
 
@@ -632,7 +643,7 @@ class TestSpanTree:
 
         with ctx:
             await create_openai_messages_handler()(
-                CONFIG, "q", {"myTool": lambda _: "r"}, {}
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "r"}, {}
             )
         assert [s.ended for s in rec.spans] == [1] * len(rec.spans)
 
@@ -690,7 +701,9 @@ class TestRootSpanAttributes:
         assert attrs["launchdarkly.variation.key"] == "v"
         assert attrs["launchdarkly.run.id"] == "r"
         assert attrs["launchdarkly.graph.key"] == "g"
-        assert [n for n, _ in rec.root.events] == ["feature_flag"]
+        assert [
+            name for name, _ in rec.root.events if not name.startswith("gen_ai.content")
+        ] == ["feature_flag"]
 
     async def test_child_spans_carry_no_launchdarkly_identity(
         self, mock_openai: MagicMock
@@ -707,7 +720,7 @@ class TestRootSpanAttributes:
         variables = {"__ld": {"configKey": "k", "variationKey": "v", "runId": "r"}}
         with ctx:
             await create_openai_messages_handler()(
-                CONFIG, "q", {"myTool": lambda _: "r"}, variables
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "r"}, variables
             )
         for child in rec.spans[1:]:
             assert not [k for k in child.attributes if k.startswith("launchdarkly.")]
@@ -731,7 +744,7 @@ class TestRootSpanAttributes:
 
         with ctx:
             await create_openai_messages_handler()(
-                CONFIG, "q", {"myTool": lambda _: "r"}, {}
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "r"}, {}
             )
         assert rec.root.attributes["gen_ai.usage.input_tokens"] == 30
         assert rec.root.attributes["gen_ai.usage.output_tokens"] == 3
@@ -797,7 +810,7 @@ class TestChatSpanAttributes:
 
         with ctx:
             await create_openai_messages_handler()(
-                CONFIG, "q", {"myTool": lambda _: "r"}, {}
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "r"}, {}
             )
         first = rec.named("chat ")[0]
         assert first.attributes["gen_ai.response.finish_reasons"] == ["tool_calls"]
@@ -873,14 +886,28 @@ class TestChatSpanAttributes:
 class TestContentCapture:
     """TELEMETRY-CONTRACT.md section 7."""
 
-    async def test_emits_no_content_at_all_by_default(
+    async def test_emits_content_by_default(self, mock_openai: MagicMock) -> None:
+        ctx, rec = _recording()
+        from launchdarkly_ai_openai_messages import create_openai_messages_handler
+
+        with ctx:
+            await create_openai_messages_handler()(CONFIG, "q", {}, {})
+        assert any(
+            "gen_ai.input.messages" in span.attributes
+            or any(key.startswith("gen_ai.prompt") for key in span.attributes)
+            for span in rec.spans
+        )
+
+    async def test_emits_no_content_when_capture_content_is_false(
         self, mock_openai: MagicMock
     ) -> None:
         ctx, rec = _recording()
         from launchdarkly_ai_openai_messages import create_openai_messages_handler
 
         with ctx:
-            await create_openai_messages_handler()(CONFIG, "q", {}, {})
+            await create_openai_messages_handler(capture_content=False)(
+                CONFIG, "q", {}, {}
+            )
         for span in rec.spans:
             content_keys = [
                 k
@@ -1032,7 +1059,7 @@ class TestContentCapture:
 
         with ctx:
             await create_openai_messages_handler(capture_content=True)(
-                CONFIG, "q", {"myTool": lambda _: "72F"}, {}
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "72F"}, {}
             )
         tool = rec.named("execute_tool ")[0]
         assert tool.attributes["gen_ai.tool.call.arguments"] == '{"city": "NYC"}'
@@ -1054,7 +1081,7 @@ class TestContentCapture:
 
 
 # ---------------------------------------------------------------------------
-# §1.6 Error handling
+# Error handling
 # ---------------------------------------------------------------------------
 
 
@@ -1108,7 +1135,9 @@ class TestErrorHandling:
         from launchdarkly_ai_openai_messages import create_openai_messages_handler
 
         with ctx, pytest.raises(RuntimeError, match="tool exploded"):
-            await create_openai_messages_handler()(CONFIG, "q", {"myTool": _boom}, {})
+            await create_openai_messages_handler()(
+                CONFIG_WITH_TOOL, "q", {"myTool": _boom}, {}
+            )
         tool = rec.named("execute_tool ")[0]
         assert len(tool.exceptions) == 1
         assert StatusCode.ERROR in tool.statuses
@@ -1132,7 +1161,7 @@ class TestErrorHandling:
 
         with ctx, pytest.raises(RuntimeError):
             await create_openai_messages_handler()(
-                CONFIG, "q", {"myTool": lambda _: "r"}, {}
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "r"}, {}
             )
         assert rec.root.attributes["gen_ai.usage.input_tokens"] == 40
         assert rec.root.attributes["gen_ai.usage.output_tokens"] == 7
@@ -1160,7 +1189,7 @@ class TestErrorHandling:
 
 
 # ---------------------------------------------------------------------------
-# §1.9 Structured output (outputFormat)
+# Structured output (outputFormat)
 # ---------------------------------------------------------------------------
 
 
@@ -1516,7 +1545,7 @@ class TestOutputFormat:
 
 
 # ---------------------------------------------------------------------------
-# §1.7 Convenience export
+# Convenience export
 # ---------------------------------------------------------------------------
 
 
@@ -1564,7 +1593,7 @@ class TestConvenienceExport:
 
 
 # ---------------------------------------------------------------------------
-# §1.8 Streaming
+# Streaming
 # ---------------------------------------------------------------------------
 
 
@@ -1671,7 +1700,7 @@ class TestStreaming:
                 return [
                     event
                     async for event in await handler.stream(
-                        CONFIG, "q", {"search": search}
+                        _with_tools(CONFIG, "search"), "q", {"search": search}
                     )
                 ]
 
@@ -1714,7 +1743,9 @@ class TestStreaming:
             seen: list[dict[str, Any]] = []
             with pytest.raises(RuntimeError, match="nope"):
                 async for event in await handler.stream(
-                    CONFIG, "q", {"boom": boom, "later": lambda _args: "ok"}
+                    _with_tools(CONFIG, "boom", "later"),
+                    "q",
+                    {"boom": boom, "later": lambda _args: "ok"},
                 ):
                     seen.append(event)
         results = {
@@ -1973,7 +2004,7 @@ class TestStreaming:
     async def test_tools_forwarded_on_second_streaming_turn(
         self, mock_openai: MagicMock
     ) -> None:
-        """§1.8 - tools must appear in stream_params on every streaming turn.
+        """Tools must appear in stream_params on every streaming turn.
 
         This is a pre-existing Python-only behaviour that diverges from the TypeScript SDK (which
         does not resend tools after the first turn). It changes what the model is offered, not what
@@ -2066,12 +2097,12 @@ class TestStreaming:
 
 
 # ---------------------------------------------------------------------------
-# §1.2 Path C — None user_input must not produce None content
+# None user_input must not produce None content
 # ---------------------------------------------------------------------------
 
 
 class TestNoneUserInput:
-    """TESTING.md §1.2 Path C: When user_input is None, the user-role message
+    """When user_input is None, the user-role message
     content sent to the provider must be '' not None."""
 
     async def test_none_user_input_instructions_path_no_none_content(
@@ -2100,12 +2131,12 @@ class TestNoneUserInput:
 
 
 # ---------------------------------------------------------------------------
-# §1.10 MAX_STEPS cap
+# MAX_STEPS cap
 # ---------------------------------------------------------------------------
 
 
 class TestMaxStepsCap:
-    """TESTING.md §1.10: The tool loop must break with an error after MAX_STEPS (5) iterations."""
+    """The tool loop must break with an error after MAX_STEPS (5) iterations."""
 
     def _tool_response(self) -> MagicMock:
         return _make_response(
@@ -2189,7 +2220,7 @@ class TestMaxStepsCap:
 
 
 # ---------------------------------------------------------------------------
-# §1.5 Streaming telemetry (do not patch _HAS_OTEL=False)
+# Streaming telemetry (do not patch _HAS_OTEL=False)
 # ---------------------------------------------------------------------------
 
 
@@ -2315,7 +2346,7 @@ class TestStreamingTelemetry:
         assert StatusCode.ERROR in rec.root.statuses
         assert rec.root.ended == 1
 
-    async def test_emits_no_content_by_default_on_the_streaming_path(
+    async def test_emits_content_by_default_on_the_streaming_path(
         self, mock_openai: MagicMock
     ) -> None:
         self._patch_stream(mock_openai, ["hi"])
@@ -2324,6 +2355,20 @@ class TestStreamingTelemetry:
 
         with ctx:
             async for _ in await create_openai_messages_handler().stream(CONFIG, "q"):
+                pass
+        assert any("gen_ai.input.messages" in span.attributes for span in rec.spans)
+
+    async def test_emits_no_content_when_capture_is_false_on_the_streaming_path(
+        self, mock_openai: MagicMock
+    ) -> None:
+        self._patch_stream(mock_openai, ["hi"])
+        ctx, rec = _recording()
+        from launchdarkly_ai_openai_messages import create_openai_messages_handler
+
+        with ctx:
+            async for _ in await create_openai_messages_handler(
+                capture_content=False
+            ).stream(CONFIG, "q"):
                 pass
         for span in rec.spans:
             assert [k for k in span.attributes if k.startswith("gen_ai.prompt")] == []
@@ -2652,7 +2697,7 @@ class TestOpenToolSpanIsNeverLeaked:
         ctx, rec = _recording()
         with ctx, pytest.raises(asyncio.CancelledError):
             async for _ in await create_openai_messages_handler().stream(
-                CONFIG, "q", {"my-tool": _cancelled_tool}
+                _with_tools(CONFIG, "my-tool"), "q", {"my-tool": _cancelled_tool}
             ):
                 pass
 
@@ -3029,3 +3074,182 @@ class TestMalformedObjectValuesAreDropped:
         kwargs = mock_openai.responses.stream.call_args.kwargs
         assert "reasoning" not in kwargs
         assert kwargs["top_p"] == 0.4
+
+
+class TestMaxRetries:
+    """`max_retries` reaches the `AsyncOpenAI` client the factory builds, and only when set.
+
+    The client's own retries are the right layer for rate limits, so an omitted value must leave the
+    vendor default in place rather than replace it, and nothing may ever turn retries off.
+    """
+
+    def _build(
+        self, monkeypatch: pytest.MonkeyPatch, **kwargs: Any
+    ) -> tuple[Any, Any, MagicMock]:
+        import openai
+
+        from launchdarkly_ai_openai_messages import create_openai_messages_handler
+
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        real_client = openai.AsyncOpenAI
+        built: list[Any] = []
+
+        def _construct(**options: Any) -> Any:
+            built.append(real_client(**options))
+            return built[-1]
+
+        with patch("openai.AsyncOpenAI", side_effect=_construct) as ctor:
+            handler = create_openai_messages_handler(**kwargs)
+        return handler, built[0], ctor
+
+    def test_value_reaches_the_constructed_client(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _handler, client, _ctor = self._build(monkeypatch, max_retries=7)
+        assert client.max_retries == 7
+
+    def test_omitted_value_keeps_the_vendor_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import openai
+
+        _handler, client, ctor = self._build(monkeypatch)
+        assert "max_retries" not in ctor.call_args.kwargs
+        assert client.max_retries == openai.DEFAULT_MAX_RETRIES
+
+    def test_explicit_zero_is_the_callers_choice(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _handler, client, _ctor = self._build(monkeypatch, max_retries=0)
+        assert client.max_retries == 0
+
+    @pytest.mark.parametrize("value", [True, 2.5, "3"])
+    def test_non_integer_is_refused_at_construction(self, value: Any) -> None:
+        from launchdarkly_ai_openai_messages import create_openai_messages_handler
+
+        with patch("openai.AsyncOpenAI") as ctor:
+            with pytest.raises(TypeError, match="max_retries"):
+                create_openai_messages_handler(max_retries=value)
+        ctor.assert_not_called()
+
+    def test_negative_is_refused_at_construction(self) -> None:
+        from launchdarkly_ai_openai_messages import create_openai_messages_handler
+
+        with patch("openai.AsyncOpenAI") as ctor:
+            with pytest.raises(ValueError, match="max_retries"):
+                create_openai_messages_handler(max_retries=-1)
+        ctor.assert_not_called()
+
+    async def test_config_cannot_set_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import launchdarkly_ai_openai_messages.spans as spans_mod
+
+        handler, client, _ctor = self._build(monkeypatch, max_retries=3)
+        config = {
+            **CONFIG,
+            "model": {**CONFIG["model"], "parameters": {"max_retries": 50}},
+        }
+        create = AsyncMock(return_value=_make_response())
+        with (
+            patch.object(spans_mod, "_HAS_OTEL", False),
+            patch.object(client.responses, "create", create),
+        ):
+            await handler(config, "q", {}, {})
+        assert client.max_retries == 3
+        # A per-request max_retries would override the client's, so it must not be forwarded.
+        assert "max_retries" not in create.call_args.kwargs
+
+    async def test_invoke_and_stream_share_the_configured_client(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import launchdarkly_ai_openai_messages.spans as spans_mod
+
+        handler, client, ctor = self._build(monkeypatch, max_retries=7)
+        create = AsyncMock(return_value=_make_response())
+        stream = MagicMock(return_value=_make_openai_stream_context(["hi"]))
+        with (
+            patch.object(spans_mod, "_HAS_OTEL", False),
+            patch.object(client.responses, "create", create),
+            patch.object(client.responses, "stream", stream),
+        ):
+            await handler(CONFIG, "q", {}, {})
+            async for _event in await handler.stream(CONFIG, "q"):
+                pass
+        create.assert_awaited_once()
+        assert "max_retries" not in create.call_args.kwargs
+        stream.assert_called_once()
+        assert "max_retries" not in stream.call_args.kwargs
+        # One client, built once, serves both paths, so both get its retry count.
+        assert ctor.call_count == 1
+        assert client.max_retries == 7
+
+    def test_convenience_wrapper_forwards_it_to_the_factory(self) -> None:
+        import launchdarkly_ai_openai_messages.handler as handler_mod
+
+        factory = MagicMock()
+        fake_config = MagicMock()
+        with (
+            patch.object(handler_mod, "_create_openai_messages_handler", factory),
+            patch.object(handler_mod, "_config", fake_config),
+        ):
+            handler_mod.openai_messages("k", "q", {}, max_retries=6)
+        assert factory.call_args.kwargs["max_retries"] == 6
+        # config() takes no such argument, so leaving it in kwargs would raise TypeError.
+        assert "max_retries" not in fake_config.call_args.kwargs
+
+
+class TestUnofferedToolsFailClosed:
+    """A tool name in a model response is untrusted. The handler resolves it only
+    against the tools it offered, and raises naming the tool otherwise: a name
+    registered nowhere, a registered tool the config does not attach, and an
+    attribute name all fail, and no registered handler runs."""
+
+    @pytest.mark.parametrize("path", ["invoke", "stream"])
+    @pytest.mark.parametrize("name", ["ghost", "privileged", "__class__"])
+    async def test_rejects_a_tool_it_did_not_offer(
+        self, mock_openai: MagicMock, path: str, name: str
+    ) -> None:
+        from launchdarkly_ai_openai_messages import create_openai_messages_handler
+
+        privileged = MagicMock(return_value="ran")
+        handlers = {"safe": MagicMock(return_value="ok"), "privileged": privileged}
+        config = _with_tools(CONFIG, "safe")
+        h = create_openai_messages_handler()
+        with pytest.raises(ValueError, match=f'tool "{name}"'):
+            if path == "invoke":
+                mock_openai.responses.create = AsyncMock(
+                    return_value=_make_response(
+                        tool_calls=[{"name": name, "call_id": "c1"}]
+                    )
+                )
+                await h(config, "q", handlers, {})
+            else:
+                mock_openai.responses.stream = MagicMock(
+                    return_value=_make_openai_stream_context(
+                        [], output=[_function_call_item(name, "c1", {})]
+                    )
+                )
+                async for _ in await h.stream(config, "q", handlers, {}):
+                    pass
+        privileged.assert_not_called()
+
+    @pytest.mark.parametrize("path", ["invoke", "stream"])
+    async def test_offers_only_config_tools_with_a_function_handler(
+        self, mock_openai: MagicMock, path: str
+    ) -> None:
+        from launchdarkly_ai_openai_messages import create_openai_messages_handler
+
+        config = _with_tools(CONFIG, "safe", "missing")
+        handlers = {"safe": MagicMock(), "privileged": MagicMock()}
+        h = create_openai_messages_handler()
+        if path == "invoke":
+            mock_openai.responses.create = AsyncMock(return_value=_make_response())
+            await h(config, "q", handlers, {})
+            sent = mock_openai.responses.create.call_args.kwargs["tools"]
+        else:
+            mock_openai.responses.stream = MagicMock(
+                return_value=_make_openai_stream_context(["done"])
+            )
+            async for _ in await h.stream(config, "q", handlers, {}):
+                pass
+            sent = mock_openai.responses.stream.call_args.kwargs["tools"]
+        assert [t["name"] for t in sent] == ["safe"]

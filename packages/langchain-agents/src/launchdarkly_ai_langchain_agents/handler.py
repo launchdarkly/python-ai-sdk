@@ -1,5 +1,5 @@
 """
-LangChain Agents handler — uses LangGraph's create_react_agent / StateGraph.
+LangChain Agents handler — uses LangChain's create_agent / LangGraph's StateGraph.
 Mirrors the TypeScript @launchdarkly/ai-langchain-agents handler.
 """
 
@@ -8,12 +8,13 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from typing import Any
 
 from launchdarkly_ai_server import (
     AiConfigRep,
     LDContext,
+    NativeTool,
     ProviderHandler,
     SpanMessage,
     SpanMessagePart,
@@ -23,6 +24,7 @@ from launchdarkly_ai_server import (
     create_run_usage,
     end_span_once,
     end_unfinished_spans,
+    is_function_tool,
     lang_chain_content_text,
     lang_chain_span_messages,
     lang_chain_span_usage,
@@ -35,7 +37,7 @@ from launchdarkly_ai_server import (
 from launchdarkly_ai_server.agui import TurnEmitter
 from launchdarkly_ai_server.lifecycle import effective_capture_content
 from launchdarkly_ai_server.parameter_forwarding import select_forwarded_parameters
-from launchdarkly_ai_server.utils import model_parameters
+from launchdarkly_ai_server.utils import bedrock_model_id, model_parameters
 
 from ._version import PACKAGE_NAME, __version__
 from .messages import to_lang_chain_messages
@@ -85,7 +87,7 @@ _LANGCHAIN_RUNTIME_KEYS = frozenset(
 #: ``TestChatOpenAIAcceptsExactlyTheseKeys`` in this package's tests asserts this classification
 #: stays exhaustive as the SDK's own pydantic model changes.
 #:
-#: This is the cross-SDK list for LangChain ChatOpenAI (TESTING.md section 1.12).
+#: This is the cross-SDK list for LangChain ChatOpenAI.
 #: ``reasoning_effort`` and ``seed`` are marked not supported in TypeScript there: the JS
 #: ``ChatOpenAI`` takes them only as per-call options, while this handler sets them on the
 #: constructor, which has a field for each. ``reasoning_effort`` is the Chat Completions field and
@@ -130,8 +132,9 @@ _CHAT_OPENAI_MAPPING_KEYS = frozenset({"logit_bias"})
 #:   the Responses API instead of Chat Completions, which changes the API and response shape the
 #:   handler gets back. ``truncation``, ``context_management`` and ``use_previous_response_id``
 #:   also lean on server-side conversation state.
-#: * ``store``: data retention. It decides whether the request is kept on the server.
-#: * ``prompt_cache_key``: on the spec list, marked not supported in Python, because
+#: * ``store``, ``prompt_cache_options``: data retention. They decide whether the request is kept
+#:   on the server, and how long its prompt cache lives.
+#: * ``prompt_cache_key``: on the cross-SDK list, marked not supported in Python, because
 #:   ``ChatOpenAI`` has no such constructor field (it takes it only per call). It is not in the set
 #:   below because ``ChatOpenAI`` does not accept it at all, which the drift test requires of every
 #:   listed key.
@@ -175,13 +178,14 @@ _CHAT_OPENAI_EXCLUDED_KEYS = _LANGCHAIN_RUNTIME_KEYS | {
     "truncation",
     "context_management",
     "store",
+    "prompt_cache_options",
 }
 
 #: Every key ``ChatAnthropic`` accepts (field names plus pydantic aliases), classified the same way
 #: as :data:`_CHAT_OPENAI_FORWARDED_KEYS`. ``TestChatAnthropicAcceptsExactlyTheseKeys`` in this
 #: package's tests asserts this classification stays exhaustive.
 #:
-#: This is the cross-SDK list for LangChain ChatAnthropic (TESTING.md section 1.12).
+#: This is the cross-SDK list for LangChain ChatAnthropic.
 #: ``max_tokens_to_sample`` is renamed to ``max_tokens`` before this list applies, and a
 #: ``max_tokens`` the config also set wins. ``stop`` is renamed to ``stop_sequences`` the same way, and
 #: a ``stop_sequences`` the config also set wins (see :data:`_CHAT_ANTHROPIC_RENAMES`).
@@ -275,6 +279,12 @@ def _rebuild_anthropic_output_config(kwargs: dict[str, Any]) -> dict[str, Any]:
 #: * ``mcp_servers``: attaches remote MCP servers, which then receive the conversation.
 #: * ``reuse_last_container``: reuses server-side container state from an earlier request, not
 #:   a model setting.
+#: * ``container``: the server-side code execution container a request runs in or reuses, and
+#:   the skills loaded into it. Server-side state, as Claude Messages ``container`` is.
+#: * ``reasoning_effort``: the field ``effort`` is an alias of. The setting is forwarded under
+#:   the cross-SDK name ``effort``; this spelling is not on the list.
+#: * ``user_profile_id``: attribution. It names the party a request is made on behalf of, and
+#:   switches ``ChatAnthropic`` to the beta client with the ``user-profiles`` beta.
 #: * ``default_request_timeout``, ``timeout``, ``max_retries``: timeouts and retries.
 #: * ``stream_usage``: how usage is reported back to the handler.
 #: * Everything in :data:`_LANGCHAIN_RUNTIME_KEYS`.
@@ -292,6 +302,9 @@ _CHAT_ANTHROPIC_EXCLUDED_KEYS = _LANGCHAIN_RUNTIME_KEYS | {
     "model_kwargs",
     "mcp_servers",
     "reuse_last_container",
+    "container",
+    "reasoning_effort",
+    "user_profile_id",
     "default_request_timeout",
     "timeout",
     "max_retries",
@@ -304,7 +317,7 @@ _CHAT_ANTHROPIC_EXCLUDED_KEYS = _LANGCHAIN_RUNTIME_KEYS | {
 #: ``TestChatBedrockConverseAcceptsExactlyTheseKeys`` in this package's tests skips itself when it
 #: is not installed rather than asserting nothing.
 #:
-#: This is the cross-SDK list for LangChain ChatBedrockConverse (TESTING.md section 1.12).
+#: This is the cross-SDK list for LangChain ChatBedrockConverse.
 #: ``reasoning_effort``, ``stop`` and ``stop_sequences`` are marked not supported in TypeScript
 #: there: the JS ``ChatBedrockConverse`` takes stop sequences only as a per-call option and has no
 #: reasoning effort field, while this class has constructor fields for both. ``stop`` is renamed to
@@ -390,7 +403,7 @@ _CHAT_BEDROCK_CONVERSE_EXCLUDED_KEYS = _LANGCHAIN_RUNTIME_KEYS | {
 
 def _build_agent_tools(
     config_tools: dict[str, Any],
-    tool_handlers: dict[str, Any],
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
 ) -> list[Any]:
     import importlib
 
@@ -399,11 +412,16 @@ def _build_agent_tools(
 
     result = []
     for name, tool_cfg in config_tools.items():
+        # Only a config tool with a function handler is offered: a missing handler or a
+        # NativeTool never reaches the model.
+        if not is_function_tool(tool_handlers.get(name), name):
+            continue
         schema = tool_cfg.get("parameters") or {}
 
         async def _handler(_name: str = name, **kwargs: Any) -> str:
             fn = tool_handlers.get(_name)
-            if not fn:
+            # The builder skips a NativeTool, so this guards only a handler that is not callable.
+            if not callable(fn):
                 raise ValueError(f'No handler registered for tool "{_name}"')
             # Handlers may be sync or async. Graph ``__handoff_*`` tools stay sync so
             # routing records the selected edge on the call itself; awaiting a plain
@@ -504,10 +522,7 @@ def _resolved_model_name(config: AiConfigRep, fallback_name: str = "") -> str:
     provider = str((config.get("provider") or {}).get("name") or "").lower()
     if provider != "bedrock":
         return name
-    prefix = str(model.get("region") or "")
-    if not prefix or name.startswith(f"{prefix}."):
-        return name
-    return f"{prefix}.{name}"
+    return bedrock_model_id(name, model.get("region"))
 
 
 def _config_for_model_call(config: AiConfigRep) -> AiConfigRep:
@@ -556,7 +571,13 @@ def _make_default_chat_model(config: AiConfigRep) -> Any:
 
     provider = ((config.get("provider") or {}).get("name") or "openai").lower()
     if provider == "anthropic":
-        lc_anthropic = importlib.import_module("langchain_anthropic")
+        try:
+            lc_anthropic = importlib.import_module("langchain_anthropic")
+        except ImportError as exc:
+            raise ImportError(
+                "Using Anthropic models requires langchain-anthropic. "
+                'Install it with: pip install "launchdarkly-ai-langchain-agents[anthropic]"'
+            ) from exc
         return lc_anthropic.ChatAnthropic(
             **_rebuild_anthropic_output_config(
                 _rebuild_anthropic_thinking(
@@ -576,7 +597,7 @@ def _make_default_chat_model(config: AiConfigRep) -> Any:
         except ImportError as exc:
             raise ImportError(
                 "Using Bedrock models requires langchain-aws. "
-                "Install it with: pip install langchain-aws"
+                'Install it with: pip install "launchdarkly-ai-langchain-agents[aws]"'
             ) from exc
         return lc_aws.ChatBedrockConverse(
             **_model_constructor_kwargs(
@@ -632,27 +653,39 @@ def _run_usage_from_messages(messages: list[Any]) -> Any:
 
 
 def create_langchain_agents_handler(
-    llm: Any = None, *, capture_content: bool | None = None
+    llm: Any = None,
+    *,
+    providers: Sequence[str] | None = None,
+    capture_content: bool | None = None,
 ) -> ProviderHandler:
-    """Creates a ``ProviderHandler`` for LangChain via ``create_react_agent``.
+    """Creates a ``ProviderHandler`` for LangChain via ``langchain.agents.create_agent``.
 
     Pass *llm* as a chat model instance, or as a function ``(config) -> model`` that is
     called after flag evaluation so ``model.parameters`` can be applied unchanged.
 
     Set *capture_content* to put prompts, model output, tool arguments and tool results on the
     emitted spans. ``None`` (the default) reads the process-wide default at invocation,
-    which is off until ``configure`` sets it. ``True`` or ``False`` overrides that default
-    for this handler. Conversation content is PII, so a run emits only metadata, meaning
-    models, token counts, timings and tool names, until capture is turned on.
+    which is on until ``configure`` turns it off. ``True`` or ``False`` overrides that default
+    for this handler. Conversation content is PII. An explicit ``False`` emits only metadata,
+    meaning models, token counts, timings and tool names.
+
+    *providers* limits which ``config.provider.name`` values this wildcard accepts.
+    Omit it to match every provider. Names must match the config exactly, for example
+    ``["Bedrock"]``.
     """
     report_usage(
         "langchain-agents.createLangChainAgentsHandler", PACKAGE_NAME, __version__
     )
-    return _create_langchain_agents_handler(llm, capture_content=capture_content)
+    return _create_langchain_agents_handler(
+        llm, providers=providers, capture_content=capture_content
+    )
 
 
 def _create_langchain_agents_handler(
-    llm: Any = None, *, capture_content: bool | None = None
+    llm: Any = None,
+    *,
+    providers: Sequence[str] | None = None,
+    capture_content: bool | None = None,
 ) -> ProviderHandler:
     """Non-reporting :func:`create_langchain_agents_handler`, used by this package's wrappers."""
     content_override = capture_content
@@ -660,7 +693,7 @@ def _create_langchain_agents_handler(
     async def _call_impl(
         config: AiConfigRep,
         user_input: str = "",
-        tool_handlers: dict[str, Any] | None = None,
+        tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
         variables: dict[str, Any] | None = None,
         history: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
@@ -671,7 +704,7 @@ def _create_langchain_agents_handler(
         th = tool_handlers or {}
         vs = variables or {}
 
-        span = start_root_span(config, vs)
+        span = start_root_span(config, vs, capture_content=capture_content)
         parent = parent_context_of(span)
         # Cleared by whichever path ends the root, so the `finally` below can tell an open root
         # from a closed one without asking the span. A mock span answers `is_recording()`
@@ -707,13 +740,12 @@ def _create_langchain_agents_handler(
                 )
             base_model = await _resolve_base_model(config, llm)
 
-            langgraph_prebuilt = importlib.import_module("langgraph.prebuilt")
-            create_react_agent = langgraph_prebuilt.create_react_agent
+            create_agent = importlib.import_module("langchain.agents").create_agent
             tools = _build_agent_tools(config.get("tools") or {}, th)
-            agent = create_react_agent(
+            agent = create_agent(
                 base_model,
                 tools,
-                **({"prompt": system_prompt} if system_prompt else {}),
+                **({"system_prompt": system_prompt} if system_prompt else {}),
             )
             result = await agent.ainvoke(
                 {"messages": initial_messages},
@@ -791,7 +823,7 @@ def _create_langchain_agents_handler(
     def _stream_impl(
         config: AiConfigRep,
         user_input: str = "",
-        tool_handlers: dict[str, Any] | None = None,
+        tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
         variables: dict[str, Any] | None = None,
         history: list[dict[str, Any]] | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
@@ -810,6 +842,7 @@ def _create_langchain_agents_handler(
         _call_impl,  # type: ignore[arg-type]
         _stream_impl,  # type: ignore[arg-type]
         capture_content=content_override,
+        providers=providers,
     )
 
 
@@ -817,7 +850,7 @@ async def _stream_gen(
     llm: Any,
     config: AiConfigRep,
     user_input: str,
-    tool_handlers: dict[str, Any],
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
     variables: dict[str, Any],
     history: list[dict[str, Any]] | None = None,
     *,
@@ -835,7 +868,7 @@ async def _stream_gen(
     """
     import importlib
 
-    span = start_root_span(config, variables)
+    span = start_root_span(config, variables, capture_content=capture_content)
     parent = parent_context_of(span)
 
     system_prompt = _extract_system_prompt(config, variables)
@@ -864,13 +897,12 @@ async def _stream_gen(
             )
         base_model = await _resolve_base_model(config, llm)
 
-        langgraph_prebuilt = importlib.import_module("langgraph.prebuilt")
-        create_react_agent = langgraph_prebuilt.create_react_agent
+        create_agent = importlib.import_module("langchain.agents").create_agent
         tools = _build_agent_tools(config.get("tools") or {}, tool_handlers)
-        agent = create_react_agent(
+        agent = create_agent(
             base_model,
             tools,
-            **({"prompt": system_prompt} if system_prompt else {}),
+            **({"system_prompt": system_prompt} if system_prompt else {}),
         )
 
         run_usage = create_run_usage()
@@ -991,14 +1023,17 @@ def langchain_agents(
     **kwargs: Any,
 ) -> Any:
     """Convenience wrapper: creates a handler and calls config(...).invoke()."""
-    # Both are lifted out of kwargs: capture_content configures the handler, variables belong to
-    # the invocation. Leaving either in would pass it to config(), which takes neither, so a caller
-    # asking for content on spans got a TypeError instead of content.
+    # Lifted out of kwargs: capture_content and providers configure the handler, variables belong
+    # to the invocation. Leaving them in would pass them to config(), which takes none of them, so a
+    # caller asking for content on spans got a TypeError instead of content.
     report_usage("langchain-agents.langchainAgents", PACKAGE_NAME, __version__)
     variables = kwargs.pop("variables", None)
     capture_content = kwargs.pop("capture_content", None)
+    providers = kwargs.pop("providers", None)
     return _config(
         key=config_key,
-        handler=_create_langchain_agents_handler(capture_content=capture_content),
+        handler=_create_langchain_agents_handler(
+            providers=providers, capture_content=capture_content
+        ),
         **kwargs,
     ).invoke(user_input, context, variables=variables)

@@ -198,6 +198,9 @@ class LDApiClient:
     def post(self, path: str, body: Any = None, *, idempotent: bool = False) -> Any:
         return self.request("POST", path, body=body, idempotent=idempotent)
 
+    def patch(self, path: str, body: Any = None, *, idempotent: bool = False) -> Any:
+        return self.request("PATCH", path, body=body, idempotent=idempotent)
+
 
 def segment(value: str) -> str:
     """Percent-encode one path segment."""
@@ -211,6 +214,20 @@ def require_mapping(value: Any, *, description: str) -> Mapping[str, Any]:
             f"LaunchDarkly returned an invalid {description} response"
         )
     return value
+
+
+def check_string_keys(value: Any) -> None:
+    """Raise ``TypeError`` on a mapping key that is not a ``str``, recursively."""
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError(
+                    f"keys must be str, not {type(key).__name__} (got {key!r})"
+                )
+            check_string_keys(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            check_string_keys(item)
 
 
 def require_string(data: Mapping[str, Any], key: str, description: str) -> str:

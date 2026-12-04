@@ -4,13 +4,22 @@ LangChain handler for `launchdarkly-ai-server` using **LangChain chat models** (
 
 **`provides_for`:** `['*', 'messages']` — matches any flag variation where `meta.mode` is `"messages"` and no more-specific handler is registered. LangChain is a framework adapter, not a provider: it routes through `langchain-anthropic`, `langchain-openai`, and others at runtime based on `config.provider.name`. Use `'*'` so that flags configured with `provider.name = "Anthropic"` or `"OpenAI"` are automatically handled without requiring a separate native handler.
 
+Pass `providers=["Bedrock"]` to `create_langchain_messages_handler` (and to `langchain_messages`) to accept only those `config.provider.name` values. Names must match the config exactly. Several scoped handlers can be registered together; the shortest list that contains the name wins. Omit `providers` to keep matching every provider.
+
 ## Installation
 
 ```bash
-pip install launchdarkly-ai-server launchdarkly-ai-langchain-messages
+pip install "launchdarkly-ai-server[ld]" launchdarkly-ai-langchain-messages
 ```
 
 The default model is `ChatOpenAI`, so set `OPENAI_API_KEY` unless you pass a custom `BaseChatModel`.
+
+`langchain-openai` is a dependency, so the default model works with the install above. For AI configs whose provider is Anthropic or Bedrock, install the matching extra:
+
+```bash
+pip install "launchdarkly-ai-langchain-messages[anthropic]"  # langchain-anthropic (1.7.9 or later)
+pip install "launchdarkly-ai-langchain-messages[aws]"        # langchain-aws (Bedrock)
+```
 
 ## Usage
 
@@ -80,6 +89,7 @@ asyncio.run(main())
 - Uses the system prompt and conversation history defined in your LaunchDarkly flag config.
 - Template placeholders (`{{variable}}`) in the prompt are substituted using `variables` before the call.
 - If tools are defined in the flag config, binds them to the model and executes them as requested, feeding results back until the model produces a final response.
+- When the handler builds the model itself (you pass neither a `BaseChatModel` nor a model factory), only the `model.parameters` keys on that provider's forwarded list in `handler.py` reach the model. Any other key is dropped with no error or warning. That includes `store`, `prompt_cache_retention` and `prompt_cache_options`, and for `ChatAnthropic` also `container`, `reasoning_effort` (set `effort` instead) and `user_profile_id`. A model you build yourself gets whatever you pass it, and a model factory you pass gets the full, unfiltered `model.parameters`. To retain requests, set caching on the OpenAI client or account.
 - Emits an OTel span and LaunchDarkly telemetry for every call.
 
 ## Choosing Between `langchain-agents` and `langchain-messages`

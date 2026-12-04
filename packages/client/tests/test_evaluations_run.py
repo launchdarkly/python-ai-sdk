@@ -11,16 +11,27 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from launchdarkly_ai_server import NativeTool, create_handler
-from launchdarkly_ai_server.evaluations.api import HttpResponse
-from launchdarkly_ai_server.experimental.evaluations import (
+from launchdarkly_ai_server import (
     AIConfig,
     DatasetRow,
     EvalTool,
     EvaluationsError,
     Judge,
+    NativeTool,
     Scorer,
+    create_handler,
     init_evaluations,
+)
+from launchdarkly_ai_server.evaluations.api import HttpResponse, LDApiError
+from launchdarkly_ai_server.evaluations.runner import EvaluationsRunner, _describe_value
+from launchdarkly_ai_server.evaluations.tools import (
+    create_wire_tools,
+    handler_config_tools,
+)
+from launchdarkly_ai_server.evaluations.types import (
+    DatasetRef,
+    EvaluationRef,
+    EvaluationRunRef,
 )
 
 
@@ -208,6 +219,7 @@ async def test_complete_run_with_zero_failed_and_error_rows_passes(
                     total=2,
                 ),
             ),
+            response(404, {"message": "Evaluation not found"}),
             response(
                 201,
                 {
@@ -289,6 +301,7 @@ async def test_complete_run_with_zero_failed_and_error_rows_passes(
         "GET",
         "GET",
         "GET",
+        "GET",
         "POST",
         "POST",
         "GET",
@@ -301,18 +314,27 @@ async def test_complete_run_with_zero_failed_and_error_rows_passes(
     )
     assert "/projects/proj/datasets/golden/rows" in transport.requests[2]["url"]
     assert "mode=all" in transport.requests[2]["url"]
-    assert transport.requests[4]["body"] == {
+    assert transport.requests[4]["url"].endswith(
+        "/api/v2/projects/proj/offline-evaluations/support-qa-unique"
+    )
+    assert transport.requests[5]["url"].endswith(
+        "/api/v2/projects/proj/offline-evaluations"
+    )
+    assert transport.requests[5]["body"] == {
+        "key": "support-qa-unique",
         "name": "support-qa-unique",
         "generationProvider": "OpenAI",
         "generationModel": "gpt-4o",
         "parameters": {"temperature": 0.2},
         "messages": [{"role": "system", "content": "Help the user."}],
+        "promptSnippets": {},
         "tools": [{"key": "lookup_order", "version": 7, "source": "library"}],
+        "criteria": [],
     }
-    assert transport.requests[5]["url"].endswith(
+    assert transport.requests[6]["url"].endswith(
         "/api/v2/projects/proj/evaluations/11111111-1111-1111-1111-111111111111/runs"
     )
-    assert transport.requests[5]["body"] == {
+    assert transport.requests[6]["body"] == {
         "source": "api",
         "datasetId": "33333333-3333-3333-3333-333333333333",
     }
@@ -338,6 +360,14 @@ async def test_complete_run_with_zero_failed_and_error_rows_passes(
     assert "inputTokens" not in event
     assert "outputTokens" not in event
     assert len(event["eventId"]) == len(event["contentHash"]) == 64
+    # The canonical JSON of what was generated, which every SDK can produce.
+    assert (
+        event["contentHash"]
+        == hashlib.sha256(
+            b'{"error":null,"output":"generated: Order A19","status":"COMPLETE",'
+            b'"usage":{"inputTokens":10,"outputTokens":4}}'
+        ).hexdigest()
+    )
     assert event["emittedAt"].endswith("Z")
     assert datetime.fromisoformat(event["emittedAt"]).tzinfo is not None
     assert {"input", "expected_output", "metadata", "variables"}.isdisjoint(event)
@@ -384,7 +414,8 @@ async def test_generation_events_always_emit_without_flag_or_run_status_poll(
                     total=1,
                 ),
             ),
-            response(201, {"id": "evaluation-id", "name": "eval-key"}),
+            response(404, {"message": "Evaluation not found"}),
+            response(201, {"id": "evaluation-id", "name": "eval-key", "version": 1}),
             response(
                 201,
                 {
@@ -419,7 +450,7 @@ async def test_generation_events_always_emit_without_flag_or_run_status_poll(
     client.variation = AsyncMock(side_effect=AssertionError("flag must not be read"))
 
     def flush_before_summary() -> None:
-        assert len(transport.requests) == 4
+        assert len(transport.requests) == 5
         assert transport.requests[-1]["url"].endswith("/evaluations/evaluation-id/runs")
 
     client.flush.side_effect = flush_before_summary
@@ -474,7 +505,8 @@ async def test_summary_is_polled_until_rows_are_accounted(
                     [{"rowIndex": 0, "input": "hello", "variables": {}}], total=1
                 ),
             ),
-            response(201, {"id": "evaluation-id", "name": "eval-key"}),
+            response(404, {"message": "Evaluation not found"}),
+            response(201, {"id": "evaluation-id", "name": "eval-key", "version": 1}),
             response(
                 201,
                 {"id": "run-id", "evaluationId": "evaluation-id", "state": "PENDING"},
@@ -530,7 +562,8 @@ async def test_summary_polling_completes_for_real_backend_summary_without_state(
                     [{"rowIndex": 0, "input": "hello", "variables": {}}], total=1
                 ),
             ),
-            response(201, {"id": "evaluation-id", "name": "eval-key"}),
+            response(404, {"message": "Evaluation not found"}),
+            response(201, {"id": "evaluation-id", "name": "eval-key", "version": 1}),
             response(
                 201,
                 {
@@ -595,7 +628,8 @@ async def test_summary_polling_ignores_missing_state_even_when_pending_is_zero(
                     [{"rowIndex": 0, "input": "hello", "variables": {}}], total=1
                 ),
             ),
-            response(201, {"id": "evaluation-id", "name": "eval-key"}),
+            response(404, {"message": "Evaluation not found"}),
+            response(201, {"id": "evaluation-id", "name": "eval-key", "version": 1}),
             response(
                 201,
                 {"id": "run-id", "evaluationId": "evaluation-id", "state": "PENDING"},
@@ -649,7 +683,8 @@ async def test_summary_polling_times_out_waiting_for_rows_to_be_accounted(
                     [{"rowIndex": 0, "input": "hello", "variables": {}}], total=1
                 ),
             ),
-            response(201, {"id": "evaluation-id", "name": "eval-key"}),
+            response(404, {"message": "Evaluation not found"}),
+            response(201, {"id": "evaluation-id", "name": "eval-key", "version": 1}),
             response(
                 201,
                 {"id": "run-id", "evaluationId": "evaluation-id", "state": "PENDING"},
@@ -696,7 +731,8 @@ async def test_poll_timeout_and_interval_are_configurable_per_run() -> None:
                     [{"rowIndex": 0, "input": "hello", "variables": {}}], total=1
                 ),
             ),
-            response(201, {"id": "evaluation-id", "name": "eval-key"}),
+            response(404, {"message": "Evaluation not found"}),
+            response(201, {"id": "evaluation-id", "name": "eval-key", "version": 1}),
             response(
                 201,
                 {"id": "run-id", "evaluationId": "evaluation-id", "state": "PENDING"},
@@ -768,6 +804,110 @@ async def test_nan_poll_values_are_rejected(
         )
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "Support-QA",
+        "support:qa",
+        "support qa",
+        "..",
+        "-leading",
+        ".leading",
+        "_leading",
+        "a" * 129,
+    ],
+    ids=[
+        "uppercase",
+        "colon",
+        "space",
+        "dotdot",
+        "leading_hyphen",
+        "leading_dot",
+        "leading_underscore",
+        "too_long",
+    ],
+)
+@pytest.mark.asyncio
+async def test_run_rejects_invalid_offline_evaluation_keys_before_network(
+    key: str,
+) -> None:
+    """Server create charset / length — fail before dataset or tool I/O."""
+    evals = init_evaluations(
+        project_key="proj", api_key="token", transport=failing_transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "generated"}
+
+    with pytest.raises(EvaluationsError, match=r"key must match"):
+        await evals.run(
+            key=key,
+            dataset="golden",
+            handler=tagged(handler),
+            generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+        )
+
+
+@pytest.mark.parametrize("key", ["a.b_c-1", "support_qa.v1-prod"])
+@pytest.mark.asyncio
+async def test_run_accepts_valid_offline_evaluation_keys(key: str) -> None:
+    """Charset allows ``._-`` after a leading alnum."""
+    transport = SequencedTransport(
+        [
+            response(200, {"id": "dataset-id", "name": "golden"}),
+            response(
+                200,
+                dataset_page(
+                    [{"rowIndex": 0, "input": "hello", "variables": {}}], total=1
+                ),
+            ),
+            response(404, {"message": "Evaluation not found"}),
+            response(
+                201,
+                {
+                    "id": "evaluation-id",
+                    "key": key,
+                    "name": key,
+                    "version": 1,
+                },
+            ),
+            response(
+                201,
+                {"id": "run-id", "evaluationId": "evaluation-id", "state": "PENDING"},
+            ),
+            response(
+                200,
+                {
+                    "statusCounts": {
+                        "total": 1,
+                        "passed": 1,
+                        "failed": 0,
+                        "error": 0,
+                        "pending": 0,
+                    }
+                },
+            ),
+        ]
+    )
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "ok"}
+
+    result = await evals.run(
+        key=key,
+        dataset="golden",
+        handler=tagged(handler),
+        generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+    )
+
+    assert result.passed is True
+    assert evaluation_post(transport)["key"] == key
+    assert evaluation_post(transport)["name"] == key
+
+
 @pytest.mark.asyncio
 async def test_run_uses_a_byoc_client_when_no_sdk_key_is_configured(
     monkeypatch: pytest.MonkeyPatch,
@@ -792,7 +932,8 @@ async def test_run_uses_a_byoc_client_when_no_sdk_key_is_configured(
                     [{"rowIndex": 0, "input": "hello", "variables": {}}], total=1
                 ),
             ),
-            response(201, {"id": "evaluation-id", "name": "eval-key"}),
+            response(404, {"message": "Evaluation not found"}),
+            response(201, {"id": "evaluation-id", "name": "eval-key", "version": 1}),
             response(
                 201,
                 {"id": "run-id", "evaluationId": "evaluation-id", "state": "PENDING"},
@@ -869,7 +1010,8 @@ async def test_failed_rows_fail_the_result() -> None:
                     [{"rowIndex": 0, "input": "hello", "variables": {}}], total=1
                 ),
             ),
-            response(201, {"id": "evaluation-id", "name": "eval-key"}),
+            response(404, {"message": "Evaluation not found"}),
+            response(201, {"id": "evaluation-id", "name": "eval-key", "version": 1}),
             response(
                 201,
                 {"id": "run-id", "evaluationId": "evaluation-id", "state": "PENDING"},
@@ -958,6 +1100,29 @@ def recorded_paths(transport: SequencedTransport) -> list[tuple[str, str]]:
     ]
 
 
+def evaluation_post(transport: SequencedTransport) -> dict[str, Any]:
+    posts = [
+        request
+        for request in transport.requests
+        if request["method"] == "POST"
+        and request["url"].rstrip("/").endswith("/offline-evaluations")
+    ]
+    assert len(posts) == 1
+    body: dict[str, Any] = posts[0]["body"]
+    return body
+
+
+def evaluation_run_post(transport: SequencedTransport) -> dict[str, Any]:
+    posts = [
+        request
+        for request in transport.requests
+        if request["method"] == "POST" and request["url"].endswith("/runs")
+    ]
+    assert len(posts) == 1
+    body: dict[str, Any] = posts[0]["body"]
+    return body
+
+
 def hosted_dataset_responses() -> list[HttpResponse]:
     """Canned responses for a one-row hosted dataset run that passes."""
     return [
@@ -968,6 +1133,7 @@ def hosted_dataset_responses() -> list[HttpResponse]:
                 [{"rowIndex": 0, "input": "Order A19", "variables": {}}], total=1
             ),
         ),
+        response(404, {"message": "Evaluation not found"}),
         response(201, {"id": "evaluation-id", "name": "eval-key", "version": 3}),
         response(
             201,
@@ -1059,7 +1225,8 @@ async def test_inline_tool_runs_without_reading_the_tool_api() -> None:
     assert recorded_paths(transport) == [
         ("GET", "projects/proj/datasets/golden"),
         ("GET", "projects/proj/datasets/golden/rows"),
-        ("POST", "projects/proj/evaluations"),
+        ("GET", "projects/proj/offline-evaluations/eval-key"),
+        ("POST", "projects/proj/offline-evaluations"),
         ("POST", "projects/proj/evaluations/evaluation-id/runs"),
         ("GET", "projects/proj/evaluations/evaluation-id/runs/run-id/summary"),
     ]
@@ -1070,7 +1237,7 @@ async def test_inline_tool_runs_without_reading_the_tool_api() -> None:
         "an inline tool must not be looked up in the AI library"
     )
 
-    assert transport.requests[2]["body"]["tools"] == [
+    assert evaluation_post(transport)["tools"] == [
         {
             "key": "lookup_order",
             "schema": ORDER_SCHEMA,
@@ -1113,7 +1280,7 @@ async def test_inline_tool_description_defaults_to_empty_string() -> None:
         generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
     )
 
-    assert transport.requests[2]["body"]["tools"] == [
+    assert evaluation_post(transport)["tools"] == [
         {
             "key": "lookup_order",
             "schema": ORDER_SCHEMA,
@@ -1174,7 +1341,7 @@ async def test_mixed_library_and_inline_tools_each_keep_their_own_source() -> No
     assert [
         path for method, path in recorded_paths(transport) if "ai-tools" in path
     ] == ["projects/proj/ai-tools/lookup_order"]
-    assert transport.requests[3]["body"]["tools"] == [
+    assert evaluation_post(transport)["tools"] == [
         {"key": "lookup_order", "version": 7, "source": "library"},
         {
             "key": "refund_order",
@@ -1264,6 +1431,30 @@ async def test_mixed_library_and_inline_tools_each_keep_their_own_source() -> No
             ],
             "schema must be JSON-serializable",
             id="schema_holds_infinity",
+        ),
+        pytest.param(
+            [
+                EvalTool(
+                    key="lookup_order",
+                    implementation=lookup_order,
+                    schema={1: {"type": "string"}},  # type: ignore[dict-item]
+                )
+            ],
+            r"'lookup_order' schema must be JSON-serializable.*"
+            r"keys must be str, not int \(got 1\)",
+            id="schema_has_a_non_string_key",
+        ),
+        pytest.param(
+            [
+                EvalTool(
+                    key="lookup_order",
+                    implementation=lookup_order,
+                    schema={"anyOf": [{"type": "object"}, {None: "x"}]},
+                )
+            ],
+            r"'lookup_order' schema must be JSON-serializable.*"
+            r"keys must be str, not NoneType \(got None\)",
+            id="schema_has_a_non_string_key_inside_a_list",
         ),
         pytest.param(
             [
@@ -1366,42 +1557,105 @@ async def test_native_tool_on_its_own_still_resolves_from_the_library() -> None:
     )
 
     assert recorded_paths(transport)[0] == ("GET", "projects/proj/ai-tools/web_search")
-    assert transport.requests[3]["body"]["tools"] == [
+    assert evaluation_post(transport)["tools"] == [
         {"key": "web_search", "version": 2, "source": "library"}
     ]
 
 
+def library_tool_response(key: str) -> HttpResponse:
+    return response(
+        200,
+        {"key": key, "version": 7, "description": "", "schema": {"type": "object"}},
+    )
+
+
 @pytest.mark.asyncio
-async def test_a_repeated_tool_key_is_rejected_with_zero_requests() -> None:
+@pytest.mark.parametrize(
+    ("first", "second", "library_keys", "match"),
+    [
+        pytest.param(
+            "library",
+            "inline",
+            ["lookup_order"],
+            r"'lookup_order' \(inline\) collides with 'lookup_order' \(library\)",
+            id="library_and_inline",
+        ),
+        pytest.param(
+            "inline",
+            "inline",
+            [],
+            r"'lookup_order' \(inline\) collides with 'lookup_order' \(inline\)",
+            id="inline_twice",
+        ),
+        pytest.param(
+            "library",
+            "library",
+            ["lookup_order"],
+            r"'lookup_order' \(library\) collides with 'lookup_order' \(library\)",
+            id="library_twice",
+        ),
+    ],
+)
+async def test_a_repeated_tool_key_names_both_sources_with_zero_requests(
+    first: str, second: str, library_keys: list[str], match: str
+) -> None:
     """One key names one tool, whichever source each entry came from."""
-    transport = SequencedTransport([])
+    transport = SequencedTransport([library_tool_response(key) for key in library_keys])
     evals = init_evaluations(
         project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
     )
+    library_tool = (
+        await evals.tools.get("lookup_order", implementation=lookup_order)
+        if library_keys
+        else None
+    )
+
+    def entry(source: str) -> EvalTool:
+        if source == "library":
+            assert library_tool is not None
+            return library_tool
+        return EvalTool(
+            key="lookup_order", implementation=refund_order, schema=ORDER_SCHEMA
+        )
+
+    reads = len(transport.requests)
+    with pytest.raises(EvaluationsError, match=match):
+        await evals.run(
+            key="eval-key",
+            dataset="golden",
+            handler=tagged(successful_handler),
+            tools=[entry(first), entry(second)],
+            generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+        )
+
+    assert len(transport.requests) == reads
+
+
+@pytest.mark.asyncio
+async def test_keys_equal_under_case_folding_collide_with_zero_requests() -> None:
+    """``straße`` and ``strasse`` are both lowercase, and fold to one key."""
+    transport = SequencedTransport([library_tool_response("strasse")])
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+    library_tool = await evals.tools.get("strasse", implementation=lookup_order)
 
     with pytest.raises(
-        EvaluationsError, match=r"'lookup_order' appears more than once"
+        EvaluationsError,
+        match=r"'straße' \(inline\) collides with 'strasse' \(library\)",
     ):
         await evals.run(
             key="eval-key",
             dataset="golden",
             handler=tagged(successful_handler),
             tools=[
-                EvalTool(
-                    key="lookup_order",
-                    implementation=lookup_order,
-                    schema=ORDER_SCHEMA,
-                ),
-                EvalTool(
-                    key="lookup_order",
-                    implementation=refund_order,
-                    schema=ORDER_SCHEMA,
-                ),
+                library_tool,
+                EvalTool(key="straße", implementation=refund_order, schema={}),
             ],
             generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
         )
 
-    assert transport.requests == []
+    assert len(transport.requests) == 1
 
 
 @pytest.mark.asyncio
@@ -1482,6 +1736,7 @@ async def test_complete_run_with_error_rows_does_not_pass(
                     total=2,
                 ),
             ),
+            response(404, {"message": "Evaluation not found"}),
             response(
                 201,
                 {
@@ -1581,6 +1836,7 @@ async def test_run_with_ld_judge_emits_per_criterion_evaluation_event(
                     total=1,
                 ),
             ),
+            response(404, {"message": "Evaluation not found"}),
             response(201, {"id": "evaluation-id", "name": "support-qa", "version": 3}),
             response(
                 201,
@@ -1674,15 +1930,18 @@ async def test_run_with_ld_judge_emits_per_criterion_evaluation_event(
     # than default it to a deepeval metric and reject the key. successDirection
     # is deliberately absent: LaunchDarkly injects it from the judge's AI Config
     # on the way through, so the SDK must not assert a direction of its own.
-    assert transport.requests[2]["body"]["criteria"] == [
+    assert evaluation_post(transport)["criteria"] == [
         {
             "criterionType": "$ld:ai:judge:accuracy",
             "kind": "judge",
             "judgeKey": "$ld:ai:judge:accuracy",
-            "options": {"threshold": 0.5},
+            "options": {"threshold": 0.5, "passRateThreshold": 0.95},
         }
     ]
-    assert transport.requests[3]["body"] == {"source": "api", "datasetId": "dataset-id"}
+    assert evaluation_run_post(transport) == {
+        "source": "api",
+        "datasetId": "dataset-id",
+    }
     events = [call.args[2] for call in stub_sdk_client.track.call_args_list]
     judge_event = next(event for event in events if event.get("kind") == "judge")
     assert judge_event["criterionType"] == "$ld:ai:judge:accuracy"
@@ -1742,6 +2001,7 @@ async def test_run_with_ld_judge_never_sends_a_verdict(
                     total=1,
                 ),
             ),
+            response(404, {"message": "Evaluation not found"}),
             response(201, {"id": "evaluation-id", "name": "support-qa", "version": 3}),
             response(
                 201,
@@ -1843,7 +2103,8 @@ async def test_judges_resolve_once_per_run_not_once_per_row(
                     total=3,
                 ),
             ),
-            response(201, {"id": "evaluation-id", "name": "support-qa"}),
+            response(404, {"message": "Evaluation not found"}),
+            response(201, {"id": "evaluation-id", "name": "support-qa", "version": 1}),
             response(
                 201,
                 {"id": "run-id", "evaluationId": "evaluation-id", "state": "PENDING"},
@@ -1921,7 +2182,7 @@ def test_scorer_lower_is_better_reaches_the_criteria_wire() -> None:
         "criterionType": "policy-violations",
         "kind": "scorer",
         "successDirection": "lower_is_better",
-        "options": {"threshold": 0.0},
+        "options": {"threshold": 0.0, "passRateThreshold": 0.95},
     }
 
 
@@ -1932,7 +2193,23 @@ def test_judge_threshold_defaults_so_a_criterion_is_always_rulable() -> None:
         "criterionType": "$ld:ai:judge:accuracy",
         "kind": "judge",
         "judgeKey": "$ld:ai:judge:accuracy",
-        "options": {"threshold": 0.5},
+        "options": {"threshold": 0.5, "passRateThreshold": 0.95},
+    }
+
+
+def test_explicit_none_pass_rate_threshold_falls_back_to_default() -> None:
+    """An explicit None must not drop passRateThreshold from the wire, or the
+    run would have no pass rate to gate on."""
+    judge = Judge(key="$ld:ai:judge:accuracy", pass_rate_threshold=None)
+    scorer = Scorer(name="exact", fn=lambda row, output: True, pass_rate_threshold=None)
+
+    assert judge.to_criteria_wire()["options"] == {
+        "threshold": 0.5,
+        "passRateThreshold": 0.95,
+    }
+    assert scorer.to_criteria_wire()["options"] == {
+        "threshold": 1.0,
+        "passRateThreshold": 0.95,
     }
 
 
@@ -1994,6 +2271,7 @@ async def test_run_with_deterministic_scorer_emits_scorer_evaluation_event(
                     total=1,
                 ),
             ),
+            response(404, {"message": "Evaluation not found"}),
             response(201, {"id": "evaluation-id", "name": "support-qa", "version": 3}),
             response(
                 201,
@@ -2015,11 +2293,12 @@ async def test_run_with_deterministic_scorer_emits_scorer_evaluation_event(
             "usage": {"input_tokens": 10, "output_tokens": 4},
         }
 
-    def check_refund(row: DatasetRow, output: Any) -> bool:
+    def check_refund(row: DatasetRow, output: Any) -> float:
         assert row.row_index == 42
         assert row.input == "Ticket A"
         assert output == "refund exists"
-        return "refund" in str(output)
+        # A yes/no scorer returns the score itself. The SDK coerces nothing.
+        return 1.0 if "refund" in str(output) else 0.0
 
     result = await evals.run(
         key="support-qa",
@@ -2032,15 +2311,18 @@ async def test_run_with_deterministic_scorer_emits_scorer_evaluation_event(
     assert result.passed is True
     # A scorer has no LaunchDarkly-side config, so unlike a judge it declares
     # its own direction and the proxy leaves it alone.
-    assert transport.requests[2]["body"]["criteria"] == [
+    assert evaluation_post(transport)["criteria"] == [
         {
             "criterionType": "refund-exists",
             "kind": "scorer",
             "successDirection": "higher_is_better",
-            "options": {"threshold": 1.0},
+            "options": {"threshold": 1.0, "passRateThreshold": 0.95},
         }
     ]
-    assert transport.requests[3]["body"] == {"source": "api", "datasetId": "dataset-id"}
+    assert evaluation_run_post(transport) == {
+        "source": "api",
+        "datasetId": "dataset-id",
+    }
     events = [call.args[2] for call in stub_sdk_client.track.call_args_list]
     scorer_event = next(event for event in events if event.get("kind") == "scorer")
     assert scorer_event["projectKey"] == "proj"
@@ -2084,6 +2366,7 @@ def judge_run_transport(*, summary: dict[str, Any] | None = None) -> SequencedTr
                     total=1,
                 ),
             ),
+            response(404, {"message": "Evaluation not found"}),
             response(201, {"id": "evaluation-id", "name": "support-qa", "version": 3}),
             response(
                 201,
@@ -2098,6 +2381,25 @@ def judge_run_transport(*, summary: dict[str, Any] | None = None) -> SequencedTr
             ),
         ]
     )
+
+
+def capture_criterion_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[dict[str, Any]]:
+    """Record the internal criterion results, which carry the cause code.
+
+    The cause never reaches the wire, so this is where a test tells causes apart.
+    """
+    captured: list[dict[str, Any]] = []
+    original = EvaluationsRunner._run_criteria_for_results
+
+    async def spy(self: EvaluationsRunner, *args: Any, **kwargs: Any) -> Any:
+        results = await original(self, *args, **kwargs)
+        captured.extend(results)
+        return results
+
+    monkeypatch.setattr(EvaluationsRunner, "_run_criteria_for_results", spy)
+    return captured
 
 
 def accuracy_judge_variation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2125,12 +2427,28 @@ def accuracy_judge_variation(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("judge_output", "expected_code"),
+    ("judge_output", "expected_code", "expected_message"),
     [
-        ('{"score": "high (0.9)", "reasoning": "confident"}', "invalid_score"),
-        ('{"score": 3, "reasoning": "confident"}', "invalid_score"),
-        ('{"score": NaN, "reasoning": "confident"}', "invalid_score"),
-        ("the answer looks right to me", "invalid_judge_output"),
+        (
+            '{"score": "high (0.9)", "reasoning": "confident"}',
+            "invalid_score",
+            'judge score must be a number between 0 and 1, got "high (0.9)"',
+        ),
+        (
+            '{"score": 3, "reasoning": "confident"}',
+            "invalid_score",
+            "judge score must be a number between 0 and 1, got 3",
+        ),
+        (
+            '{"score": NaN, "reasoning": "confident"}',
+            "invalid_score",
+            "judge score must be a number between 0 and 1, got NaN",
+        ),
+        (
+            "the answer looks right to me",
+            "invalid_judge_output",
+            "Invalid JSON from judge",
+        ),
     ],
 )
 @pytest.mark.asyncio
@@ -2139,9 +2457,11 @@ async def test_bad_judge_output_emits_error_event_instead_of_crashing(
     stub_sdk_client: MagicMock,
     judge_output: str,
     expected_code: str,
+    expected_message: str,
 ) -> None:
     transport = judge_run_transport()
     accuracy_judge_variation(monkeypatch)
+    criterion_results = capture_criterion_results(monkeypatch)
     evals = init_evaluations(
         project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
     )
@@ -2168,10 +2488,95 @@ async def test_bad_judge_output_emits_error_event_instead_of_crashing(
     events = [call.args[2] for call in stub_sdk_client.track.call_args_list]
     judge_event = next(event for event in events if event.get("kind") == "judge")
     assert judge_event["status"] == "ERROR"
-    assert judge_event["error"]["code"] == expected_code
-    assert judge_event["errorMessage"] == judge_event["error"]["message"]
+    # The bad value is shown as JSON, not a Python repr, as in every SDK.
+    assert judge_event["errorMessage"] == expected_message
+    # The cause is internal taxonomy: ingest reads only a top-level integer
+    # errorCode, none is assigned yet, and a nested error object is never sent.
+    assert "error" not in judge_event
+    assert "errorCode" not in judge_event
+    assert [result["error"]["code"] for result in criterion_results] == [expected_code]
     assert "score" not in judge_event
     stub_sdk_client.flush.assert_awaited()
+
+
+@pytest.mark.parametrize(
+    ("fn", "expected_code", "expected_message"),
+    [
+        (
+            lambda row, output: 1 / 0,
+            "scorer_raised",
+            "scorer fn raised: division by zero",
+        ),
+        (
+            lambda row, output: 3,
+            "invalid_score",
+            "scorer fn must return a finite number between 0 and 1, got 3",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_scorer_error_event_sends_only_a_top_level_error_message(
+    monkeypatch: pytest.MonkeyPatch,
+    stub_sdk_client: MagicMock,
+    fn: Callable[[Any, Any], Any],
+    expected_code: str,
+    expected_message: str,
+) -> None:
+    transport = judge_run_transport()
+    criterion_results = capture_criterion_results(monkeypatch)
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: Any) -> dict[str, Any]:
+        return {"output": "generated"}
+
+    await evals.run(
+        key="support-qa",
+        dataset="golden",
+        handler=tagged(handler),
+        generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+        criteria=[Scorer(name="exact", fn=fn)],
+    )
+
+    events = [call.args[2] for call in stub_sdk_client.track.call_args_list]
+    scorer_event = next(event for event in events if event.get("kind") == "scorer")
+    assert scorer_event["status"] == "ERROR"
+    assert scorer_event["errorMessage"] == expected_message
+    assert "error" not in scorer_event
+    assert "errorCode" not in scorer_event
+    assert [result["error"]["code"] for result in criterion_results] == [expected_code]
+
+
+def test_criterion_error_without_a_message_falls_back_to_unknown_error() -> None:
+    client = MagicMock()
+    runner = EvaluationsRunner(MagicMock())
+    runner._emit_evaluation_events(
+        client,
+        project_key="proj",
+        evaluation=EvaluationRef(id="evaluation-id", key="support-qa", version=3),
+        evaluation_run=EvaluationRunRef(
+            id="run-id", evaluation_id="evaluation-id", state="RUNNING"
+        ),
+        dataset=DatasetRef(id="dataset-id", key="golden"),
+        results=[
+            {
+                "row_index": 0,
+                "criterion_type": "scorer:exact",
+                "kind": "scorer",
+                "status": "ERROR",
+                "error": {"code": "scorer_raised", "message": ""},
+                "started_at": "2026-01-01T00:00:00Z",
+                "evaluated_at": "2026-01-01T00:00:00Z",
+                "latency_ms": 0,
+            }
+        ],
+    )
+
+    payload = client.track.call_args.args[2]
+    assert payload["errorMessage"] == "Unknown error"
+    assert "error" not in payload
+    assert "errorCode" not in payload
 
 
 @pytest.mark.asyncio
@@ -2228,6 +2633,7 @@ async def test_missing_expected_output_renders_empty_judge_variables(
                 200,
                 dataset_page([{"rowIndex": 7, "input": "Question"}], total=1),
             ),
+            response(404, {"message": "Evaluation not found"}),
             response(201, {"id": "evaluation-id", "name": "support-qa", "version": 3}),
             response(
                 201,
@@ -2278,6 +2684,7 @@ async def test_structured_output_reaches_the_judge_as_json(
                 200,
                 dataset_page([{"rowIndex": 0, "input": "Question"}], total=1),
             ),
+            response(404, {"message": "Evaluation not found"}),
             response(201, {"id": "evaluation-id", "name": "support-qa", "version": 3}),
             response(
                 201,
@@ -2316,7 +2723,7 @@ async def test_structured_output_reaches_the_judge_as_json(
         criteria=[Judge(key="$ld:ai:judge:accuracy")],
     )
 
-    rendered = '{"answer": "original", "tags": ["a"], "final": true}'
+    rendered = '{"answer":"original","tags":["a"],"final":true}'
     assert judged["response"] == rendered
     assert rendered in judged["history"]
 
@@ -2339,7 +2746,7 @@ async def test_duplicate_criteria_rejected_before_any_request() -> None:
             generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
             criteria=[
                 Judge(key="accuracy"),
-                Scorer(name="accuracy", fn=lambda row, output: True),
+                Scorer(name="accuracy", fn=lambda row, output: 1.0),
             ],
         )
 
@@ -2368,7 +2775,7 @@ async def test_duplicate_criteria_rejected_case_insensitively() -> None:
             generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
             criteria=[
                 Judge(key="Accuracy"),
-                Scorer(name="accuracy", fn=lambda row, output: True),
+                Scorer(name="accuracy", fn=lambda row, output: 1.0),
             ],
         )
 
@@ -2376,17 +2783,47 @@ async def test_duplicate_criteria_rejected_case_insensitively() -> None:
 
 
 @pytest.mark.asyncio
-async def test_errored_generation_row_emits_generation_incomplete_criterion_event(
+async def test_a_row_that_did_not_generate_is_never_scored(
     monkeypatch: pytest.MonkeyPatch,
     stub_sdk_client: MagicMock,
 ) -> None:
-    transport = judge_run_transport(
-        summary={"statusCounts": {"total": 1, "passed": 0, "error": 1, "pending": 0}}
+    """Its generation ERROR event is the whole story for the row.
+
+    LaunchDarkly counts a failed row as soon as its generation event lands, so
+    a criterion result for it would be unaccounted for. The other row is
+    scored as usual.
+    """
+    transport = SequencedTransport(
+        [
+            response(200, {"id": "dataset-id", "name": "golden"}),
+            response(
+                200,
+                dataset_page(
+                    [
+                        {"rowIndex": 0, "input": "fails"},
+                        {"rowIndex": 1, "input": "works"},
+                    ],
+                    total=2,
+                ),
+            ),
+            response(404, {"message": "Evaluation not found"}),
+            response(201, {"id": "evaluation-id", "name": "support-qa", "version": 3}),
+            response(
+                201,
+                {"id": "run-id", "evaluationId": "evaluation-id", "state": "PENDING"},
+            ),
+            response(
+                200,
+                {"statusCounts": {"total": 2, "passed": 1, "error": 1, "pending": 0}},
+            ),
+        ]
     )
     accuracy_judge_variation(monkeypatch)
     evals = init_evaluations(
         project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
     )
+    judged: list[str | None] = []
+    scored: list[int] = []
 
     async def handler(
         config: dict[str, Any],
@@ -2395,22 +2832,46 @@ async def test_errored_generation_row_emits_generation_incomplete_criterion_even
         variables: dict[str, Any],
     ) -> dict[str, Any]:
         if "Judge" in prompt_text(config):
-            raise AssertionError("judges must not run for errored generations")
-        raise RuntimeError("provider unavailable")
+            judged.append(variables["input"])
+            return {"output": '{"score": 1, "reasoning": "ok"}'}
+        if user_input == "fails":
+            raise RuntimeError("provider unavailable")
+        return {"output": "generated"}
+
+    def scorer(row: Any, output: Any) -> float:
+        scored.append(row.row_index)
+        return 1.0
 
     result = await evals.run(
         key="support-qa",
         dataset="golden",
         handler=tagged(handler),
         generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
-        criteria=[Judge(key="$ld:ai:judge:accuracy")],
+        criteria=[
+            Judge(key="$ld:ai:judge:accuracy"),
+            Scorer(name="exact", fn=scorer),
+        ],
     )
 
     assert result.passed is False
-    events = [call.args[2] for call in stub_sdk_client.track.call_args_list]
-    judge_event = next(event for event in events if event.get("kind") == "judge")
-    assert judge_event["status"] == "ERROR"
-    assert judge_event["error"]["code"] == "generation_incomplete"
+    assert judged == ["works"]
+    assert scored == [1]
+    tracked = [
+        (call.args[0], call.args[2]) for call in stub_sdk_client.track.call_args_list
+    ]
+    generation = [p for name, p in tracked if name.endswith(":generation")]
+    criterion = [p for name, p in tracked if name.endswith(":criterion")]
+    assert [(p["rowIndex"], p["status"]) for p in generation] == [
+        (0, "ERROR"),
+        (1, "COMPLETE"),
+    ]
+    assert sorted((p["rowIndex"], p["kind"]) for p in criterion) == [
+        (1, "judge"),
+        (1, "scorer"),
+    ]
+    assert all(p["status"] == "COMPLETE" for p in criterion)
+    stub_sdk_client.flush.assert_awaited()
+    assert transport.requests[-1]["url"].endswith("/summary")
 
 
 @pytest.mark.asyncio
@@ -2458,7 +2919,7 @@ async def test_failed_evaluation_event_tracking_raises_after_attempting_every_re
             generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
             criteria=[
                 Judge(key="$ld:ai:judge:accuracy"),
-                Scorer(name="nonempty", fn=lambda row, output: bool(output)),
+                Scorer(name="nonempty", fn=lambda row, output: 1.0 if output else 0.0),
             ],
         )
 
@@ -2483,7 +2944,7 @@ def test_criteria_reject_thresholds_outside_zero_to_one(
     with pytest.raises(ValueError, match=f"{field} must be a number between 0 and 1"):
         Judge(key="$ld:ai:judge:accuracy", **{field: value})
     with pytest.raises(ValueError, match=f"{field} must be a number between 0 and 1"):
-        Scorer(name="nonempty", fn=lambda row, output: True, **{field: value})
+        Scorer(name="nonempty", fn=lambda row, output: 1.0, **{field: value})
 
 
 def judge_variation(
@@ -2693,6 +3154,144 @@ async def test_wildcard_judge_handler_runs_a_judge_no_handler_names(
 
     assert result.passed is True
     assert [config["provider"]["name"] for config in judged] == ["Anthropic"]
+
+
+@pytest.mark.asyncio
+async def test_scoped_wildcard_does_not_run_a_judge_outside_its_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = judge_run_transport()
+    judge_variation(monkeypatch, provider="Anthropic")
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def bedrock_judge(
+        config: dict[str, Any],
+        user_input: str | None = None,
+        tool_handlers: dict[str, Callable[..., Any]] | None = None,
+        variables: dict[str, Any] | None = None,
+        history: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        return {"output": '{"score": 1, "reasoning": "ok"}'}
+
+    scoped = create_handler(("*", "messages"), bedrock_judge, providers=["Bedrock"])
+
+    with pytest.raises(EvaluationsError, match="Anthropic"):
+        await evals.run(
+            key="support-qa",
+            dataset="golden",
+            generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+            criteria=[Judge(key="$ld:ai:judge:accuracy")],
+            handlers=[create_handler(("OpenAI", "messages"), _generation_only), scoped],
+        )
+
+
+@pytest.mark.asyncio
+async def test_two_scoped_judge_handlers_divide_providers(
+    monkeypatch: pytest.MonkeyPatch,
+    stub_sdk_client: MagicMock,
+) -> None:
+    transport = judge_run_transport()
+    judge_variation(monkeypatch, provider="Anthropic")
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+    chosen: list[str] = []
+
+    def judge_handler(name: str) -> Any:
+        async def run(
+            config: dict[str, Any],
+            user_input: str | None = None,
+            tool_handlers: dict[str, Callable[..., Any]] | None = None,
+            variables: dict[str, Any] | None = None,
+            history: list[dict[str, Any]] | None = None,
+        ) -> dict[str, Any]:
+            chosen.append(name)
+            return {"output": '{"score": 1, "reasoning": "ok"}'}
+
+        return run
+
+    bedrock = create_handler(
+        ("*", "messages"), judge_handler("bedrock"), providers=["Bedrock"]
+    )
+    anthropic = create_handler(
+        ("*", "messages"), judge_handler("anthropic"), providers=["Anthropic"]
+    )
+
+    result = await evals.run(
+        key="support-qa",
+        dataset="golden",
+        generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+        criteria=[Judge(key="$ld:ai:judge:accuracy")],
+        handlers=[
+            create_handler(("OpenAI", "messages"), _generation_only),
+            bedrock,
+            anthropic,
+        ],
+    )
+
+    assert result.passed is True
+    assert chosen == ["anthropic"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("listed", "expected"),
+    [
+        (["unscoped", "wide", "narrow"], "narrow"),
+        (["unscoped", "other"], "unscoped"),
+    ],
+)
+async def test_judge_handler_prefers_shortest_allowlist_then_unscoped(
+    monkeypatch: pytest.MonkeyPatch,
+    stub_sdk_client: MagicMock,
+    listed: list[str],
+    expected: str,
+) -> None:
+    transport = judge_run_transport()
+    judge_variation(monkeypatch, provider="Anthropic")
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+    chosen: list[str] = []
+
+    def judge_handler(name: str) -> Any:
+        async def run(
+            config: dict[str, Any],
+            user_input: str | None = None,
+            tool_handlers: dict[str, Callable[..., Any]] | None = None,
+            variables: dict[str, Any] | None = None,
+            history: list[dict[str, Any]] | None = None,
+        ) -> dict[str, Any]:
+            chosen.append(name)
+            return {"output": '{"score": 1, "reasoning": "ok"}'}
+
+        return run
+
+    allowlists: dict[str, list[str] | None] = {
+        "unscoped": None,
+        "wide": ["Bedrock", "Anthropic", "Gemini"],
+        "narrow": ["Anthropic", "Bedrock"],
+        "other": ["Bedrock"],
+    }
+    handlers = [
+        create_handler(
+            ("*", "messages"), judge_handler(name), providers=allowlists[name]
+        )
+        for name in listed
+    ]
+
+    result = await evals.run(
+        key="support-qa",
+        dataset="golden",
+        generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+        criteria=[Judge(key="$ld:ai:judge:accuracy")],
+        handlers=[create_handler(("OpenAI", "messages"), _generation_only), *handlers],
+    )
+
+    assert result.passed is True
+    assert chosen == [expected]
 
 
 @pytest.mark.asyncio
@@ -2984,6 +3583,7 @@ async def test_criteria_run_concurrently_within_the_concurrency_bound(
                     total=3,
                 ),
             ),
+            response(404, {"message": "Evaluation not found"}),
             response(201, {"id": "evaluation-id", "name": "support-qa", "version": 3}),
             response(
                 201,
@@ -3051,6 +3651,7 @@ def tool_run_transport(*, rows: int = 1) -> SequencedTransport:
                     total=rows,
                 ),
             ),
+            response(404, {"message": "Evaluation not found"}),
             response(201, {"id": "evaluation-id", "name": "support-qa", "version": 3}),
             response(
                 201,
@@ -3367,6 +3968,7 @@ async def test_a_failed_row_keeps_the_calls_made_before_the_handler_raised() -> 
         {"provider": {"name": "OpenAI"}, "model": {"name": "gpt-4o"}},
         {"lookup_order": lambda args: "shipped"},
         1,
+        evaluation_run_id="run-id",
     )
 
     assert results[0]["status"] == "ERROR"
@@ -3424,7 +4026,8 @@ def fetched_run_responses(variation_page: dict[str, Any]) -> list[HttpResponse]:
             200,
             dataset_page([{"rowIndex": 0, "input": "hello", "variables": {}}], total=1),
         ),
-        response(201, {"id": "evaluation-id", "name": "eval-key"}),
+        response(404, {"message": "Evaluation not found"}),
+        response(201, {"id": "evaluation-id", "name": "eval-key", "version": 1}),
         response(
             201,
             {"id": "run-id", "evaluationId": "evaluation-id", "state": "PENDING"},
@@ -3442,17 +4045,6 @@ def fetched_run_responses(variation_page: dict[str, Any]) -> list[HttpResponse]:
             },
         ),
     ]
-
-
-def evaluation_post(transport: SequencedTransport) -> dict[str, Any]:
-    posts = [
-        request
-        for request in transport.requests
-        if request["method"] == "POST" and request["url"].endswith("/evaluations")
-    ]
-    assert len(posts) == 1
-    body: dict[str, Any] = posts[0]["body"]
-    return body
 
 
 @pytest.mark.asyncio
@@ -3828,6 +4420,81 @@ def test_an_inline_tool_requires_a_schema() -> None:
     assert tool.schema == {}
 
 
+def test_a_tool_holds_its_own_copy_of_the_schema() -> None:
+    """Changing the caller's dict afterwards changes nothing the tool sends."""
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {"order_id": {"type": "string"}},
+    }
+    tool = EvalTool(key="lookup_order", implementation=lookup_order, schema=schema)
+
+    schema["properties"]["order_id"]["type"] = "integer"
+    schema["extra"] = True
+
+    expected = {"type": "object", "properties": {"order_id": {"type": "string"}}}
+    assert tool.schema == expected
+    assert tool.to_create_wire()["schema"] == expected
+    assert handler_config_tools([tool])["lookup_order"]["parameters"] == expected
+
+
+def test_a_handler_config_does_not_share_the_create_body_schema() -> None:
+    expected = json.loads(json.dumps(ORDER_SCHEMA))
+    tool = EvalTool(
+        key="lookup_order",
+        implementation=lookup_order,
+        schema=json.loads(json.dumps(ORDER_SCHEMA)),
+    )
+
+    config_tools = handler_config_tools([tool])
+    config_tools["lookup_order"]["parameters"]["properties"]["order_id"] = {}
+    wire = create_wire_tools([tool])
+    wire[0]["schema"]["required"].append("note")
+
+    assert tool.schema == expected
+    assert tool.to_create_wire()["schema"] == expected
+    assert handler_config_tools([tool])["lookup_order"]["parameters"] == expected
+
+
+@pytest.mark.asyncio
+async def test_a_schema_changed_after_construction_is_not_what_is_sent() -> None:
+    transport = SequencedTransport(hosted_dataset_responses())
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+    schema = json.loads(json.dumps(ORDER_SCHEMA))
+    tool = EvalTool(key="lookup_order", implementation=lookup_order, schema=schema)
+    seen: dict[str, Any] = {}
+
+    async def handler(
+        config: dict[str, Any],
+        user_input: str | None,
+        tool_handlers: dict[str, Callable[..., Any]],
+        variables: dict[str, Any],
+    ) -> dict[str, Any]:
+        seen["parameters"] = json.loads(
+            json.dumps(config["tools"]["lookup_order"]["parameters"])
+        )
+        # A handler that changes its config cannot change the tool.
+        config["tools"]["lookup_order"]["parameters"]["required"].clear()
+        return {"output": "ok"}
+
+    # Not valid JSON, so the run would fail if this reached validation.
+    schema["default"] = float("nan")
+
+    await evals.run(
+        key="eval-key",
+        dataset="golden",
+        handler=tagged(handler),
+        tools=[tool],
+        generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+    )
+
+    assert evaluation_post(transport)["tools"][0]["schema"] == ORDER_SCHEMA
+    assert seen["parameters"] == ORDER_SCHEMA
+    assert tool.schema == ORDER_SCHEMA
+    assert tool.to_create_wire()["schema"] == ORDER_SCHEMA
+
+
 def test_a_tool_cannot_be_reassigned_to_a_library_tool() -> None:
     tool = EvalTool(
         key="lookup_order", implementation=lookup_order, schema=ORDER_SCHEMA
@@ -3947,7 +4614,8 @@ async def test_an_empty_tools_list_runs_a_variation_with_no_tools() -> None:
         tools=[],
     )
 
-    assert "tools" not in evaluation_post(transport)
+    assert evaluation_post(transport)["tools"] == []
+    assert evaluation_post(transport)["criteria"] == []
 
 
 @pytest.mark.asyncio
@@ -3979,9 +4647,12 @@ async def test_a_tool_from_another_project_is_rejected() -> None:
         )
 
 
+INLINE_EVALUATION_MISSING = response(404, {"message": "Evaluation not found"})
 INLINE_EVALUATION = response(
-    201, {"id": "evaluation-id", "name": "inline-eval", "version": 1}
+    201,
+    {"id": "evaluation-id", "name": "inline-eval", "key": "inline-eval", "version": 1},
 )
+INLINE_ENSURE = [INLINE_EVALUATION_MISSING, INLINE_EVALUATION]
 
 
 INLINE_RUN = response(
@@ -4034,7 +4705,7 @@ async def test_inline_dataset_uploads_rows_before_any_event_and_omits_dataset_id
 ) -> None:
     calls: list[str] = []
     transport = SequencedTransport(
-        [INLINE_EVALUATION, INLINE_RUN, response(200, {}), inline_summary(2)]
+        [*INLINE_ENSURE, INLINE_RUN, response(200, {}), inline_summary(2)]
     )
 
     def logging_transport(
@@ -4080,9 +4751,12 @@ async def test_inline_dataset_uploads_rows_before_any_event_and_omits_dataset_id
 
     assert result.passed is True
     assert not any("/datasets/" in request["url"] for request in transport.requests)
-    assert transport.requests[1]["url"].endswith("/evaluations/evaluation-id/runs")
-    assert transport.requests[1]["body"] == {"source": "api"}
-    upload = transport.requests[2]
+    assert transport.requests[0]["url"].endswith("/offline-evaluations/inline-eval")
+    assert transport.requests[1]["url"].endswith("/offline-evaluations")
+    assert transport.requests[1]["body"]["key"] == "inline-eval"
+    assert transport.requests[2]["url"].endswith("/evaluations/evaluation-id/runs")
+    assert transport.requests[2]["body"] == {"source": "api"}
+    upload = transport.requests[3]
     assert upload["method"] == "POST"
     assert upload["url"].endswith(
         "/projects/proj/evaluations/evaluation-id/runs/run-id/dataset-rows"
@@ -4124,6 +4798,7 @@ async def test_inline_dataset_uploads_rows_before_any_event_and_omits_dataset_id
 async def test_inline_dataset_uploads_in_batches_of_500() -> None:
     transport = SequencedTransport(
         [
+            INLINE_EVALUATION_MISSING,
             INLINE_EVALUATION,
             INLINE_RUN,
             response(200, {}),
@@ -4154,7 +4829,7 @@ async def test_inline_dataset_criterion_events_omit_dataset_id(
     stub_sdk_client: MagicMock,
 ) -> None:
     transport = SequencedTransport(
-        [INLINE_EVALUATION, INLINE_RUN, response(200, {}), inline_summary(1)]
+        [*INLINE_ENSURE, INLINE_RUN, response(200, {}), inline_summary(1)]
     )
 
     await init_evaluations(
@@ -4164,7 +4839,9 @@ async def test_inline_dataset_criterion_events_omit_dataset_id(
         dataset=[{"input": "hello"}],
         handler=tagged(echo_handler),
         generation=INLINE_GENERATION,
-        criteria=[Scorer(name="non-empty", fn=lambda row, output: bool(output))],
+        criteria=[
+            Scorer(name="non-empty", fn=lambda row, output: 1.0 if output else 0.0)
+        ],
     )
 
     criterion_events = [
@@ -4262,6 +4939,7 @@ async def test_malformed_inline_rows_fail_before_any_request(
 async def test_inline_upload_is_retried_after_a_server_error() -> None:
     transport = SequencedTransport(
         [
+            INLINE_EVALUATION_MISSING,
             INLINE_EVALUATION,
             INLINE_RUN,
             response(503, {"message": "unavailable"}),
@@ -4289,6 +4967,7 @@ async def test_failed_inline_upload_stops_the_run_before_generation(
 ) -> None:
     transport = SequencedTransport(
         [
+            INLINE_EVALUATION_MISSING,
             INLINE_EVALUATION,
             INLINE_RUN,
             response(400, {"message": "bad rows"}),
@@ -4323,6 +5002,7 @@ async def test_failed_inline_upload_stops_the_run_before_generation(
 async def test_run_is_cancelled_when_a_later_upload_batch_fails() -> None:
     transport = SequencedTransport(
         [
+            INLINE_EVALUATION_MISSING,
             INLINE_EVALUATION,
             INLINE_RUN,
             response(200, {}),
@@ -4355,6 +5035,7 @@ async def test_failed_cancel_does_not_mask_the_upload_error(
 ) -> None:
     transport = SequencedTransport(
         [
+            INLINE_EVALUATION_MISSING,
             INLINE_EVALUATION,
             INLINE_RUN,
             response(400, {"message": "bad rows"}),
@@ -4384,6 +5065,7 @@ async def test_hosted_dataset_event_identity_is_unchanged(
         [
             response(200, {"id": "dataset-id", "key": "golden"}),
             response(200, dataset_page([{"rowIndex": 2, "input": "hello"}], total=1)),
+            INLINE_EVALUATION_MISSING,
             INLINE_EVALUATION,
             INLINE_RUN,
             inline_summary(1),
@@ -4399,7 +5081,10 @@ async def test_hosted_dataset_event_identity_is_unchanged(
         generation=INLINE_GENERATION,
     )
 
-    assert transport.requests[3]["body"] == {"source": "api", "datasetId": "dataset-id"}
+    assert evaluation_run_post(transport) == {
+        "source": "api",
+        "datasetId": "dataset-id",
+    }
     assert not any(is_upload(request) for request in transport.requests)
     event = stub_sdk_client.track.call_args.args[2]
     identity = {
@@ -4496,6 +5181,20 @@ async def _echo(*args: Any, **kwargs: Any) -> dict[str, Any]:
                 ]
             },
             "both provide for",
+        ),
+        (
+            # The same provider set in another order is the same identity.
+            {
+                "handlers": [
+                    create_handler(
+                        ("*", "messages"), _echo, providers=["Bedrock", "Gemini"]
+                    ),
+                    create_handler(
+                        ("*", "messages"), _echo, providers=["Gemini", "Bedrock"]
+                    ),
+                ]
+            },
+            r"handlers\[0\] and handlers\[1\] both provide for",
         ),
     ],
 )
@@ -4867,3 +5566,1048 @@ async def test_a_completion_or_list_tagged_handler_is_selected(
     )
 
     assert stub.await_count == 1
+
+
+def scorer_run_transport() -> SequencedTransport:
+    """Transport for a one-row scorer-only run."""
+    return SequencedTransport(
+        [
+            response(200, {"id": "dataset-id", "name": "golden"}),
+            response(
+                200,
+                dataset_page([{"rowIndex": 7, "input": "Question"}], total=1),
+            ),
+            response(404, {"message": "Evaluation not found"}),
+            response(201, {"id": "evaluation-id", "name": "support-qa", "version": 3}),
+            response(
+                201,
+                {"id": "run-id", "evaluationId": "evaluation-id", "state": "PENDING"},
+            ),
+            response(
+                200,
+                {"statusCounts": {"total": 1, "passed": 1, "error": 0, "pending": 0}},
+            ),
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "returned",
+    [
+        pytest.param(True, id="true"),
+        pytest.param(False, id="false"),
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(float("inf"), id="inf"),
+        pytest.param(3, id="above-range"),
+        pytest.param(-1, id="below-range"),
+        pytest.param("high", id="string"),
+        pytest.param(None, id="none"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_scorer_must_return_a_finite_number_in_range(
+    stub_sdk_client: MagicMock,
+    returned: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A scorer that returns a bool or a non-score value gets an invalid score."""
+    transport = scorer_run_transport()
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "generated"}
+
+    with caplog.at_level("WARNING"):
+        result = await evals.run(
+            key="support-qa",
+            dataset="golden",
+            handler=tagged(handler),
+            generation=COMPLETION,
+            criteria=[Scorer(name="binary", fn=lambda row, output: returned)],
+        )
+
+    events = [call.args[2] for call in stub_sdk_client.track.call_args_list]
+    scorer_event = next(event for event in events if event.get("kind") == "scorer")
+    assert scorer_event["status"] == "ERROR"
+    assert "error" not in scorer_event
+    # The message names the value that the scorer returned.
+    shown = _describe_value(returned)
+    assert shown in scorer_event["errorMessage"]
+    assert "score" not in scorer_event
+    # The log names the scorer and the value, once for each scorer.
+    warnings = [r for r in caplog.records if "invalid score" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "'binary'" in warnings[0].getMessage()
+    assert shown in warnings[0].getMessage()
+    # An invalid score is a per-criterion ERROR. The run does not raise.
+    assert result.run_id == "run-id"
+    stub_sdk_client.flush.assert_awaited()
+
+
+@pytest.mark.parametrize(
+    ("returned", "expected"),
+    [(1.0, 1.0), (0.0, 0.0), (0, 0.0), (1, 1.0), (0.25, 0.25)],
+)
+@pytest.mark.asyncio
+async def test_scorer_accepts_the_range_boundaries_and_integers(
+    stub_sdk_client: MagicMock,
+    returned: Any,
+    expected: float,
+) -> None:
+    """0 and 1 are valid scores, also as ints. Only a bool is invalid."""
+    transport = scorer_run_transport()
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "generated"}
+
+    await evals.run(
+        key="support-qa",
+        dataset="golden",
+        handler=tagged(handler),
+        generation=COMPLETION,
+        criteria=[Scorer(name="graded", fn=lambda row, output: returned)],
+    )
+
+    events = [call.args[2] for call in stub_sdk_client.track.call_args_list]
+    scorer_event = next(event for event in events if event.get("kind") == "scorer")
+    assert scorer_event["status"] == "COMPLETE"
+    assert scorer_event["score"] == expected
+
+
+@pytest.mark.asyncio
+async def test_async_scorer_score_is_awaited_before_validation(
+    stub_sdk_client: MagicMock,
+) -> None:
+    transport = scorer_run_transport()
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "generated"}
+
+    async def graded(row: DatasetRow, output: Any) -> float:
+        return 0.5
+
+    await evals.run(
+        key="support-qa",
+        dataset="golden",
+        handler=tagged(handler),
+        generation=COMPLETION,
+        criteria=[Scorer(name="graded", fn=graded)],
+    )
+
+    events = [call.args[2] for call in stub_sdk_client.track.call_args_list]
+    scorer_event = next(event for event in events if event.get("kind") == "scorer")
+    assert scorer_event["status"] == "COMPLETE"
+    assert scorer_event["score"] == 0.5
+
+
+@pytest.mark.asyncio
+async def test_invalid_score_warning_repeats_on_each_run(
+    stub_sdk_client: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """One module logs a warning in each run for a scorer that returns an invalid score."""
+    transport = scorer_run_transport()
+    transport.responses = transport.responses * 2
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "generated"}
+
+    with caplog.at_level("WARNING"):
+        for _ in range(2):
+            await evals.run(
+                key="support-qa",
+                dataset="golden",
+                handler=tagged(handler),
+                generation=COMPLETION,
+                criteria=[Scorer(name="quality", fn=lambda row, output: "high")],
+            )
+
+    warnings = [r for r in caplog.records if "invalid score" in r.getMessage()]
+    assert len(warnings) == 2
+
+
+def _existing_offline_evaluation(**overrides: Any) -> dict[str, Any]:
+    body = {
+        "id": "evaluation-id",
+        "key": "support-qa",
+        "name": "support-qa",
+        "version": 3,
+        "generationProvider": "OpenAI",
+        "generationModel": "gpt-4o",
+        "messages": [],
+        "tools": [],
+        "criteria": [],
+    }
+    body.update(overrides)
+    return body
+
+
+def _reuse_run_responses(
+    evaluation: dict[str, Any],
+    *extra_before_run: HttpResponse,
+) -> list[HttpResponse]:
+    return [
+        response(200, {"id": "dataset-id", "name": "golden"}),
+        response(
+            200,
+            dataset_page([{"rowIndex": 0, "input": "hello", "variables": {}}], total=1),
+        ),
+        response(200, evaluation),
+        *extra_before_run,
+        response(
+            201,
+            {"id": "run-id", "evaluationId": "evaluation-id", "state": "PENDING"},
+        ),
+        response(
+            200,
+            {
+                "statusCounts": {
+                    "total": 1,
+                    "passed": 1,
+                    "failed": 0,
+                    "error": 0,
+                    "pending": 0,
+                }
+            },
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_always_patches_existing_offline_evaluation(
+    stub_sdk_client: MagicMock,
+) -> None:
+    """GET 200 always PATCHes the full desired snapshot; server owns equality."""
+    existing = _existing_offline_evaluation()
+    patched = _existing_offline_evaluation(version=4)
+    transport = SequencedTransport(
+        _reuse_run_responses(existing, response(200, patched))
+    )
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "ok"}
+
+    result = await evals.run(
+        key="support-qa",
+        dataset="golden",
+        handler=tagged(handler),
+        generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+    )
+
+    assert result.passed is True
+    assert recorded_paths(transport) == [
+        ("GET", "projects/proj/datasets/golden"),
+        ("GET", "projects/proj/datasets/golden/rows"),
+        ("GET", "projects/proj/offline-evaluations/support-qa"),
+        ("PATCH", "projects/proj/offline-evaluations/support-qa"),
+        ("POST", "projects/proj/evaluations/evaluation-id/runs"),
+        ("GET", "projects/proj/evaluations/evaluation-id/runs/run-id/summary"),
+    ]
+    assert not any(
+        request["method"] == "POST"
+        and request["url"].rstrip("/").endswith("/offline-evaluations")
+        for request in transport.requests
+    )
+    assert not any(request["method"] == "PUT" for request in transport.requests)
+    patch = next(
+        request for request in transport.requests if request["method"] == "PATCH"
+    )
+    assert patch["body"] == {
+        "generationProvider": "OpenAI",
+        "generationModel": "gpt-4o",
+        "parameters": {},
+        "messages": [],
+        "promptSnippets": {},
+        "tools": [],
+        "criteria": [],
+    }
+    assert "key" not in patch["body"]
+    assert "name" not in patch["body"]
+    # Events must carry the PATCH response version, not the prior GET version.
+    generation_events = [
+        call.args[2]
+        for call in stub_sdk_client.track.call_args_list
+        if call.args[0] == "$ld:ai:offline-evals:generation"
+    ]
+    assert generation_events[0]["evaluationVersion"] == 4
+    assert generation_events[0]["evaluationKey"] == "support-qa"
+
+
+@pytest.mark.asyncio
+async def test_run_patches_empty_parameters_and_prompt_snippets_to_clear() -> None:
+    """Absent generation settings still send {} so PATCH clears prior values."""
+    existing = _existing_offline_evaluation(
+        parameters={"temperature": 0.9},
+        promptSnippets={"tone": "formal"},
+    )
+    patched = _existing_offline_evaluation(version=4)
+    transport = SequencedTransport(
+        _reuse_run_responses(existing, response(200, patched))
+    )
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "ok"}
+
+    await evals.run(
+        key="support-qa",
+        dataset="golden",
+        handler=tagged(handler),
+        generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+    )
+
+    patch = next(
+        request for request in transport.requests if request["method"] == "PATCH"
+    )
+    assert patch["body"]["parameters"] == {}
+    assert patch["body"]["promptSnippets"] == {}
+
+
+@pytest.mark.asyncio
+async def test_run_handles_create_conflict_by_reget_and_patch() -> None:
+    """POST 409 after GET 404 re-GETs and continues on the update path."""
+    existing = _existing_offline_evaluation(generationModel="gpt-4o-mini")
+    patched = _existing_offline_evaluation(version=4)
+    transport = SequencedTransport(
+        [
+            response(200, {"id": "dataset-id", "name": "golden"}),
+            response(
+                200,
+                dataset_page(
+                    [{"rowIndex": 0, "input": "hello", "variables": {}}], total=1
+                ),
+            ),
+            response(404, {"message": "Evaluation not found"}),
+            response(409, {"code": "conflict", "message": "key already exists"}),
+            response(200, existing),
+            response(200, patched),
+            response(
+                201,
+                {"id": "run-id", "evaluationId": "evaluation-id", "state": "PENDING"},
+            ),
+            response(
+                200,
+                {
+                    "statusCounts": {
+                        "total": 1,
+                        "passed": 1,
+                        "failed": 0,
+                        "error": 0,
+                        "pending": 0,
+                    }
+                },
+            ),
+        ]
+    )
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "ok"}
+
+    result = await evals.run(
+        key="support-qa",
+        dataset="golden",
+        handler=tagged(handler),
+        generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+    )
+
+    assert result.passed is True
+    assert recorded_paths(transport) == [
+        ("GET", "projects/proj/datasets/golden"),
+        ("GET", "projects/proj/datasets/golden/rows"),
+        ("GET", "projects/proj/offline-evaluations/support-qa"),
+        ("POST", "projects/proj/offline-evaluations"),
+        ("GET", "projects/proj/offline-evaluations/support-qa"),
+        ("PATCH", "projects/proj/offline-evaluations/support-qa"),
+        ("POST", "projects/proj/evaluations/evaluation-id/runs"),
+        ("GET", "projects/proj/evaluations/evaluation-id/runs/run-id/summary"),
+    ]
+    assert evaluation_post(transport)["key"] == "support-qa"
+    assert evaluation_post(transport)["name"] == "support-qa"
+
+
+@pytest.mark.asyncio
+async def test_run_raises_when_create_conflict_reget_is_404() -> None:
+    """POST 409 then re-GET 404 → EvaluationsError (runner.py ~697-701)."""
+    transport = SequencedTransport(
+        [
+            response(200, {"id": "dataset-id", "name": "golden"}),
+            response(
+                200,
+                dataset_page(
+                    [{"rowIndex": 0, "input": "hello", "variables": {}}], total=1
+                ),
+            ),
+            response(404, {"message": "Evaluation not found"}),
+            response(409, {"code": "conflict", "message": "key already exists"}),
+            response(404, {"message": "Evaluation not found"}),
+        ]
+    )
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "ok"}
+
+    with pytest.raises(
+        EvaluationsError, match="key conflict but could not be re-fetched"
+    ):
+        await evals.run(
+            key="support-qa",
+            dataset="golden",
+            handler=tagged(handler),
+            generation={
+                "provider": "OpenAI",
+                "model": "gpt-4o",
+                "mode": "completion",
+            },
+        )
+    assert not any(request["method"] == "PATCH" for request in transport.requests)
+
+
+@pytest.mark.asyncio
+async def test_run_rethrows_non_404_on_by_key_get() -> None:
+    """A non-404 by-key GET is re-raised, not treated as missing (~661)."""
+    transport = SequencedTransport(
+        [
+            response(200, {"id": "dataset-id", "name": "golden"}),
+            response(
+                200,
+                dataset_page(
+                    [{"rowIndex": 0, "input": "hello", "variables": {}}], total=1
+                ),
+            ),
+            response(403, {"message": "forbidden"}),
+        ]
+    )
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "ok"}
+
+    with pytest.raises(LDApiError) as excinfo:
+        await evals.run(
+            key="support-qa",
+            dataset="golden",
+            handler=tagged(handler),
+            generation={
+                "provider": "OpenAI",
+                "model": "gpt-4o",
+                "mode": "completion",
+            },
+        )
+    assert excinfo.value.status == 403
+    assert not any(
+        request["method"] == "POST"
+        and request["url"].rstrip("/").endswith("/offline-evaluations")
+        for request in transport.requests
+    )
+    assert not any(request["method"] == "PATCH" for request in transport.requests)
+
+
+@pytest.mark.asyncio
+async def test_run_retries_reconcile_patch_after_5xx() -> None:
+    """The reconcile PATCH is idempotent, so a 503 is retried and the run succeeds."""
+    existing = _existing_offline_evaluation()
+    transport = SequencedTransport(
+        _reuse_run_responses(
+            existing,
+            response(503, {"message": "unavailable"}),
+            response(200, _existing_offline_evaluation(version=4)),
+        )
+    )
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+    evals._api._sleep = lambda _: None
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "ok"}
+
+    result = await evals.run(
+        key="support-qa",
+        dataset="golden",
+        handler=tagged(handler),
+        generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+    )
+
+    assert result.passed is True
+    patches = [r for r in transport.requests if r["method"] == "PATCH"]
+    assert len(patches) == 2
+    assert patches[0]["body"] == patches[1]["body"]
+
+
+@pytest.mark.asyncio
+async def test_run_retries_reconcile_patch_after_a_transport_failure() -> None:
+    existing = _existing_offline_evaluation()
+    sequenced = SequencedTransport(
+        _reuse_run_responses(
+            existing, response(200, _existing_offline_evaluation(version=4))
+        )
+    )
+    patch_attempts = 0
+
+    def transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> HttpResponse:
+        nonlocal patch_attempts
+        if method == "PATCH":
+            patch_attempts += 1
+            if patch_attempts == 1:
+                raise TimeoutError("timed out")
+        return sequenced(method, url, headers, body, timeout)
+
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+    evals._api._sleep = lambda _: None
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "ok"}
+
+    result = await evals.run(
+        key="support-qa",
+        dataset="golden",
+        handler=tagged(handler),
+        generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+    )
+
+    assert result.passed is True
+    assert patch_attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_run_never_issues_a_put() -> None:
+    existing = _existing_offline_evaluation()
+    patched = _existing_offline_evaluation(version=4)
+    transport = SequencedTransport(
+        _reuse_run_responses(existing, response(200, patched))
+    )
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "ok"}
+
+    await evals.run(
+        key="support-qa",
+        dataset="golden",
+        handler=tagged(handler),
+        generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+    )
+
+    assert not any(request["method"] == "PUT" for request in transport.requests)
+
+
+@pytest.mark.asyncio
+async def test_run_retries_patch_conflict_once_after_reget() -> None:
+    """PATCH 409 (optimistic lock) re-GETs and retries PATCH once."""
+    existing = _existing_offline_evaluation(name="Friendly title")
+    patched = _existing_offline_evaluation(version=5, name="Friendly title")
+    transport = SequencedTransport(
+        _reuse_run_responses(
+            existing,
+            response(409, {"code": "conflict", "message": "version conflict"}),
+            response(200, existing),
+            response(200, patched),
+        )
+    )
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "ok"}
+
+    result = await evals.run(
+        key="support-qa",
+        dataset="golden",
+        handler=tagged(handler),
+        generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+    )
+
+    assert result.passed is True
+    assert recorded_paths(transport) == [
+        ("GET", "projects/proj/datasets/golden"),
+        ("GET", "projects/proj/datasets/golden/rows"),
+        ("GET", "projects/proj/offline-evaluations/support-qa"),
+        ("PATCH", "projects/proj/offline-evaluations/support-qa"),
+        ("GET", "projects/proj/offline-evaluations/support-qa"),
+        ("PATCH", "projects/proj/offline-evaluations/support-qa"),
+        ("POST", "projects/proj/evaluations/evaluation-id/runs"),
+        ("GET", "projects/proj/evaluations/evaluation-id/runs/run-id/summary"),
+    ]
+    for request in transport.requests:
+        if request["method"] == "PATCH":
+            assert "name" not in request["body"]
+
+
+@pytest.mark.asyncio
+async def test_run_raises_when_patch_conflicts_twice() -> None:
+    existing = _existing_offline_evaluation()
+    transport = SequencedTransport(
+        [
+            response(200, {"id": "dataset-id", "name": "golden"}),
+            response(
+                200,
+                dataset_page(
+                    [{"rowIndex": 0, "input": "hello", "variables": {}}], total=1
+                ),
+            ),
+            response(200, existing),
+            response(409, {"code": "conflict", "message": "version conflict"}),
+            response(200, existing),
+            response(409, {"code": "conflict", "message": "version conflict"}),
+        ]
+    )
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "ok"}
+
+    with pytest.raises(EvaluationsError, match="another writer changed it"):
+        await evals.run(
+            key="support-qa",
+            dataset="golden",
+            handler=tagged(handler),
+            generation={
+                "provider": "OpenAI",
+                "model": "gpt-4o",
+                "mode": "completion",
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_run_wraps_failed_reget_after_patch_409() -> None:
+    """After PATCH 409, a non-404 re-GET becomes EvaluationsError (JS-aligned)."""
+    existing = _existing_offline_evaluation()
+    transport = SequencedTransport(
+        [
+            response(200, {"id": "dataset-id", "name": "golden"}),
+            response(
+                200,
+                dataset_page(
+                    [{"rowIndex": 0, "input": "hello", "variables": {}}], total=1
+                ),
+            ),
+            response(200, existing),
+            response(409, {"code": "conflict", "message": "version conflict"}),
+            response(403, {"message": "forbidden"}),
+        ]
+    )
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "ok"}
+
+    with pytest.raises(
+        EvaluationsError, match="update conflict but could not be re-fetched"
+    ) as excinfo:
+        await evals.run(
+            key="support-qa",
+            dataset="golden",
+            handler=tagged(handler),
+            generation={
+                "provider": "OpenAI",
+                "model": "gpt-4o",
+                "mode": "completion",
+            },
+        )
+    assert not isinstance(excinfo.value, LDApiError)
+    assert isinstance(excinfo.value.__cause__, LDApiError)
+    assert excinfo.value.__cause__.status == 403
+    assert sum(1 for request in transport.requests if request["method"] == "PATCH") == 1
+
+
+@pytest.mark.asyncio
+async def test_run_requires_integer_evaluation_version() -> None:
+    transport = SequencedTransport(
+        [
+            response(200, {"id": "dataset-id", "name": "golden"}),
+            response(
+                200,
+                dataset_page(
+                    [{"rowIndex": 0, "input": "hello", "variables": {}}], total=1
+                ),
+            ),
+            response(404, {"message": "Evaluation not found"}),
+            response(201, {"id": "evaluation-id", "name": "support-qa", "key": None}),
+        ]
+    )
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "ok"}
+
+    with pytest.raises(EvaluationsError, match="missing integer field 'version'"):
+        await evals.run(
+            key="support-qa",
+            dataset="golden",
+            handler=tagged(handler),
+            generation={
+                "provider": "OpenAI",
+                "model": "gpt-4o",
+                "mode": "completion",
+            },
+        )
+
+
+def test_parse_evaluation_ref_uses_response_key_when_present() -> None:
+    """Non-empty response ``key`` is used for evaluationKey (~636-638)."""
+    runner = EvaluationsRunner(MagicMock())
+    ref = runner._parse_evaluation_ref(
+        {
+            "id": "evaluation-id",
+            "key": "from-key",
+            "name": "from-name",
+            "version": 2,
+        },
+        "support-qa",
+    )
+    assert ref == EvaluationRef(id="evaluation-id", key="from-key", version=2)
+
+
+def test_parse_evaluation_ref_uses_caller_key_when_response_key_null() -> None:
+    """Null response key must not pick a renamed display name for evaluationKey."""
+    runner = EvaluationsRunner(MagicMock())
+    ref = runner._parse_evaluation_ref(
+        {"id": "evaluation-id", "key": None, "name": "Display", "version": 2},
+        "support-qa",
+    )
+    assert ref == EvaluationRef(id="evaluation-id", key="support-qa", version=2)
+
+
+def test_parse_evaluation_ref_rejects_bool_version() -> None:
+    runner = EvaluationsRunner(MagicMock())
+    with pytest.raises(EvaluationsError, match="missing integer field 'version'"):
+        runner._parse_evaluation_ref(
+            {"id": "evaluation-id", "key": "support-qa", "version": True},
+            "support-qa",
+        )
+
+
+def criterion_summary(
+    *,
+    threshold: float | None = 0.8,
+    pass_rate: float | None = None,
+    verdict: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "criterionType": "exact",
+        "criterionPassRateThreshold": threshold,
+        "passed": 9,
+        "failed": 1,
+        "error": 0,
+        "passRate": pass_rate,
+        "passRateVerdict": verdict,
+    }
+
+
+def verdict_run_transport(
+    summary: dict[str, Any], runs: list[HttpResponse]
+) -> SequencedTransport:
+    """Transport for a scorer run whose summary is followed by get-run reads."""
+    return SequencedTransport(
+        [
+            response(200, {"id": "dataset-id", "name": "golden"}),
+            response(
+                200,
+                dataset_page([{"rowIndex": 0, "input": "Question"}], total=1),
+            ),
+            response(404, {"message": "Evaluation not found"}),
+            response(201, {"id": "evaluation-id", "name": "support-qa", "version": 3}),
+            response(
+                201,
+                {"id": "run-id", "evaluationId": "evaluation-id", "state": "PENDING"},
+            ),
+            response(200, summary),
+            *runs,
+        ]
+    )
+
+
+def run_item(state: str = "COMPLETE", verdict: str | None = None) -> HttpResponse:
+    body: dict[str, Any] = {
+        "id": "run-id",
+        "evaluationId": "evaluation-id",
+        "state": state,
+    }
+    if verdict is not None:
+        body["verdict"] = verdict
+    return response(200, body)
+
+
+# Nine of ten rows passed: the row-count rule fails this run, a 0.8 pass rate
+# threshold passes it.
+NINE_OF_TEN = {"total": 10, "passed": 9, "failed": 1, "error": 0, "pending": 0}
+
+
+async def run_with_pass_rate(transport: SequencedTransport) -> Any:
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "generated"}
+
+    return await evals.run(
+        key="support-qa",
+        dataset="golden",
+        handler=tagged(handler),
+        generation=COMPLETION,
+        criteria=[
+            Scorer(name="exact", fn=lambda row, output: 1.0, pass_rate_threshold=0.8)
+        ],
+    )
+
+
+def get_run_requests(transport: SequencedTransport) -> list[dict[str, Any]]:
+    return [
+        request
+        for request in transport.requests
+        if request["method"] == "GET"
+        and request["url"].endswith("/evaluations/evaluation-id/runs/run-id")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("verdict", "passed"),
+    [("pass", True), ("fail", False)],
+)
+@pytest.mark.asyncio
+async def test_run_returns_the_verdict_and_passed_follows_it(
+    monkeypatch: pytest.MonkeyPatch, verdict: str, passed: bool
+) -> None:
+    """The verdict is LaunchDarkly's ruling against the pass rate threshold, so
+    it decides ``passed`` even when the row counts would say otherwise."""
+    monkeypatch.setattr(
+        "launchdarkly_ai_server.evaluations.module.SUMMARY_POLL_INTERVAL_SECONDS", 0
+    )
+    transport = verdict_run_transport(
+        {
+            "statusCounts": NINE_OF_TEN,
+            "criterionSummaries": [
+                criterion_summary(pass_rate=0.9, verdict=verdict),
+            ],
+        },
+        [run_item(verdict=verdict)],
+    )
+
+    result = await run_with_pass_rate(transport)
+
+    assert result.verdict == verdict
+    assert result.passed is passed
+    assert len(get_run_requests(transport)) == 1
+    [criterion] = result.summary.criteria
+    assert criterion.criterion_type == "exact"
+    assert criterion.pass_rate_threshold == 0.8
+    assert criterion.pass_rate == 0.9
+    assert criterion.pass_rate_verdict == verdict
+    assert (criterion.passed_rows, criterion.failed_rows) == (9, 1)
+
+
+@pytest.mark.asyncio
+async def test_run_waits_for_a_verdict_recorded_after_the_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The verdict is written just after the last result lands, so the first
+    read can still find the run without one."""
+    monkeypatch.setattr(
+        "launchdarkly_ai_server.evaluations.module.SUMMARY_POLL_INTERVAL_SECONDS", 0
+    )
+    transport = verdict_run_transport(
+        {"statusCounts": NINE_OF_TEN, "criterionSummaries": [criterion_summary()]},
+        [run_item(state="EVALUATED"), run_item(), run_item(verdict="pass")],
+    )
+
+    result = await run_with_pass_rate(transport)
+
+    assert result.verdict == "pass"
+    assert result.passed is True
+    assert len(get_run_requests(transport)) == 3
+
+
+@pytest.mark.parametrize(
+    "criterion_summaries",
+    [
+        pytest.param([], id="verdicts-not-served"),
+        pytest.param([criterion_summary(threshold=None)], id="no-pass-rate"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_run_does_not_read_a_verdict_it_cannot_get(
+    monkeypatch: pytest.MonkeyPatch, criterion_summaries: list[dict[str, Any]]
+) -> None:
+    """No pass rate threshold in the summary means LaunchDarkly will record no
+    verdict, so run() does not wait for one and keeps the row-count rule.
+
+    The thresholds come from the summary rather than the criteria passed in:
+    an empty list is how LaunchDarkly says it does not serve verdicts here.
+    """
+    transport = verdict_run_transport(
+        {"statusCounts": NINE_OF_TEN, "criterionSummaries": criterion_summaries},
+        [],
+    )
+
+    result = await run_with_pass_rate(transport)
+
+    assert result.verdict is None
+    assert result.passed is False
+    assert get_run_requests(transport) == []
+
+
+@pytest.mark.asyncio
+async def test_run_falls_back_to_row_counts_when_no_verdict_arrives(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(
+        "launchdarkly_ai_server.evaluations.module.VERDICT_POLL_TIMEOUT_SECONDS", 0
+    )
+    transport = verdict_run_transport(
+        {"statusCounts": NINE_OF_TEN, "criterionSummaries": [criterion_summary()]},
+        [run_item(state="EVALUATED")],
+    )
+
+    with caplog.at_level("WARNING", logger="launchdarkly_ai_server.evaluations"):
+        result = await run_with_pass_rate(transport)
+
+    assert result.verdict is None
+    assert result.passed is False
+    assert len(get_run_requests(transport)) == 1
+    [warning] = [
+        record.getMessage()
+        for record in caplog.records
+        if "no verdict" in record.getMessage()
+    ]
+    assert "run-id" in warning
+    assert "within 0 seconds" in warning
+    assert "(state EVALUATED)" in warning
+
+
+@pytest.mark.parametrize("state", ["CANCELLED", "PERMANENT_ERROR"])
+@pytest.mark.asyncio
+async def test_run_stops_waiting_for_a_verdict_on_a_terminal_run(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, state: str
+) -> None:
+    """A run in a terminal state other than COMPLETE never gets a verdict, so
+    run() stops after one read, without a warning, and falls back to the row
+    counts. The default deadline is left in place so a harness that kept
+    polling would make a second request."""
+    monkeypatch.setattr(
+        "launchdarkly_ai_server.evaluations.module.SUMMARY_POLL_INTERVAL_SECONDS", 0
+    )
+    transport = verdict_run_transport(
+        {"statusCounts": NINE_OF_TEN, "criterionSummaries": [criterion_summary()]},
+        [run_item(state=state)],
+    )
+
+    with caplog.at_level("WARNING", logger="launchdarkly_ai_server.evaluations"):
+        result = await run_with_pass_rate(transport)
+
+    assert result.verdict is None
+    assert result.passed is False
+    assert len(get_run_requests(transport)) == 1
+    assert caplog.records == []
+
+
+@pytest.mark.asyncio
+async def test_run_keeps_waiting_through_temporary_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TEMPORARY_ERROR is a legacy state the server can still complete, so it
+    is waited on like any other state short of COMPLETE."""
+    monkeypatch.setattr(
+        "launchdarkly_ai_server.evaluations.module.SUMMARY_POLL_INTERVAL_SECONDS", 0
+    )
+    transport = verdict_run_transport(
+        {"statusCounts": NINE_OF_TEN, "criterionSummaries": [criterion_summary()]},
+        [run_item(state="TEMPORARY_ERROR"), run_item(verdict="pass")],
+    )
+
+    result = await run_with_pass_rate(transport)
+
+    assert result.verdict == "pass"
+    assert result.passed is True
+    assert len(get_run_requests(transport)) == 2
+
+
+@pytest.mark.asyncio
+async def test_run_stops_waiting_on_an_unrecognised_verdict(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A verdict this release does not know is still a ruling, written once, so
+    run() stops reading at once rather than waiting out the deadline for a
+    verdict that will never change. The default deadline is left in place so
+    a harness that kept polling would make more than one request."""
+    monkeypatch.setattr(
+        "launchdarkly_ai_server.evaluations.module.SUMMARY_POLL_INTERVAL_SECONDS", 0
+    )
+    transport = verdict_run_transport(
+        {"statusCounts": NINE_OF_TEN, "criterionSummaries": [criterion_summary()]},
+        [run_item(verdict="maybe"), run_item(verdict="maybe")],
+    )
+
+    with caplog.at_level("WARNING", logger="launchdarkly_ai_server.evaluations"):
+        result = await run_with_pass_rate(transport)
+
+    assert result.verdict is None
+    assert result.passed is False
+    assert len(get_run_requests(transport)) == 1
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("'maybe'" in message for message in messages)
+    assert not any("seconds" in message for message in messages)
+
+
+@pytest.mark.asyncio
+async def test_run_does_not_raise_when_the_verdict_read_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The rows are already accounted for, so a failed read of the verdict is a
+    warning and a row-count result, not a failed run."""
+    transport = verdict_run_transport(
+        {"statusCounts": NINE_OF_TEN, "criterionSummaries": [criterion_summary()]},
+        [response(403, {"message": "forbidden"})],
+    )
+
+    with caplog.at_level("WARNING", logger="launchdarkly_ai_server.evaluations"):
+        result = await run_with_pass_rate(transport)
+
+    assert result.verdict is None
+    assert result.passed is False
+    assert len(get_run_requests(transport)) == 1
+    assert any(
+        "Could not read the verdict" in record.getMessage() for record in caplog.records
+    )
