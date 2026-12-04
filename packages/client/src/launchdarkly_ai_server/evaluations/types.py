@@ -74,6 +74,21 @@ class GenerationOverrides(TypedDict, total=False):
     output_format: dict[str, Any]
 
 
+class GitHubContext(TypedDict, total=False):
+    """The GitHub repository, commit and pull request an evaluation run came from.
+
+    Pass it as ``github`` to ``run()``. Each field is optional:
+
+    - ``repository``: ``owner/name``, at most 200 characters.
+    - ``commit_sha``: a lowercase hex SHA of 7 to 64 characters.
+    - ``pull_request_number``: an integer from 1 to 2147483647.
+    """
+
+    repository: str
+    commit_sha: str
+    pull_request_number: int
+
+
 @dataclass
 class DatasetRef:
     """Identifiers returned when resolving a dataset by key.

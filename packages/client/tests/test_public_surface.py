@@ -153,6 +153,7 @@ ROOT_SURFACE = frozenset(
         "GenerationConfig",
         "GenerationMode",
         "GenerationOverrides",
+        "GitHubContext",
         "DatasetRow",
         "EvalTool",
         "Criterion",
