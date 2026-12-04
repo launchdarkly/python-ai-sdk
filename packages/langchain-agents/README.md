@@ -141,7 +141,7 @@ asyncio.run(main())
 - Uses the system prompt and conversation history defined in your LaunchDarkly flag config.
 - Template placeholders (`{{variable}}`) in the prompt are substituted using `variables` before the call.
 - The LangGraph ReAct agent manages the full reasoning and tool-call loop autonomously — reasoning through steps, calling tools, and deciding when to stop.
-- When the handler builds the model itself (you pass neither a `BaseChatModel` nor a model factory), only the `model.parameters` keys on that provider's forwarded list in `handler.py` reach the model. Any other key is dropped with no error or warning. That includes `store`, `prompt_cache_retention` and `prompt_cache_options`, and for `ChatAnthropic` also `container`, `reasoning_effort` (set `effort` instead) and `user_profile_id`. A model you build yourself gets whatever you pass it, and a model factory you pass gets the full, unfiltered `model.parameters`.
+- When the handler builds the model itself (you pass neither a `BaseChatModel` nor a model factory), only the `model.parameters` keys on that provider's forwarded list in `handler.py` reach the model. Any other key is dropped with no error or warning. That includes `store`, `prompt_cache_retention` and `prompt_cache_options`, and for `ChatAnthropic` also `container`, `reasoning_effort` (set `effort` instead) and `user_profile_id`. A model you build yourself gets whatever you pass it, and a model factory you pass gets the full, unfiltered `model.parameters`. To retain requests, set caching on the OpenAI client or account.
 - Emits an OTel span and LaunchDarkly telemetry for every call.
 
 ## Choosing Between `langchain-agents` and `langchain-messages`

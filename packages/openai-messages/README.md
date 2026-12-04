@@ -57,7 +57,7 @@ asyncio.run(main())
 - Uses the system prompt defined in your LaunchDarkly flag config.
 - Template placeholders (`{{variable}}`) in the prompt are substituted using `variables` before the call.
 - If tools are defined in the flag config, executes them as the model requests and feeds results back until the model produces a final response.
-- Only these `model.parameters` keys reach the Responses API: `max_output_tokens`, `max_tool_calls`, `parallel_tool_calls`, `prompt_cache_key`, `reasoning`, `service_tier`, `temperature`, `tool_choice`, `top_logprobs` and `top_p`. `max_tokens` and `max_completion_tokens` are renamed to `max_output_tokens`. Any other key is dropped with no error or warning, including `store`, `prompt_cache_retention` and `prompt_cache_options`.
+- Only these `model.parameters` keys reach the Responses API: `max_output_tokens`, `max_tool_calls`, `parallel_tool_calls`, `prompt_cache_key`, `reasoning`, `service_tier`, `temperature`, `tool_choice`, `top_logprobs` and `top_p`. `max_tokens` and `max_completion_tokens` are renamed to `max_output_tokens`. Any other key is dropped with no error or warning, including `store`, `prompt_cache_retention` and `prompt_cache_options`. To retain requests, set caching on the OpenAI client or account.
 - Emits an OTel span and LaunchDarkly telemetry for every call.
 
 ## Environment Variables
