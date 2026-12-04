@@ -191,6 +191,16 @@ _SEMCONV_FINISH_REASONS: dict[str, str] = {
     "tool_calls": "tool_calls",
     "content_filter": "content_filter",
     "function_call": "tool_calls",
+    # Gemini `FinishReason` (google.genai). STOP / MAX_TOKENS already match rows above
+    # after lowercasing. Filter-family reasons collapse to content_filter.
+    "safety": "content_filter",
+    "recitation": "content_filter",
+    "blocklist": "content_filter",
+    "prohibited_content": "content_filter",
+    "spii": "content_filter",
+    "image_safety": "content_filter",
+    "image_prohibited_content": "content_filter",
+    "image_recitation": "content_filter",
 }
 
 

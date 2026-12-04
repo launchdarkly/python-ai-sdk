@@ -18,6 +18,7 @@ from launchdarkly_ai_server.utils import make_graph_track_data
 from ._version import PACKAGE_NAME, __version__
 from .handler import (
     _config_turns,
+    _generate_content_config,
     _instruction,
     _resolve_model,
     _session_event,
@@ -229,9 +230,9 @@ def _visit(
         tools.append(_transfer_tool(str(target_key), handoff))
     config = node.config or {}
     tools = _node_tools(config, tool_handlers) + tools
-    agents[node.key] = LlmAgent(
-        name=_agent_name(node.key),
-        model=_resolve_model(
+    agent_kwargs: dict[str, Any] = {
+        "name": _agent_name(node.key),
+        "model": _resolve_model(
             config,
             options.get("model"),
             api_key=options.get("api_key"),
@@ -239,9 +240,13 @@ def _visit(
             project=options.get("project"),
             location=options.get("location"),
         ),
-        instruction=_instruction(config, variables),
-        tools=tools,
-    )
+        "instruction": _instruction(config, variables),
+        "tools": tools,
+    }
+    generate_content_config = _generate_content_config(config)
+    if generate_content_config is not None:
+        agent_kwargs["generate_content_config"] = generate_content_config
+    agents[node.key] = LlmAgent(**agent_kwargs)
     for target_key in targets:
         _visit(
             graph_def,
