@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from types import SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -556,6 +557,23 @@ class TestClientEscapeHatch:
             )
 
         assert model_cls.call_args.kwargs["boto_session"] is session
+
+    async def test_api_key_is_forwarded_without_raw_client(self) -> None:
+        """Without an injected client the Bedrock API key reaches BedrockModel, which applies
+        it to the client it builds; it is never written to the process environment."""
+        agent = MagicMock()
+        agent.invoke_async = AsyncMock(return_value=agent_result())
+
+        with (
+            patch("strands.models.BedrockModel") as model_cls,
+            patch("strands.Agent", return_value=agent),
+        ):
+            await create_bedrock_agents_handler(api_key="bedrock-api-key")(
+                BASE_CONFIG, "hello"
+            )
+
+        assert model_cls.call_args.kwargs["api_key"] == "bedrock-api-key"
+        assert "AWS_BEARER_TOKEN_BEDROCK" not in os.environ
 
 
 class TestStreamingLifecycle:

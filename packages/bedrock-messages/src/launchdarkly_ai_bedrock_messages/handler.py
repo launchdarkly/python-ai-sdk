@@ -6,10 +6,13 @@ import asyncio
 import base64
 import inspect
 import json
-import os
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
+
+from botocore.config import Config  # type: ignore[import-untyped]
+from botocore.session import Session as BotocoreSession  # type: ignore[import-untyped]
+from botocore.tokens import FrozenAuthToken  # type: ignore[import-untyped]
 
 from launchdarkly_ai_server import (
     AiConfigRep,
@@ -51,7 +54,6 @@ from .spans import (
 
 ConverseOptions = Callable[[AiConfigRep], dict[str, Any]]
 _MAX_STEPS = 10
-_BEARER_ENV_LOCK = asyncio.Lock()
 
 
 #: Converse rejects blank text blocks, "" and whitespace alike, so a turn left with no content
@@ -315,24 +317,24 @@ class _Usage:
         self.span.cache_creation += span.cache_creation
 
 
-# Botocore exposes Bedrock bearer authentication through this environment provider rather than as
-# a create_client argument. Scope the override to client ownership and serialize explicit token
-# scopes so two handlers cannot overwrite one another.
-@asynccontextmanager
-async def _bearer_override(api_key: str | None) -> AsyncIterator[None]:
-    if not api_key:
-        yield
-        return
-    async with _BEARER_ENV_LOCK:
-        previous = os.environ.get("AWS_BEARER_TOKEN_BEDROCK")
-        os.environ["AWS_BEARER_TOKEN_BEDROCK"] = api_key
-        try:
-            yield
-        finally:
-            if previous is None:
-                os.environ.pop("AWS_BEARER_TOKEN_BEDROCK", None)
-            else:
-                os.environ["AWS_BEARER_TOKEN_BEDROCK"] = previous
+# A Bedrock API key is delivered per client, not through the environment: botocore has no
+# create_client token parameter, so a handler with an api_key builds its own session whose token
+# resolver returns it and lets botocore's native BearerAuth sign each request. The token never
+# enters os.environ, so no client the application builds can pick it up, and no lock is needed.
+def _bearer_token_session(base: Any, api_key: str) -> Any:
+    class BearerTokenSession(base):  # type: ignore[misc]
+        def __init__(self, token: str) -> None:
+            super().__init__()
+            self._token = token
+
+        def get_auth_token(self, **_kwargs: Any) -> Any:
+            return FrozenAuthToken(self._token)
+
+    return BearerTokenSession(api_key)
+
+
+def _bearer_config() -> Any:
+    return Config(signature_version="bearer")
 
 
 @asynccontextmanager
@@ -349,22 +351,36 @@ async def _client_scope(
 
     try:
         import aioboto3  # type: ignore[import-not-found]
+        from aiobotocore.session import AioSession  # type: ignore[import-not-found]
     except ImportError:
         # aioboto3 pins an older botocore than the rest of the workspace needs. When it is not
         # installed, own a synchronous boto3 client and call it off the event loop.
         import boto3  # type: ignore[import-untyped]
 
-        async with _bearer_override(api_key):
-            client = await asyncio.to_thread(boto3.client, "bedrock-runtime", **kwargs)
-            try:
-                yield client
-            finally:
-                await asyncio.to_thread(client.close)
+        if api_key:
+            session = boto3.Session(
+                botocore_session=_bearer_token_session(BotocoreSession, api_key)
+            )
+            kwargs["config"] = _bearer_config()
+            create = session.client
+        else:
+            create = boto3.client
+        client = await asyncio.to_thread(create, "bedrock-runtime", **kwargs)
+        try:
+            yield client
+        finally:
+            await asyncio.to_thread(client.close)
         return
 
-    async with _bearer_override(api_key):
-        async with aioboto3.Session().client("bedrock-runtime", **kwargs) as client:
-            yield client
+    if api_key:
+        session = aioboto3.Session(
+            botocore_session=_bearer_token_session(AioSession, api_key)
+        )
+        kwargs["config"] = _bearer_config()
+    else:
+        session = aioboto3.Session()
+    async with session.client("bedrock-runtime", **kwargs) as client:
+        yield client
 
 
 async def _call(

@@ -1390,6 +1390,7 @@ version = "0.0.1"
 source = { editable = "packages/bedrock-messages" }
 dependencies = [
     { name = "boto3" },
+    { name = "botocore" },
     { name = "launchdarkly-ai-server" },
     { name = "opentelemetry-api" },
 ]
@@ -1397,6 +1398,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "boto3", specifier = ">=1.40" },
+    { name = "botocore", specifier = ">=1.40" },
     { name = "launchdarkly-ai-server", editable = "packages/client" },
     { name = "opentelemetry-api", specifier = ">=1.25" },
 ]

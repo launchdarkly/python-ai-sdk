@@ -8,9 +8,7 @@ import enum
 import inspect
 import json
 import keyword
-import os
 from collections.abc import AsyncGenerator, Callable, Mapping
-from contextlib import asynccontextmanager
 from typing import Any
 
 from pydantic import BaseModel, Field, create_model
@@ -55,24 +53,6 @@ from .spans import (
 )
 
 ModelOptions = Callable[[AiConfigRep], dict[str, Any]]
-_BEARER_ENV_LOCK = asyncio.Lock()
-
-
-@asynccontextmanager
-async def _bearer_scope(token: str | None) -> AsyncGenerator[None, None]:
-    if not token:
-        yield
-        return
-    async with _BEARER_ENV_LOCK:
-        previous = os.environ.get("AWS_BEARER_TOKEN_BEDROCK")
-        os.environ["AWS_BEARER_TOKEN_BEDROCK"] = token
-        try:
-            yield
-        finally:
-            if previous is None:
-                os.environ.pop("AWS_BEARER_TOKEN_BEDROCK", None)
-            else:
-                os.environ["AWS_BEARER_TOKEN_BEDROCK"] = previous
 
 
 def _system_prompt(
@@ -617,6 +597,7 @@ def _build_agent(
     *,
     client: Any,
     boto_session: Any,
+    api_key: str | None,
     region: str | None,
     model_options: ModelOptions | None,
     parent: Any,
@@ -635,6 +616,10 @@ def _build_agent(
             options["boto_session"] = boto_session
         if region:
             options["region_name"] = region
+        # Per-client bearer auth: Strands' BedrockModel applies the API key to the client it
+        # builds, so the token never enters the process environment.
+        if api_key:
+            options["api_key"] = api_key
 
     model = BedrockModel(**options)
     if client is not None:
@@ -697,8 +682,6 @@ def _create_bedrock_agents_handler(
         capture = effective_capture_content(capture_content)
         values = variables or {}
         prompt = _prompt(cfg, user_input, values, history)
-        bearer = _bearer_scope(api_key if client is None else None)
-        await bearer.__aenter__()
         root = start_root_span(cfg, values, capture_content=capture)
         open_root: Any = root
         parent = parent_context_of(root)
@@ -711,6 +694,7 @@ def _create_bedrock_agents_handler(
                 values,
                 client=client,
                 boto_session=boto_session,
+                api_key=api_key,
                 region=region,
                 model_options=model_options,
                 parent=parent,
@@ -754,7 +738,6 @@ def _create_bedrock_agents_handler(
             if run_spans is not None:
                 run_spans.cancel_open_spans()
             end_unfinished_spans(open_root)
-            await bearer.__aexit__(None, None, None)
 
     async def stream(
         cfg: AiConfigRep,
@@ -766,8 +749,6 @@ def _create_bedrock_agents_handler(
         capture = effective_capture_content(capture_content)
         values = variables or {}
         prompt = _prompt(cfg, user_input, values, history)
-        bearer = _bearer_scope(api_key if client is None else None)
-        await bearer.__aenter__()
         root = start_root_span(cfg, values, capture_content=capture)
         parent = parent_context_of(root)
         ended: set[int] = set()
@@ -780,6 +761,7 @@ def _create_bedrock_agents_handler(
                 values,
                 client=client,
                 boto_session=boto_session,
+                api_key=api_key,
                 region=region,
                 model_options=model_options,
                 parent=parent,
@@ -842,7 +824,6 @@ def _create_bedrock_agents_handler(
                 abandoned=True,
                 cancelled=cancelled,
             )
-            await bearer.__aexit__(None, None, None)
 
     return _create_handler(
         ("Bedrock", "agent"),
