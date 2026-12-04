@@ -504,6 +504,8 @@ async def _open_run(
 
 def _config_turns(cfg: AiConfigRep, variables: dict[str, Any]) -> list[dict[str, Any]]:
     """The variation's own user and assistant turns, templated, seeded ahead of history."""
+    if cfg.get("instructions"):
+        return []
     turns: list[dict[str, Any]] = []
     for message in cfg.get("messages") or []:
         content = message.get("content")
