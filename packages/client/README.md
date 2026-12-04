@@ -123,6 +123,27 @@ result = await evals.run(
 
 The rows are uploaded to the run, in batches of up to 500, before any generation starts. They are uploaded unrendered, and `{{...}}` placeholders render exactly as they do for a stored dataset. Every row needs a non-empty `input`, and `variables` and `metadata` must be JSON-encodable with no NaN or Infinity; a malformed row fails the run before any records are created. If an upload batch is rejected, the harness cancels the run — the API offers no way to mark it failed — and raises the upload error. Events from an inline run carry no dataset id.
 
+### Link the run to GitHub
+
+In GitHub Actions, `run()` records the repository, commit and pull request the run came from, so a run in LaunchDarkly can be traced back to the change that produced it. It reads `GITHUB_REPOSITORY`, `GITHUB_SHA`, and the pull request number from `GITHUB_REF` (`refs/pull/<n>/merge`) or from `pull_request.number` in the event payload at `GITHUB_EVENT_PATH`. A run with any of these is recorded with source `github`. Nothing else about the run changes.
+
+Pass `github` as a `GitHubContext` to set the fields yourself. A field set here overrides the detected value, and outside GitHub Actions only the fields set here are sent. Pass `github=False` to turn detection off and record an ordinary API run.
+
+```python
+from launchdarkly_ai_server import GitHubContext
+
+result = await evals.run(
+    # ...
+    github=GitHubContext(
+        repository="acme/support-bot",
+        commit_sha="3f2a9c1",
+        pull_request_number=42,
+    ),
+)
+```
+
+`repository` is `owner/name` (at most 200 characters), `commit_sha` a lowercase hex SHA of 7 to 64 characters, and `pull_request_number` an integer from 1 to 2147483647. A value you pass that breaks these rules raises `EvaluationsError` before any network I/O. A detected value that breaks them is dropped, so detection never fails a run.
+
 ### Score rows with judges and scorers
 
 Pass `criteria` to `run()` to score every generated row. A `Judge` references an AI Judge config that already exists in LaunchDarkly — the SDK creates no judges and ships none of its own — and a `Scorer` wraps a local function, so a run can mix model-graded and deterministic checks. Each criterion runs once per generated row, bounded by the same `concurrency` as generation, and emits one `$ld:ai:offline-evals:criterion` event per `(row, criterion)` carrying the criterion identity, the judge's variation key and version, the validated score, its reason, usage, and timings.
