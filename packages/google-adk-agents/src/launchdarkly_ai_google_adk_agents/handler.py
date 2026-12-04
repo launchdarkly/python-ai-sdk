@@ -14,6 +14,7 @@ import copy
 import inspect
 import keyword
 import os
+from collections.abc import Callable, Mapping
 from types import SimpleNamespace
 from typing import Any
 
@@ -272,7 +273,7 @@ def _create_google_adk_agents_handler(
     async def _run(
         cfg: AiConfigRep,
         user_input: str | None = None,
-        tool_handlers: dict[str, Any] | None = None,
+        tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
         variables: dict[str, Any] | None = None,
         history: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
@@ -317,7 +318,7 @@ def _create_google_adk_agents_handler(
     async def _stream(
         cfg: AiConfigRep,
         user_input: str | None = None,
-        tool_handlers: dict[str, Any] | None = None,
+        tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
         variables: dict[str, Any] | None = None,
         history: list[dict[str, Any]] | None = None,
     ) -> Any:
@@ -413,7 +414,7 @@ def google_adk_agents(
 async def _execute(
     cfg: AiConfigRep,
     user_input: str | None,
-    tool_handlers: dict[str, Any] | None,
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None,
     variables: dict[str, Any],
     history: list[dict[str, Any]] | None,
     plugin: LaunchDarklyTelemetryPlugin,
@@ -457,7 +458,7 @@ async def _execute(
 async def _open_run(
     cfg: AiConfigRep,
     user_input: str | None,
-    tool_handlers: dict[str, Any] | None,
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None,
     variables: dict[str, Any],
     history: list[dict[str, Any]] | None,
     plugin: LaunchDarklyTelemetryPlugin,
@@ -629,7 +630,9 @@ def native_stubs(handlers: dict[str, Any] | None) -> dict[str, Any]:
     return stubs
 
 
-def _tools(cfg: AiConfigRep, handlers: dict[str, Any] | None) -> list[Any]:
+def _tools(
+    cfg: AiConfigRep, handlers: Mapping[str, Callable[..., Any] | NativeTool] | None
+) -> list[Any]:
     catalog = cfg.get("tools") or {}
     built: list[Any] = []
     for key, spec in catalog.items():

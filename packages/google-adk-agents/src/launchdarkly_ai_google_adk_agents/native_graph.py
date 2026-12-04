@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from launchdarkly_ai_server import (
+    NativeTool,
     get_client,
     make_track_data,
     report_usage,
@@ -23,6 +25,7 @@ from .handler import (
     _resolve_model,
     _session_event,
     _user_message,
+    builtin_tool,
     event_text,
     history_contents,
     make_function_tool,
@@ -97,6 +100,7 @@ class _AdkAgents:
             current = graph_def.root
             seen: set[str] = set()
             seed = history
+            current_input = user_input or ""
             while current is not None and current.key not in seen:
                 seen.add(current.key)
                 if ld_context is not None:
@@ -114,10 +118,11 @@ class _AdkAgents:
                 handoff["target"] = None
                 output, step = await _run_agent(
                     agents[current.key],
-                    user_input or "",
+                    current_input,
                     _config_turns(current.config or {}, variables) + list(seed or []),
                 )
                 seed = None
+                current_input = output
                 for key in usage:
                     usage[key] += step[key]
                 target = handoff["target"]
@@ -196,7 +201,7 @@ def _track_success(
 def _build_agents(
     graph_def: Any,
     variables: dict[str, Any],
-    tool_handlers: dict[str, Any],
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
     handoff: dict[str, str | None],
     options: dict[str, Any],
 ) -> dict[str, Any]:
@@ -212,7 +217,7 @@ def _visit(
     node: Any,
     agents: dict[str, Any],
     variables: dict[str, Any],
-    tool_handlers: dict[str, Any],
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
     handoff: dict[str, str | None],
     options: dict[str, Any],
 ) -> None:
@@ -259,13 +264,21 @@ def _visit(
         )
 
 
-def _node_tools(config: dict[str, Any], handlers: dict[str, Any]) -> list[Any]:
+def _node_tools(
+    config: dict[str, Any], handlers: Mapping[str, Callable[..., Any] | NativeTool]
+) -> list[Any]:
     built: list[Any] = []
     for key, spec in (config.get("tools") or {}).items():
         info = spec if isinstance(spec, dict) else {}
         name = str(info.get("name") or key)
-        func = handlers.get(name) or handlers.get(key)
-        if func is None or native_of(func) is not None:
+        func = handlers.get(name) if name in handlers else handlers.get(key)
+        if func is None:
+            continue
+        native = native_of(func)
+        if native is not None:
+            builtin = builtin_tool(native.tool_name)
+            if builtin is not None:
+                built.append(builtin)
             continue
         built.append(
             make_function_tool(
@@ -284,7 +297,16 @@ def _transfer_tool(target_key: str, handoff: dict[str, str | None]) -> Any:
         handoff["target"] = target_key
         return target_key
 
-    return make_function_tool(FunctionTool, _select, name=f"transfer_to_{target_key}")
+    return make_function_tool(
+        FunctionTool,
+        _select,
+        name=_transfer_name(target_key),
+        description=f"Transfer to {target_key}",
+    )
+
+
+def _transfer_name(target_key: str) -> str:
+    return f"transfer_to_{_agent_name(target_key)}"
 
 
 def _agent_name(key: str) -> str:
