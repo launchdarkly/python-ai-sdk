@@ -21,6 +21,7 @@ from launchdarkly_ai_server import (
     NATIVE_TOOL_KEY,
     AiConfigRep,
     NativeTool,
+    ProviderHandler,
     _config,
     _create_handler,
     end_unfinished_spans,
@@ -32,9 +33,28 @@ from launchdarkly_ai_server import (
     text_message,
 )
 from launchdarkly_ai_server.lifecycle import effective_capture_content
+from launchdarkly_ai_server.parameter_forwarding import select_forwarded_parameters
+from launchdarkly_ai_server.utils import model_parameters
 
 from . import spans as spanlib
 from ._version import PACKAGE_NAME, __version__
+
+#: ``GenerateContentConfig`` generation settings this handler takes from ``model.parameters``.
+#: ``max_tokens`` / ``max_completion_tokens`` rename to ``max_output_tokens``; ``stop`` renames
+#: to ``stop_sequences``. Credentials, endpoints, ``http_options``, ``safety_settings``,
+#: ``labels``, tools, and structured-output fields are never forwarded (§1.12).
+_GENERATE_CONTENT_FORWARDED_KEYS = frozenset(
+    {
+        "temperature",
+        "top_p",
+        "top_k",
+        "max_output_tokens",
+        "stop_sequences",
+        "presence_penalty",
+        "frequency_penalty",
+        "seed",
+    }
+)
 
 try:
     from google.adk.agents.llm_agent import LlmAgent
@@ -222,7 +242,7 @@ def create_google_adk_agents_handler(
     location: str | None = None,
     model: Any = None,
     capture_content: bool | None = None,
-) -> Any:
+) -> ProviderHandler:
     """Builds a wildcard agent handler. Vertex project and location are required up front."""
     report_usage(
         "google-adk-agents.createGoogleAdkAgentsHandler", PACKAGE_NAME, __version__
@@ -245,7 +265,7 @@ def _create_google_adk_agents_handler(
     location: str | None = None,
     model: Any = None,
     capture_content: bool | None = None,
-) -> Any:
+) -> ProviderHandler:
     """Non-reporting :func:`create_google_adk_agents_handler`, used by this package's wrappers."""
     project, location = vertex_target(use_vertexai, project, location)
 
@@ -465,6 +485,9 @@ async def _open_run(
     }
     if output_schema is not None:
         agent_kwargs["output_schema"] = normalize_output_schema(output_schema)
+    generate_content_config = _generate_content_config(cfg)
+    if generate_content_config is not None:
+        agent_kwargs["generate_content_config"] = generate_content_config
     plugin.bind_turn(_instruction(cfg, variables), user_input or "", tool_handlers)
     agent = LlmAgent(**agent_kwargs)
     runner = InMemoryRunner(agent, app_name=_APP_NAME, plugins=[plugin])
@@ -487,6 +510,25 @@ def _config_turns(cfg: AiConfigRep, variables: dict[str, Any]) -> list[dict[str,
             content = parse_template(content, variables)
         turns.append({"role": message.get("role"), "content": content})
     return turns
+
+
+def _generate_content_config(cfg: AiConfigRep) -> dict[str, Any] | None:
+    """Allowlisted ``model.parameters`` as a Gemini ``GenerateContentConfig`` dict.
+
+    Renames ``max_tokens`` / ``max_completion_tokens`` to ``max_output_tokens`` and ``stop`` to
+    ``stop_sequences``. Returns ``None`` when nothing allowlisted is set, so ``LlmAgent`` is
+    constructed exactly as before.
+    """
+    params = dict(model_parameters(cfg))
+    if "max_output_tokens" not in params:
+        if "max_tokens" in params:
+            params["max_output_tokens"] = params.pop("max_tokens")
+        elif "max_completion_tokens" in params:
+            params["max_output_tokens"] = params.pop("max_completion_tokens")
+    if "stop_sequences" not in params and "stop" in params:
+        params["stop_sequences"] = params.pop("stop")
+    forwarded = select_forwarded_parameters(params, _GENERATE_CONTENT_FORWARDED_KEYS)
+    return forwarded or None
 
 
 def _resolve_model(

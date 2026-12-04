@@ -164,13 +164,17 @@ class TestFactory:
         handler = create_google_adk_agents_handler()
         assert handler.provides_for == ("*", "agent")
 
-    def test_capture_content_defaults_false(self) -> None:
+    def test_capture_content_follows_the_process_default(self) -> None:
         handler = create_google_adk_agents_handler()
-        assert handler.capture_content is False
-
-    def test_capture_content_can_be_enabled(self) -> None:
-        handler = create_google_adk_agents_handler(capture_content=True)
+        assert handler._capture_content_override is None
         assert handler.capture_content is True
+
+    def test_capture_content_can_be_overridden(self) -> None:
+        assert create_google_adk_agents_handler(capture_content=True).capture_content is True
+        assert (
+            create_google_adk_agents_handler(capture_content=False).capture_content
+            is False
+        )
 
     def test_factory_returns_independent_handlers(self) -> None:
         first = create_google_adk_agents_handler()
@@ -338,6 +342,29 @@ class TestPromptAndRun:
         }
         await create_google_adk_agents_handler()(config, "hello")
         assert handler_mod.LlmAgent.call_args.kwargs.get("output_schema") is not None
+
+    async def test_allowlisted_model_parameters_reach_generate_content_config(
+        self,
+    ) -> None:
+        config = {
+            **BASE_CONFIG,
+            "model": {
+                "name": "gemini-2.5-flash",
+                "parameters": {
+                    "temperature": 0.2,
+                    "max_tokens": 128,
+                    "api_key": "should-not-forward",
+                    "top_p": 0.8,
+                },
+            },
+        }
+        await create_google_adk_agents_handler()(config, "hello")
+        gcc = handler_mod.LlmAgent.call_args.kwargs.get("generate_content_config")
+        assert gcc == {
+            "temperature": 0.2,
+            "max_output_tokens": 128,
+            "top_p": 0.8,
+        }
 
     async def test_history_is_seeded_before_run(self) -> None:
         history = [

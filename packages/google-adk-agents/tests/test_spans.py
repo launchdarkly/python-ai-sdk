@@ -109,5 +109,9 @@ class TestFinishReason:
         response = SimpleNamespace(finish_reason="MAX_TOKENS")
         assert spans_mod.finish_reason_of(response) == "length"
 
+    def test_safety_is_content_filter(self) -> None:
+        response = SimpleNamespace(finish_reason="SAFETY")
+        assert spans_mod.finish_reason_of(response) == "content_filter"
+
     def test_missing_reason_writes_nothing(self) -> None:
         assert spans_mod.finish_reason_of(SimpleNamespace()) is None
