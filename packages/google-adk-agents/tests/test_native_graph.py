@@ -315,6 +315,7 @@ class TestNodeInstructions:
 
     async def test_config_turns_are_seeded_before_history(self) -> None:
         graph = _graph()
+        graph.root.config.pop("instructions")
         graph.root.config["messages"] = [
             {"role": "system", "content": "ignored"},
             {"role": "user", "content": "Example for {{team}}"},
