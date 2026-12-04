@@ -382,6 +382,7 @@ EXPECTED_VOCABULARY = {
     "launchdarkly.variation.key",
     "launchdarkly.run.id",
     "launchdarkly.graph.key",
+    "launchdarkly.environment.id",
     "launchdarkly.stream.abandoned",
     # A blocking run that was cancelled. asyncio.CancelledError is a BaseException, so it walks past
     # every `except Exception` a handler writes, and without a `finally` the run exported no span at
