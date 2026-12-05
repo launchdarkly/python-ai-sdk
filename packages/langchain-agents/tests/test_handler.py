@@ -2963,6 +2963,29 @@ _OPTIONAL_PACKAGES = [
 ]
 
 
+def _exporting() -> Any:
+    """Routes the spans ``spans.py`` starts through a real ``TracerProvider`` into an in-memory
+    exporter, so a test sees exactly the spans an OTLP exporter would receive."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    import launchdarkly_ai_langchain_agents.spans as spans_mod
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return patch.object(spans_mod.trace, "get_tracer", provider.get_tracer), exporter
+
+
+def _exported_root(exporter: Any) -> Any:
+    roots = [s for s in exporter.get_finished_spans() if s.name == "invoke_agent"]
+    assert len(roots) == 1
+    return roots[0]
+
+
 async def _run(path: str, cfg: dict[str, Any]) -> None:
     from launchdarkly_ai_langchain_agents import create_langchain_agents_handler
 
@@ -2982,7 +3005,7 @@ class TestOptionalPackagesAndGeminiKey:
     ) -> None:
         from opentelemetry.trace import StatusCode
 
-        ctx, rec = _recording()
+        ctx, exporter = _exporting()
         cfg = {**BASE_CONFIG, "provider": {"name": provider}, "model": {"name": "m"}}
         with ctx, patch.dict("sys.modules", {module: None}):
             with pytest.raises(ImportError) as raised:
@@ -2991,8 +3014,7 @@ class TestOptionalPackagesAndGeminiKey:
             raised.value
         )
         assert isinstance(raised.value.__cause__, ImportError)
-        assert StatusCode.ERROR in rec.root.statuses
-        assert rec.root.ended == 1
+        assert _exported_root(exporter).status.status_code is StatusCode.ERROR
 
     @pytest.mark.parametrize("path", ["invoke", "stream"])
     async def test_no_gemini_key_fails_before_any_request(
@@ -3002,7 +3024,7 @@ class TestOptionalPackagesAndGeminiKey:
 
         monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
         ctor = MagicMock()
-        ctx, rec = _recording()
+        ctx, exporter = _exporting()
         cfg = {**BASE_CONFIG, "provider": {"name": "Gemini"}, "model": {"name": "m"}}
         with (
             ctx,
@@ -3014,8 +3036,7 @@ class TestOptionalPackagesAndGeminiKey:
         ):
             await _run(path, cfg)
         ctor.assert_not_called()
-        assert StatusCode.ERROR in rec.root.statuses
-        assert rec.root.ended == 1
+        assert _exported_root(exporter).status.status_code is StatusCode.ERROR
 
     @pytest.mark.parametrize(
         ("google", "gemini", "expected"),
@@ -3088,6 +3109,26 @@ class TestOptionalPackagesAndGeminiKey:
 
         monkeypatch.setenv("OPENAI_API_KEY", "test-key")
         cfg = {**BASE_CONFIG, "provider": {"name": provider}, "model": {"name": "m"}}
+        assert type(handler_mod._make_default_chat_model(cfg)) is ChatOpenAI
+
+    @pytest.mark.parametrize(
+        "provider",
+        [{"name": ""}, {"name": None}, {}, None, "missing"],
+        ids=["empty-name", "none-name", "no-name", "none-provider", "missing-provider"],
+    )
+    def test_an_empty_or_missing_provider_falls_back_to_chat_openai(
+        self, monkeypatch: pytest.MonkeyPatch, provider: Any
+    ) -> None:
+        """A config with no usable provider name builds ``ChatOpenAI`` instead of raising."""
+        from langchain_openai import ChatOpenAI
+
+        import launchdarkly_ai_langchain_agents.handler as handler_mod
+
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        cfg = {k: v for k, v in BASE_CONFIG.items() if k != "provider"}
+        cfg["model"] = {"name": "m"}
+        if provider != "missing":
+            cfg["provider"] = provider
         assert type(handler_mod._make_default_chat_model(cfg)) is ChatOpenAI
 
 

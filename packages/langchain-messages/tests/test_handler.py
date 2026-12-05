@@ -3748,6 +3748,29 @@ _OPTIONAL_PACKAGES = [
 ]
 
 
+def _exporting() -> Any:
+    """Routes the spans ``spans.py`` starts through a real ``TracerProvider`` into an in-memory
+    exporter, so a test sees exactly the spans an OTLP exporter would receive."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    import launchdarkly_ai_langchain_messages.spans as spans_mod
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return patch.object(spans_mod.trace, "get_tracer", provider.get_tracer), exporter
+
+
+def _exported_root(exporter: Any) -> Any:
+    roots = [s for s in exporter.get_finished_spans() if s.name == "invoke_agent"]
+    assert len(roots) == 1
+    return roots[0]
+
+
 async def _run(path: str, cfg: dict[str, Any]) -> None:
     from launchdarkly_ai_langchain_messages import create_langchain_messages_handler
 
@@ -3767,7 +3790,7 @@ class TestOptionalPackagesAndGeminiKey:
     ) -> None:
         from opentelemetry.trace import StatusCode
 
-        ctx, rec = _recording()
+        ctx, exporter = _exporting()
         cfg = {**CONFIG, "provider": {"name": provider}, "model": {"name": "m"}}
         with ctx, patch.dict("sys.modules", {module: None}):
             with pytest.raises(ImportError) as raised:
@@ -3776,8 +3799,7 @@ class TestOptionalPackagesAndGeminiKey:
             raised.value
         )
         assert isinstance(raised.value.__cause__, ImportError)
-        assert StatusCode.ERROR in rec.root.statuses
-        assert rec.root.ended == 1
+        assert _exported_root(exporter).status.status_code is StatusCode.ERROR
 
     @pytest.mark.parametrize("path", ["invoke", "stream"])
     async def test_no_gemini_key_fails_before_any_request(
@@ -3787,7 +3809,7 @@ class TestOptionalPackagesAndGeminiKey:
 
         monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
         ctor = MagicMock()
-        ctx, rec = _recording()
+        ctx, exporter = _exporting()
         cfg = {**CONFIG, "provider": {"name": "Gemini"}, "model": {"name": "m"}}
         with (
             ctx,
@@ -3799,8 +3821,7 @@ class TestOptionalPackagesAndGeminiKey:
         ):
             await _run(path, cfg)
         ctor.assert_not_called()
-        assert StatusCode.ERROR in rec.root.statuses
-        assert rec.root.ended == 1
+        assert _exported_root(exporter).status.status_code is StatusCode.ERROR
 
     @pytest.mark.parametrize(
         ("google", "gemini", "expected"),
@@ -3875,6 +3896,28 @@ class TestOptionalPackagesAndGeminiKey:
 
         monkeypatch.setenv("OPENAI_API_KEY", "test-key")
         cfg = {**CONFIG, "provider": {"name": provider}, "model": {"name": "m"}}
+        assert type(handler_mod._make_default_chat_model(cfg, importlib)) is ChatOpenAI
+
+    @pytest.mark.parametrize(
+        "provider",
+        [{"name": ""}, {"name": None}, {}, None, "missing"],
+        ids=["empty-name", "none-name", "no-name", "none-provider", "missing-provider"],
+    )
+    def test_an_empty_or_missing_provider_falls_back_to_chat_openai(
+        self, monkeypatch: pytest.MonkeyPatch, provider: Any
+    ) -> None:
+        """A config with no usable provider name builds ``ChatOpenAI`` instead of raising."""
+        import importlib
+
+        from langchain_openai import ChatOpenAI
+
+        import launchdarkly_ai_langchain_messages.handler as handler_mod
+
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        cfg = {k: v for k, v in CONFIG.items() if k != "provider"}
+        cfg["model"] = {"name": "m"}
+        if provider != "missing":
+            cfg["provider"] = provider
         assert type(handler_mod._make_default_chat_model(cfg, importlib)) is ChatOpenAI
 
 
@@ -4149,3 +4192,42 @@ async def test_gemini_sends_each_system_text_part_as_its_own_part() -> None:
     )
     parts = requests[0]["config"].system_instruction.parts
     assert [part.text for part in parts] == ["a", "b"]
+
+
+def test_rebuilt_turn_keeps_plain_text_streamed_before_a_signed_block() -> None:
+    """Gemini can stream the first text of a reply as plain strings and attach the thought
+    signature to a later text block. Merging those chunks gives a list that starts with a plain
+    string, and the rebuilt turn keeps that text next to the signed block."""
+    from langchain_core.messages import AIMessageChunk
+
+    from launchdarkly_ai_langchain_messages.handler import _rebuilt_turn_content
+
+    gathered = (
+        AIMessageChunk(content="Hel")
+        + AIMessageChunk(content="lo ")
+        + AIMessageChunk(
+            content=[
+                {
+                    "type": "text",
+                    "text": "world",
+                    "extras": {"signature": "sig"},
+                    "index": 0,
+                }
+            ]
+        )
+    )
+    assert _rebuilt_turn_content(gathered, "Hello world") == [
+        {"type": "text", "text": "Hello "},
+        {"type": "text", "text": "world", "extras": {"signature": "sig"}},
+    ]
+
+
+def test_rebuilt_turn_is_the_accumulated_text_without_a_signature() -> None:
+    from langchain_core.messages import AIMessageChunk
+
+    from launchdarkly_ai_langchain_messages.handler import _rebuilt_turn_content
+
+    gathered = AIMessageChunk(content="Hel") + AIMessageChunk(
+        content=[{"type": "text", "text": "lo", "index": 0}]
+    )
+    assert _rebuilt_turn_content(gathered, "Hello") == "Hello"

@@ -799,7 +799,7 @@ def _make_default_chat_model(
     that list, since tools are bound separately from ``config["tools"]``. *max_retries*, when set,
     is passed to whichever class is built.
     """
-    provider = config.get("provider", {}).get("name", "openai").lower()
+    provider = ((config.get("provider") or {}).get("name") or "openai").lower()
     if provider == "anthropic":
         try:
             lc_anthropic = importlib.import_module("langchain_anthropic")
@@ -1375,15 +1375,17 @@ def _rebuilt_turn_content(gathered: Any, accumulated_content: str) -> Any:
 
     Text blocks that carry provider metadata, such as the thought signature
     ``langchain-google-genai`` keeps in a text block's ``extras``, stay as blocks so the next turn
-    sends the metadata back. Otherwise the turn is the accumulated text.
+    sends the metadata back. Otherwise the turn is the accumulated text. Text that streamed as plain
+    strings before the first block arrived is kept as a text block of its own.
     """
     blocks = getattr(gathered, "content", None)
     if not isinstance(blocks, list):
         return accumulated_content
     text_blocks = [
-        block
+        {"type": "text", "text": block} if isinstance(block, str) else block
         for block in blocks
-        if isinstance(block, dict) and block.get("type") == "text"
+        if isinstance(block, str)
+        or (isinstance(block, dict) and block.get("type") == "text")
     ]
     if not any(block.get("extras") for block in text_blocks):
         return accumulated_content

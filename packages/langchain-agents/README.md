@@ -1,6 +1,6 @@
 # `launchdarkly-ai-langchain-agents`
 
-LangChain handler for `launchdarkly-ai-server` using **LangGraph's `StateGraph`** (`langgraph`). Delegates the full agentic loop to the LangGraph ReAct agent. Works with any `BaseChatModel` — defaults to `ChatOpenAI`.
+LangChain handler for `launchdarkly-ai-server` using **LangGraph's `StateGraph`** (`langgraph`). Delegates the full agentic loop to the LangGraph ReAct agent. Works with any `BaseChatModel`, and builds one from the config's provider when you don't pass one.
 
 **`provides_for`:** `['*', 'agent']` — matches any flag variation where `meta.mode` is `"agent"` and no more-specific handler is registered. LangChain is a framework adapter, not a provider: it routes through `langchain-anthropic`, `langchain-openai`, and others at runtime based on `config.provider.name`. Use `'*'` so that flags configured with `provider.name = "Anthropic"` or `"OpenAI"` are automatically handled without requiring a separate native handler.
 
@@ -12,7 +12,7 @@ Pass `providers=["Bedrock"]` to `create_langchain_agents_handler`, `langchain_ag
 pip install "launchdarkly-ai-server[ld]" launchdarkly-ai-langchain-agents
 ```
 
-The default model is `ChatOpenAI`, so set `OPENAI_API_KEY` unless you pass a custom `BaseChatModel`.
+Without a custom `BaseChatModel`, set the API key for the config's provider, such as `OPENAI_API_KEY` for OpenAI.
 
 For AI configs whose provider is Anthropic, Bedrock, or Gemini, install the matching extra:
 
@@ -26,7 +26,7 @@ Without a model passed in, the handler builds one from the lowercased `provider.
 
 ## Usage
 
-### With the default model (`ChatOpenAI`)
+### With the default model
 
 ```python
 import asyncio
@@ -161,7 +161,7 @@ asyncio.run(main())
 
 | Variable | Description |
 |---|---|
-| `OPENAI_API_KEY` | Required when using the default `ChatOpenAI` model |
+| `OPENAI_API_KEY` | Required when the handler builds the default `ChatOpenAI` model, for OpenAI and unrecognised providers |
 | `GOOGLE_API_KEY` (or `GEMINI_API_KEY`) | Required for `provider.name = Gemini` when the handler builds the default `ChatGoogleGenerativeAI` model |
 | `LD_SDK_KEY` | LaunchDarkly server-side SDK key |
 | `LD_SERVICE_NAME` | OTel `service.name` resource attribute (default: `python-sdk`) |

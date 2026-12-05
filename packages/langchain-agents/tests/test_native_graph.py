@@ -1360,7 +1360,7 @@ class TestNativeGraphForwardsExactlyTheCrossSdkList:
 
 
 # ---------------------------------------------------------------------------
-# Hand-offs through a real StateGraph (AIC-3592)
+# Hand-offs through a real StateGraph
 # ---------------------------------------------------------------------------
 
 
@@ -1659,8 +1659,8 @@ class TestNativeHandoffRealStateGraph:
 
 
 class TestToNeutralHistory:
-    """The rewrite rules in spec §2.x.3, on one input that hits each of them.
-    The TypeScript test uses the same input and expects the same output."""
+    """Each rule for rewriting the history a node is entered with, on one input that hits
+    every rule. The TypeScript test uses the same input and expects the same output."""
 
     def test_rewrites_every_case(self) -> None:
         from langchain_core.messages import (
@@ -1888,7 +1888,12 @@ class TestNativeGraphDefaultModelFollowsProvider:
             "Gemini",
             {
                 "name": "gemini-3.1-pro-preview",
-                "parameters": {"temperature": 0.2, "max_tokens": 256, "top_k": 5},
+                "parameters": {
+                    "temperature": 0.2,
+                    "max_tokens": 256,
+                    "top_k": 5,
+                    "logit_bias": {"50256": -100},
+                },
             },
         )
 
@@ -1896,6 +1901,7 @@ class TestNativeGraphDefaultModelFollowsProvider:
             await to_lang_graph(_make_def_promise(graph_def)).invoke("hi")
 
         gemini_ctor.assert_called_once()
+        assert "logit_bias" not in gemini_ctor.call_args.kwargs
         assert gemini_ctor.call_args.kwargs == {
             "temperature": 0.2,
             "max_output_tokens": 256,
@@ -1936,24 +1942,30 @@ class TestNativeGraphDefaultModelFollowsProvider:
             ("OpenAI", "gpt-4o"),
             ("Azure", "gpt-4o"),
             ("Anthropic", "claude-3-5-sonnet-20241022"),
+            ("Gemini", "gemini-2.5-flash"),
+            ("Bedrock", ""),
         ],
     )
     @pytest.mark.asyncio
     async def test_empty_model_name_uses_the_class_fallback(
         self, provider: str, fallback: str
     ) -> None:
+        """Each class gets its own fallback model. Bedrock has none, so the empty name is
+        passed through and the Bedrock client reports it."""
         mocks = _make_langgraph_mocks(_make_ai_msg("final"))
-        anthropic_ctor, _ = _provider_mocks(mocks)
+        anthropic_ctor, bedrock_ctor = _provider_mocks(mocks)
+        gemini_ctor = MagicMock(return_value=mocks["_chat_model"])
+        mocks["langchain_google_genai"] = MagicMock(ChatGoogleGenerativeAI=gemini_ctor)
         graph_def = _single_node_graph(provider, {"name": ""})
 
         with _patch_imports(mocks):
             await to_lang_graph(_make_def_promise(graph_def)).invoke("hi")
 
-        ctor = (
-            anthropic_ctor
-            if provider == "Anthropic"
-            else mocks["langchain_openai"].ChatOpenAI
-        )
+        ctor = {
+            "Anthropic": anthropic_ctor,
+            "Bedrock": bedrock_ctor,
+            "Gemini": gemini_ctor,
+        }.get(provider, mocks["langchain_openai"].ChatOpenAI)
         assert ctor.call_args.kwargs["model"] == fallback
 
     @pytest.mark.asyncio
@@ -1995,13 +2007,15 @@ class TestNativeGraphDefaultModelFollowsProvider:
             for c in mocks["langchain_openai"].ChatOpenAI.call_args_list
         ] == ["gpt-4o-mini"]
 
-    @pytest.mark.parametrize("provider", ["Anthropic", "Bedrock", "OpenAI"])
+    @pytest.mark.parametrize("provider", ["Anthropic", "Bedrock", "Gemini", "OpenAI"])
     @pytest.mark.asyncio
     async def test_model_factory_wins_over_the_provider_default(
         self, provider: str
     ) -> None:
         mocks = _make_langgraph_mocks(_make_ai_msg("from-factory"))
         anthropic_ctor, bedrock_ctor = _provider_mocks(mocks)
+        gemini_ctor = MagicMock(return_value=mocks["_chat_model"])
+        mocks["langchain_google_genai"] = MagicMock(ChatGoogleGenerativeAI=gemini_ctor)
         seen: list[str] = []
         custom = MagicMock()
         custom.ainvoke = AsyncMock(return_value=_make_ai_msg("from-factory"))
@@ -2022,6 +2036,7 @@ class TestNativeGraphDefaultModelFollowsProvider:
         assert seen == ["root"]
         anthropic_ctor.assert_not_called()
         bedrock_ctor.assert_not_called()
+        gemini_ctor.assert_not_called()
         mocks["langchain_openai"].ChatOpenAI.assert_not_called()
 
     @pytest.mark.parametrize(
