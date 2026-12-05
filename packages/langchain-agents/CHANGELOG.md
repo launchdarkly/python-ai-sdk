@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.0.3](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-langchain-agents-1.0.2...launchdarkly-ai-langchain-agents-1.0.3) (2026-12-05)
+
+
+### Bug Fixes
+
+* classify prompt_cache_options and support langchain-openai 1.8.5 ([#325](https://github.com/launchdarkly/python-ai-sdk/issues/325)) ([2724c5c](https://github.com/launchdarkly/python-ai-sdk/commit/2724c5c0fe87cc0a3b3ab9cb2712a7d9883a6134))
+* **langchain-agents:** build graph node models from the node's provider ([#321](https://github.com/launchdarkly/python-ai-sdk/issues/321)) ([118daea](https://github.com/launchdarkly/python-ai-sdk/commit/118daea513720e357456426c4c1c45d9fa0f2c94))
+* **langchain:** classify new ChatAnthropic keys and require langchain-anthropic 1.7.9 ([#315](https://github.com/launchdarkly/python-ai-sdk/issues/315)) ([90f422a](https://github.com/launchdarkly/python-ai-sdk/commit/90f422ae8c69574a1fd92200dcb87af81a3f9eb7))
+
+
+### Documentation
+
+* fix the reconcile version and document dropped model parameters ([#332](https://github.com/launchdarkly/python-ai-sdk/issues/332)) ([2873c85](https://github.com/launchdarkly/python-ai-sdk/commit/2873c8542bbf4cadedecf91fcd3a31d91b6ccdce))
+
 ## [1.0.2](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-langchain-agents-1.0.1...launchdarkly-ai-langchain-agents-1.0.2) (2026-11-24)
 
 
