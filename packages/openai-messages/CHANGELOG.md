@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.1.1](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-openai-messages-1.1.0...launchdarkly-ai-openai-messages-1.1.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* classify prompt_cache_options and support langchain-openai 1.8.5 ([#325](https://github.com/launchdarkly/python-ai-sdk/issues/325)) ([2724c5c](https://github.com/launchdarkly/python-ai-sdk/commit/2724c5c0fe87cc0a3b3ab9cb2712a7d9883a6134))
+
+
+### Documentation
+
+* fix the reconcile version and document dropped model parameters ([#332](https://github.com/launchdarkly/python-ai-sdk/issues/332)) ([2873c85](https://github.com/launchdarkly/python-ai-sdk/commit/2873c8542bbf4cadedecf91fcd3a31d91b6ccdce))
+
 ## [1.1.0](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-openai-messages-1.0.0...launchdarkly-ai-openai-messages-1.1.0) (2026-11-12)
 
 

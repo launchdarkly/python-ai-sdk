@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.3](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-litellm-agents-1.0.2...launchdarkly-ai-litellm-agents-1.0.3) (2026-12-05)
+
+
+### Bug Fixes
+
+* require openai-agents 0.18.1 or later in openai-agents and litellm-agents ([#318](https://github.com/launchdarkly/python-ai-sdk/issues/318)) ([fd7861e](https://github.com/launchdarkly/python-ai-sdk/commit/fd7861e00f9843ba9c82b5e76df3097db24a878b))
+
+
+### Documentation
+
+* fix the reconcile version and document dropped model parameters ([#332](https://github.com/launchdarkly/python-ai-sdk/issues/332)) ([2873c85](https://github.com/launchdarkly/python-ai-sdk/commit/2873c8542bbf4cadedecf91fcd3a31d91b6ccdce))
+
 ## [1.0.2](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-litellm-agents-1.0.1...launchdarkly-ai-litellm-agents-1.0.2) (2026-11-24)
 
 
