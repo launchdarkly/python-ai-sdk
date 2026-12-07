@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import socket
 from types import SimpleNamespace
 from typing import Any
 
@@ -87,7 +89,6 @@ class FlakyCompletion:
         ),
         litellm.RateLimitError(message="ThrottlingException", **_BEDROCK),
         litellm.Timeout(message="timed out", **_BEDROCK),
-        litellm.APIConnectionError(message="connection reset", **_BEDROCK),
     ],
     ids=lambda error: type(error).__name__,
 )
@@ -197,3 +198,76 @@ async def test_a_retry_repeats_the_model_call_not_the_tools_before_it() -> None:
     assert result["output"] == "ok"
     assert len(completion.calls) == 3
     assert ran == [{"city": "Denver"}]
+
+
+def _closed_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+async def test_a_real_litellm_connection_failure_is_retried(
+    no_backoff_wait: list[float],
+) -> None:
+    """Through LiteLLM's own Bedrock route, to a port nothing listens on."""
+    api_base = f"http://127.0.0.1:{_closed_port()}"
+    attempts: list[dict[str, Any]] = []
+
+    async def unreachable_bedrock(**kwargs: Any) -> Any:
+        attempts.append(kwargs)
+        return await litellm.acompletion(
+            **kwargs,
+            api_base=api_base,
+            aws_access_key_id="test",
+            aws_secret_access_key="test",
+            aws_region_name="us-east-1",
+        )
+
+    handler = create_bedrock_cost_handler("us", completion=unreachable_bedrock)
+
+    # LiteLLM maps a refused connection on this route to ServiceUnavailableError,
+    # and on others to an APIConnectionError over httpx's ConnectError. Either
+    # is a transport failure and is retried.
+    with pytest.raises((litellm.ServiceUnavailableError, litellm.APIConnectionError)):
+        await handler(_config("Bedrock.anthropic.claude-haiku"), "question")
+
+    assert len(attempts) == 4
+    assert len(no_backoff_wait) == 3
+
+
+async def test_a_litellm_connection_error_over_a_parser_failure_is_not_retried(
+    no_backoff_wait: list[float],
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def garbled(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        try:
+            json.loads("<html>Service</html>")
+        except json.JSONDecodeError:
+            raise litellm.APIConnectionError(  # noqa: B904 - LiteLLM chains implicitly
+                message="litellm.APIConnectionError: could not parse", **_BEDROCK
+            )
+
+    handler = create_bedrock_cost_handler("us", completion=garbled)
+
+    with pytest.raises(litellm.APIConnectionError):
+        await handler(_config("Bedrock.anthropic.claude-haiku"), "question")
+
+    assert len(calls) == 1
+    assert no_backoff_wait == []
+
+
+async def test_every_request_has_a_120_second_timeout() -> None:
+    completion = RecordingCompletion()
+    calls: list[dict[str, Any]] = []
+
+    async def recording(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return await completion(**kwargs)
+
+    handler = create_bedrock_cost_handler("us", completion=recording)
+
+    await handler(_config("Bedrock.anthropic.claude-haiku"), "question")
+
+    assert [call["timeout"] for call in calls] == [120.0]

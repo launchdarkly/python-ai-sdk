@@ -238,3 +238,60 @@ async def test_auth_and_bad_request_errors_are_not_retried(
 
     assert model.calls == 1
     assert no_backoff_wait == []
+
+
+async def test_every_model_call_has_a_120_second_timeout() -> None:
+    timeouts: list[Any] = []
+
+    class Recording(FakeBedrockModel):
+        async def get_response(self, *args: Any, **kwargs: Any) -> ModelResponse:
+            settings = kwargs.get("model_settings")
+            timeouts.append((settings.extra_args or {}).get("timeout"))
+            return await super().get_response(*args, **kwargs)
+
+    model = Recording()
+    handler = create_bedrock_agent_cost_handler(
+        "us", model_factory=lambda name, parameters: model
+    )
+
+    await handler(
+        _config("Bedrock.anthropic.claude-haiku"),
+        "Weather in Denver?",
+        {"get_weather": lambda arguments: "sunny"},
+    )
+
+    assert timeouts == [120.0, 120.0]
+
+
+async def test_a_row_that_runs_out_of_retries_is_tagged_provider_unavailable() -> None:
+    from launchdarkly_ai_server.evaluations.api import LDApiClient
+    from launchdarkly_ai_server.evaluations.runner import (
+        PROVIDER_UNAVAILABLE_ERROR_CODE,
+        EvaluationsRunner,
+    )
+    from launchdarkly_ai_server.evaluations.types import DatasetRow
+
+    model = FlakyBedrockModel(
+        litellm.ServiceUnavailableError(
+            message="BedrockException - Bedrock is unable to process your request",
+            **_BEDROCK,
+        ),
+        failing_calls={1, 2, 3, 4, 5},
+    )
+    handler = create_bedrock_agent_cost_handler(
+        "us", model_factory=lambda name, parameters: model
+    )
+    runner = EvaluationsRunner(LDApiClient(api_key="unused"))
+
+    (row,) = await runner._run_rows(
+        [DatasetRow(row_index=0, input="Weather in Denver?")],
+        handler,
+        {**_config("Bedrock.anthropic.claude-haiku"), "tools": {}},
+        {},
+        1,
+        evaluation_run_id="run-id",
+    )
+
+    assert model.calls == 4
+    assert row["status"] == "ERROR"
+    assert row["error"]["code"] == PROVIDER_UNAVAILABLE_ERROR_CODE

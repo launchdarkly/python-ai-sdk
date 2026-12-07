@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from typing import Any
 
 import pytest
@@ -28,7 +30,37 @@ class ThrottlingException(Exception):
 
 
 class APIConnectionError(Exception):
+    """LiteLLM's catch-all: raised for transport failures and for much else."""
+
+
+class APITimeoutError(APIConnectionError):
     pass
+
+
+class ConnectError(Exception):
+    """Named like httpx's."""
+
+
+class ClientConnectorError(OSError):
+    """Named like aiohttp's."""
+
+
+class NoCredentialsError(Exception):
+    """Named like botocore's."""
+
+
+def _wrapped(cause: BaseException, *, suppress: bool = False) -> APIConnectionError:
+    """An APIConnectionError raised while handling *cause*, as LiteLLM raises it:
+    implicitly chained, with no ``from``."""
+    try:
+        try:
+            raise cause
+        except BaseException:
+            if suppress:
+                raise APIConnectionError("litellm.APIConnectionError") from None
+            raise APIConnectionError("litellm.APIConnectionError")  # noqa: B904
+    except APIConnectionError as error:
+        return error
 
 
 class BadRequestError(Exception):
@@ -55,7 +87,7 @@ class StatusOnly(Exception):
         ServiceUnavailableError("Bedrock is unable to process your request"),
         RateLimitError("Too many requests"),
         ThrottlingException("Rate exceeded"),
-        APIConnectionError("connection reset"),
+        APITimeoutError("Request timed out"),
         TimeoutError(),
         ConnectionResetError(),
         StatusOnly(503),
@@ -83,6 +115,49 @@ def test_transient_errors_are_recognised(error: BaseException) -> None:
 )
 def test_other_errors_are_not_transient(error: BaseException) -> None:
     assert is_transient_provider_error(error) is False
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        ConnectError("All connection attempts failed"),
+        ClientConnectorError("Cannot connect to host"),
+        ConnectionRefusedError(),
+        TimeoutError(),
+    ],
+    ids=lambda cause: type(cause).__name__,
+)
+def test_a_connection_error_over_a_transport_failure_is_transient(
+    cause: BaseException,
+) -> None:
+    assert is_transient_provider_error(_wrapped(cause)) is True
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        APIConnectionError("litellm.APIConnectionError: unmapped"),
+        _wrapped(json.JSONDecodeError("Expecting value", "<html>", 0)),
+        _wrapped(NoCredentialsError("Unable to locate credentials")),
+        _wrapped(KeyError("content")),
+        _wrapped(ConnectionRefusedError(), suppress=True),
+    ],
+    ids=["no-cause", "parser", "credentials", "key-error", "suppressed"],
+)
+def test_a_connection_error_over_anything_else_is_not_transient(
+    error: BaseException,
+) -> None:
+    assert is_transient_provider_error(error) is False
+
+
+def test_a_wrapper_is_judged_by_its_explicit_cause_only() -> None:
+    try:
+        try:
+            raise ServiceUnavailableError("503")
+        except ServiceUnavailableError:
+            raise RuntimeError("raised while handling, not caused by it")  # noqa: B904
+    except RuntimeError as error:
+        assert is_transient_provider_error(error) is False
 
 
 def test_a_transient_cause_makes_a_wrapper_transient() -> None:
@@ -178,3 +253,74 @@ async def test_the_default_sleep_is_read_when_a_call_is_retried(
     await retry_transient(_flaky([TimeoutError()]))
 
     assert len(recorder.delays) == 1
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+async def test_retries_stop_once_ninety_seconds_have_passed() -> None:
+    clock = FakeClock()
+    attempts: list[float] = []
+
+    async def call() -> Any:
+        attempts.append(clock.now)
+        clock.now += 50.0  # each attempt takes 50 s before it fails
+        raise ServiceUnavailableError("503")
+
+    async def sleep(delay: float) -> None:
+        clock.now += delay
+
+    with pytest.raises(ServiceUnavailableError):
+        await retry_transient(call, sleep=sleep, jitter=lambda: 1.0, clock=clock)
+
+    # Attempt 2 fails 101 s after the first began, so no third is made.
+    assert attempts == [1000.0, 1051.0]
+
+
+async def test_the_deadline_is_measured_from_the_first_attempt_of_this_call() -> None:
+    clock = FakeClock()
+    calls = 0
+
+    async def call() -> Any:
+        nonlocal calls
+        calls += 1
+        raise ServiceUnavailableError("503")
+
+    async def sleep(delay: float) -> None:
+        clock.now += delay
+
+    with pytest.raises(ServiceUnavailableError):
+        await retry_transient(call, sleep=sleep, jitter=lambda: 1.0, clock=clock)
+
+    assert calls == 4  # 1 + 2 + 4 s of waiting is well inside 90 s
+
+
+async def test_each_retry_logs_the_attempt_class_and_delay_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "prompt text the provider echoed"
+    caplog.set_level(logging.INFO, logger="launchdarkly_ai_server.provider_retry")
+
+    await retry_transient(
+        _flaky([ServiceUnavailableError(secret), RateLimitError(secret)]),
+        sleep=Recorder().sleep,
+        jitter=lambda: 1.0,
+    )
+
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "launchdarkly_ai_server.provider_retry"
+    ]
+    assert len(lines) == 2
+    assert "retry 1 of 3" in lines[0]
+    assert "ServiceUnavailableError" in lines[0]
+    assert "1.00s" in lines[0]
+    assert "retry 2 of 3" in lines[1] and "RateLimitError" in lines[1]
+    assert all(secret not in line for line in lines)
+    assert all(record.levelno == logging.INFO for record in caplog.records)

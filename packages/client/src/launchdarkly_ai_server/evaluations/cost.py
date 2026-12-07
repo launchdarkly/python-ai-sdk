@@ -204,7 +204,9 @@ def evaluation_key_for(config_key: str, variation_key: str) -> str:
 class ModelCostResult:
     """One model's run in a cost optimization sweep.
 
-    ``cost_change`` is the fractional change in generation cost against the
+    ``cost_usd`` is the measured total. ``cost_per_row`` divides it by the rows
+    the provider answered, so a run that lost rows does not look cheaper.
+    ``cost_change`` is the fractional change in cost per row against the
     baseline (``-0.9`` is 90% cheaper) and ``pass_rate_change`` the difference
     in pass rate (``-0.05`` is five points lower). Both are ``None`` for the
     baseline and for a model whose run did not produce a result. ``error`` is
@@ -343,20 +345,29 @@ def _is_acceptable(
 def _recommend(
     baseline: ModelCostResult, candidates: Sequence[ModelCostResult]
 ) -> ModelCostResult | None:
-    """The cheapest acceptable candidate that costs less than the baseline."""
-    if baseline.cost_usd is None:
+    """The acceptable candidate cheapest per answered row, if cheaper than the
+    baseline per row. Per row, so a run that lost rows cannot win on its total."""
+    baseline_per_row = baseline.cost_per_row
+    if baseline_per_row is None:
         return None
     eligible = [
         candidate
         for candidate in candidates
         if candidate.acceptable
         and not candidate.is_baseline
-        and candidate.cost_usd is not None
-        and candidate.cost_usd < baseline.cost_usd
+        and candidate.cost_per_row is not None
+        and candidate.cost_per_row < baseline_per_row
     ]
     if not eligible:
         return None
-    return min(eligible, key=lambda candidate: candidate.cost_usd or math.inf)
+    return min(eligible, key=lambda candidate: candidate.cost_per_row or math.inf)
+
+
+def _cost_change(result: ModelCostResult, baseline: ModelCostResult) -> float | None:
+    """The fractional change in cost per answered row against the baseline."""
+    if result.cost_per_row is None or not baseline.cost_per_row:
+        return None
+    return (result.cost_per_row - baseline.cost_per_row) / baseline.cost_per_row
 
 
 def _is_daily_limit_error(error: BaseException) -> bool:
@@ -572,6 +583,7 @@ def _measure(
         tokens[1] * model.cost_per_output_token
     )
     error = _provider_error(run)
+    answered = run.summary.total_rows - run.provider_errors
     return ModelCostResult(
         model_config_key=model.key,
         is_baseline=False,
@@ -580,7 +592,7 @@ def _measure(
         input_tokens=tokens[0],
         output_tokens=tokens[1],
         cost_usd=cost,
-        cost_per_row=cost / run.summary.total_rows if run.summary.total_rows else None,
+        cost_per_row=cost / answered if answered > 0 else None,
         pass_rate=_pass_rate(run),
         verdict=None if error is not None else _verdict(run),
         cost_change=None,
@@ -788,7 +800,8 @@ async def run_cost_optimization(
             f"The baseline run on {baseline_model.model_id!r} failed: {error}"
         ) from error
     baseline_pass_rate = _pass_rate(baseline_run)
-    total_rows = baseline_run.summary.total_rows
+    # Rows the provider answered: the others used no tokens.
+    answered_rows = baseline_run.summary.total_rows - baseline_run.provider_errors
     base_in, base_out = _generation_tokens(baseline_run)
     if baseline_pass_rate is None or base_in + base_out == 0:
         raise CostOptimizationError(
@@ -807,14 +820,13 @@ async def run_cost_optimization(
         baseline_pass_rate=baseline_pass_rate,
         quality_tolerance=quality_tolerance,
     )
-    baseline_cost = baseline.cost_usd
-    if baseline_cost is None:
+    if baseline.cost_per_row is None:
         raise CostOptimizationError(
             f"The baseline run {baseline_run.run_id} could not be priced"
         )
 
-    avg_input = base_in / total_rows
-    avg_output = base_out / total_rows
+    avg_input = base_in / answered_rows
+    avg_output = base_out / answered_rows
     spare: list[CostCandidate] = []
     results: list[ModelCostResult] = []
     if explicit_models is not None:
@@ -885,8 +897,7 @@ async def run_cost_optimization(
             )
             continue
         result = _measure(model, run, tokens)
-        if result.cost_usd is not None:
-            result.cost_change = (result.cost_usd - baseline_cost) / baseline_cost
+        result.cost_change = _cost_change(result, baseline)
         if result.pass_rate is not None:
             result.pass_rate_change = result.pass_rate - baseline_pass_rate
         result.acceptable = _is_acceptable(

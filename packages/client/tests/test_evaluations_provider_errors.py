@@ -12,8 +12,10 @@ from launchdarkly_ai_server.evaluations import EvalRunResult, RunSummary
 from launchdarkly_ai_server.evaluations.api import LDApiClient
 from launchdarkly_ai_server.evaluations.cost import (
     PricedModel,
+    _cost_change,
     _is_acceptable,
     _measure,
+    _recommend,
 )
 from launchdarkly_ai_server.evaluations.runner import (
     PROVIDER_UNAVAILABLE_ERROR_CODE,
@@ -32,6 +34,21 @@ class ServiceUnavailableError(Exception):
     """Named like LiteLLM's; the core package never imports LiteLLM."""
 
     status_code = 503
+
+
+class APIConnectionError(Exception):
+    """Named like LiteLLM's catch-all."""
+
+
+def _parser_failure() -> APIConnectionError:
+    """A LiteLLM-style APIConnectionError over a response it could not parse."""
+    try:
+        try:
+            raise ValueError("Expecting value: line 1 column 1")
+        except ValueError:
+            raise APIConnectionError("litellm.APIConnectionError: bad body")  # noqa: B904
+    except APIConnectionError as error:
+        return error
 
 
 def _raising(error: BaseException) -> Callable[..., Any]:
@@ -99,6 +116,15 @@ async def test_other_handler_errors_keep_todays_shape() -> None:
         "code": 5001,
         "message": "handler raised: Max turns (10) exceeded",
     }
+
+
+async def test_a_wrapped_parser_error_is_not_tagged_as_provider_unavailable() -> None:
+    results = await _generate(_raising(_parser_failure()))
+
+    (event,) = _emit(results)
+
+    assert "errorCode" not in event
+    assert event["error"]["code"] == 5001
 
 
 async def test_provider_errors_are_counted_per_run() -> None:
@@ -261,3 +287,62 @@ def test_a_run_with_an_error_is_never_acceptable() -> None:
         )
         is False
     )
+
+
+def _priced(key: str, run: EvalRunResult, tokens: tuple[int, int]) -> Any:
+    return _measure(PricedModel(key, key, "Bedrock", 1e-3, 0.0), run, tokens)
+
+
+def test_cost_per_row_divides_by_the_rows_the_provider_answered() -> None:
+    result = _priced(
+        "haiku",
+        _run(total=20, passed=17, provider_errors=2, verdict="pass"),
+        (18_000, 0),
+    )
+
+    assert result.cost_usd == pytest.approx(18.0)  # the measured total
+    assert result.cost_per_row == pytest.approx(1.0)  # over 18 answered rows
+
+
+def test_a_run_that_lost_rows_is_not_recommended_for_looking_cheaper() -> None:
+    baseline = _priced(
+        "baseline",
+        _run(total=20, passed=17, provider_errors=0, verdict="pass"),
+        (20_000, 0),
+    )
+    baseline.is_baseline = True
+    # 18 of 20 rows answered, 1.02 per row: cheaper in total, dearer per row.
+    lossy = _priced(
+        "lossy",
+        _run(total=20, passed=16, provider_errors=2, verdict="pass"),
+        (18_360, 0),
+    )
+    lossy.acceptable = True
+    assert lossy.cost_usd is not None and baseline.cost_usd is not None
+    assert lossy.cost_usd < baseline.cost_usd
+
+    assert _recommend(baseline, [lossy]) is None
+    assert _cost_change(lossy, baseline) == pytest.approx(0.02)
+
+
+def test_the_cheapest_per_row_candidate_is_recommended() -> None:
+    baseline = _priced(
+        "baseline",
+        _run(total=20, passed=17, provider_errors=0, verdict="pass"),
+        (20_000, 0),
+    )
+    cheap = _priced(
+        "cheap",
+        _run(total=20, passed=17, provider_errors=0, verdict="pass"),
+        (10_000, 0),
+    )
+    cheaper_per_row = _priced(
+        "cheaper-per-row",
+        _run(total=20, passed=17, provider_errors=2, verdict="pass"),
+        (8_820, 0),  # 0.49 per answered row, against 0.50
+    )
+    for candidate in (cheap, cheaper_per_row):
+        candidate.acceptable = True
+
+    assert _recommend(baseline, [cheap, cheaper_per_row]) is cheaper_per_row
+    assert _cost_change(cheap, baseline) == pytest.approx(-0.5)
