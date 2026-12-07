@@ -44,3 +44,32 @@ constructing a provider-native client.
 
 Because this is a wildcard messages handler, do not register it together with
 another `["*", "messages"]` handler such as LangChain in the same registry.
+
+## Cost optimization
+
+Installing this package adds the `ld-ai` command. It runs an AI Config
+variation on cheaper Bedrock models against a hosted dataset and recommends one
+that holds quality:
+
+```bash
+ld-ai cost-optimize --config assistant --variation base --dataset support-qa \
+  [--models Bedrock.amazon.nova-lite-v1:0,...] [--max-candidates 5] \
+  [--tolerance 0.02] [--region us-east-1] [--aws-profile dev] [--no-browser]
+```
+
+It prints a table, a `Recommended: ...` line (or `No cheaper model passed.`),
+and the Cost tab URL as the last line. The URL opens in a browser only when
+stdout is a terminal, `CI` is unset and `--no-browser` is absent.
+
+Environment: `LD_PROJECT_KEY`, `LD_API_TOKEN` and `LD_SDK_KEY` (plus
+`LD_API_BASE_URI`, `LD_UI_BASE_URI` for non-default hosts). `--region` defaults
+to `AWS_REGION`.
+
+Bedrock credentials come from `AWS_BEARER_TOKEN_BEDROCK`, or `AWS_PROFILE` /
+`--aws-profile` (with `AWS_REGION`), or `AWS_ACCESS_KEY_ID`. If none is set and
+stdin is a terminal, the command prompts for a Bedrock API key and keeps it only
+in that process's environment. There is deliberately no key flag.
+
+Exit codes: `0` a cheaper acceptable model was recommended; `1` none was
+(including no candidates); `2` preflight failure (cost optimization not
+enabled, missing LaunchDarkly or Bedrock credentials), with one line on stderr.

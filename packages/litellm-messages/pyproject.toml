@@ -21,6 +21,9 @@ classifiers = [
   "Topic :: Software Development :: Libraries",
 ]
 
+[project.scripts]
+ld-ai = "launchdarkly_ai_litellm_messages.cost_cli:main"
+
 [project.urls]
 Homepage = "https://github.com/launchdarkly/python-ai-sdk"
 Repository = "https://github.com/launchdarkly/python-ai-sdk"
