@@ -244,8 +244,8 @@ class CostOptimizationResult:
     ``candidates`` lists the models tried, most expensive first. ``recommended``
     is the cheapest acceptable candidate that costs less than the baseline, or
     ``None``. ``stopped_early`` names why the sweep ended before every
-    candidate ran (``"daily_token_limit"``). ``url`` opens the Cost tab for
-    this AI Config variation and dataset.
+    candidate ran (``"daily_token_limit"``). ``url`` opens this sweep's cost
+    comparison page: its evaluation and dataset, with its baseline run.
     """
 
     evaluation_key: str
@@ -414,22 +414,25 @@ async def _smoke_with_fallback(
 def _cost_tab_url(
     ui_base_uri: str,
     project_key: str,
-    config_key: str,
-    variation_key: str,
-    dataset_id: str,
+    *,
     evaluation_id: str,
+    dataset_id: str,
+    baseline_run_id: str,
 ) -> str:
+    """The comparison page for one sweep.
+
+    SDK-created offline evaluations are not linked to the AI Config, so the
+    page is scoped by evaluation and dataset, and the baseline run tells this
+    sweep apart from others on the same dataset.
+    """
     query = urllib.parse.urlencode(
-        {
-            "view": "cost",
-            "configKey": config_key,
-            "variationKey": variation_key,
-            "datasetId": dataset_id,
-            "evaluationId": evaluation_id,
-        },
+        {"datasetId": dataset_id, "baselineRunId": baseline_run_id},
         quote_via=urllib.parse.quote,
     )
-    return f"{ui_base_uri}/projects/{segment(project_key)}/ai/evaluations?{query}"
+    return (
+        f"{ui_base_uri}/projects/{segment(project_key)}/ai/evaluations/"
+        f"{segment(evaluation_id)}/cost?{query}"
+    )
 
 
 def _validate_sweep_arguments(
@@ -909,8 +912,6 @@ async def run_cost_optimization(
         )
         results.append(result)
 
-    # SDK-created offline evaluations are not linked to the AI Config, so the
-    # Cost tab scopes the runs by evaluation id and dataset id.
     evaluation = await asyncio.to_thread(
         runner._get_offline_evaluation, project, evaluation_key
     )
@@ -927,10 +928,9 @@ async def run_cost_optimization(
             _cost_tab_url(
                 module.ui_base_uri,
                 project,
-                ai_config.key,
-                ai_config.variation,
-                dataset_ref.id,
-                evaluation_id,
+                evaluation_id=evaluation_id,
+                dataset_id=dataset_ref.id,
+                baseline_run_id=baseline_run.run_id,
             )
             if evaluation_id
             else None

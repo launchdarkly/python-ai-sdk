@@ -95,7 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--aws-profile", help="AWS profile; sets AWS_PROFILE for this process"
     )
     cmd.add_argument(
-        "--no-browser", action="store_true", help="do not open the Cost tab"
+        "--no-browser", action="store_true", help="do not open the cost comparison page"
     )
     return parser
 

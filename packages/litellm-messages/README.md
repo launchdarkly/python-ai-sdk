@@ -58,7 +58,7 @@ ld-ai cost-optimize --config assistant --variation base --dataset support-qa \
 ```
 
 It prints a table, a `Recommended: ...` line (or `No cheaper model passed.`),
-and the Cost tab URL as the last line. The URL opens in a browser only when
+and the URL of this sweep's cost comparison page as the last line. The URL opens in a browser only when
 stdout is a terminal, `CI` is unset and `--no-browser` is absent.
 
 Environment: `LD_PROJECT_KEY`, `LD_API_TOKEN` and `LD_SDK_KEY` (plus

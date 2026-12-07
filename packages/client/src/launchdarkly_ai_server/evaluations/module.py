@@ -645,7 +645,7 @@ class EvaluationsModule:
         Raises :class:`CostOptimizationNotEnabledError` when the feature is off
         for the project and :class:`CostOptimizationError` when a preflight
         check or the baseline run fails. No run is created before preflight
-        passes. The result's ``url`` opens the Cost tab.
+        passes. The result's ``url`` opens this sweep's cost comparison page.
         """
         return await run_cost_optimization(
             self,

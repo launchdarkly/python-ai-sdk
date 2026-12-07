@@ -353,21 +353,18 @@ def test_url_opens_cost_tab(
 ) -> None:
     result, _ = sweep
     ui = os.environ["LD_UI_BASE_URI"].rstrip("/")
+    evaluation_id = str(
+        stack.evals._runner._get_offline_evaluation(
+            stack.project, result.evaluation_key
+        )["id"]
+    )
     query = urllib.parse.urlencode(
-        {
-            "view": "cost",
-            "configKey": stack.config_key,
-            "variationKey": stack.variation_key,
-            "datasetId": stack.dataset_id,
-            "evaluationId": str(
-                stack.evals._runner._get_offline_evaluation(
-                    stack.project, result.evaluation_key
-                )["id"]
-            ),
-        },
+        {"datasetId": stack.dataset_id, "baselineRunId": result.baseline.run_id},
         quote_via=urllib.parse.quote,
     )
-    assert result.url == f"{ui}/projects/{stack.project}/ai/evaluations?{query}"
+    assert result.url == (
+        f"{ui}/projects/{stack.project}/ai/evaluations/{evaluation_id}/cost?{query}"
+    )
 
 
 @live
@@ -1339,11 +1336,15 @@ def _model_for(key: str) -> PricedModel:
     return PricedModel(key, key.removeprefix("Bedrock."), "Bedrock", 1e-6, 5e-6)
 
 
-def test_cost_tab_url_encodes_keys() -> None:
+def test_cost_tab_url_opens_this_sweeps_comparison_page() -> None:
     url = _cost_tab_url(
-        "https://ld.example", "my proj", "a/b c", "v&1=x", "ds-id", "ev/1"
+        "https://ld.example",
+        "my proj",
+        evaluation_id="ev/1",
+        dataset_id="ds id&x=1",
+        baseline_run_id="run/2?",
     )
     assert url == (
-        "https://ld.example/projects/my%20proj/ai/evaluations"
-        "?view=cost&configKey=a%2Fb%20c&variationKey=v%261%3Dx&datasetId=ds-id&evaluationId=ev%2F1"
+        "https://ld.example/projects/my%20proj/ai/evaluations/ev%2F1/cost"
+        "?datasetId=ds%20id%26x%3D1&baselineRunId=run%2F2%3F"
     )
