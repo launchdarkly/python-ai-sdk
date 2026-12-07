@@ -186,13 +186,13 @@ def test_parser_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class FakeEvals:
-    def __init__(self, result: CostOptimizationResult | Exception) -> None:
+    def __init__(self, result: CostOptimizationResult | BaseException) -> None:
         self.result = result
         self.kwargs: dict[str, Any] = {}
 
     async def optimize_cost(self, **kwargs: Any) -> CostOptimizationResult:
         self.kwargs = kwargs
-        if isinstance(self.result, Exception):
+        if isinstance(self.result, BaseException):
             raise self.result
         return self.result
 
@@ -514,3 +514,147 @@ def test_main_end_to_end(
 
 
 _ = (asyncio, sys, Callable)
+
+
+# --- hardening --------------------------------------------------------------
+
+
+def test_unknown_flag_never_echoes_value(
+    clean_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clean_env.setenv("AWS_BEARER_TOKEN_BEDROCK", "tok")
+    _install(clean_env, FakeEvals(_result()))
+    argv = [*ARGV, "--api-key", "sekret-123"]
+    with pytest.raises(SystemExit) as exc:
+        cost_cli.main(argv)
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert "sekret-123" not in captured.out + captured.err
+    assert "never from the command line" in captured.err
+
+
+def test_other_parse_errors_are_generic(
+    clean_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cost_cli.main([*ARGV, "--max-candidates", "sekret-456"])
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert "sekret-456" not in captured.out + captured.err
+
+
+def test_unexpected_exception_exits_2(
+    clean_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clean_env.setenv("AWS_BEARER_TOKEN_BEDROCK", "tok")
+    _install(clean_env, FakeEvals(RuntimeError("boom\nsecond line " + "x" * 400)))
+    assert cost_cli.main(ARGV) == 2
+    err = capsys.readouterr().err.strip()
+    assert err == "Cost optimization failed: RuntimeError: boom"
+
+
+def test_exception_message_is_truncated(
+    clean_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clean_env.setenv("AWS_BEARER_TOKEN_BEDROCK", "tok")
+    _install(clean_env, FakeEvals(RuntimeError("y" * 1000)))
+    assert cost_cli.main(ARGV) == 2
+    err = capsys.readouterr().err.strip()
+    assert len(err.splitlines()) == 1 and len(err) < 400
+
+
+def test_keyboard_interrupt_in_run_exits_130_and_shuts_down(
+    clean_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clean_env.setenv("AWS_BEARER_TOKEN_BEDROCK", "tok")
+    _install(clean_env, FakeEvals(KeyboardInterrupt()))
+    calls: list[int] = []
+
+    async def counting() -> None:
+        calls.append(1)
+
+    clean_env.setattr(cost_cli, "shutdown", counting)
+    assert cost_cli.main(ARGV) == 130
+    assert capsys.readouterr().err.strip() == "Interrupted."
+    assert calls
+
+
+def test_keyboard_interrupt_in_getpass_exits_130(
+    clean_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _install(clean_env, FakeEvals(_result()))
+    clean_env.setattr(cost_cli, "_stdin_isatty", lambda: True)
+
+    def interrupt(prompt: str = "") -> str:
+        raise KeyboardInterrupt
+
+    clean_env.setattr(cost_cli.getpass, "getpass", interrupt)
+    assert cost_cli.main(ARGV) == 130
+    assert capsys.readouterr().err.strip() == "Interrupted."
+
+
+def test_url_none_prints_no_comparison_page(
+    clean_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clean_env.setenv("AWS_BEARER_TOKEN_BEDROCK", "tok")
+    result = _result(recommended=False)
+    result.url = None
+    result.stopped_early = "daily_token_limit"
+    opened = _install(clean_env, FakeEvals(result))
+    clean_env.setattr(cost_cli, "_stdout_isatty", lambda: True)
+    assert cost_cli.main(ARGV) == 1
+    last = capsys.readouterr().out.rstrip("\n").splitlines()[-1]
+    assert last == "No comparison page: daily_token_limit"
+    assert opened == []
+
+
+def test_url_none_without_reason(
+    clean_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clean_env.setenv("AWS_BEARER_TOKEN_BEDROCK", "tok")
+    result = _result(recommended=False)
+    result.url = None
+    _install(clean_env, FakeEvals(result))
+    cost_cli.main(ARGV)
+    last = capsys.readouterr().out.rstrip("\n").splitlines()[-1]
+    assert last == "No comparison page: no runs completed"
+
+
+def test_region_not_overwritten_when_matching(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("AWS_BEARER_TOKEN_BEDROCK", "tok")
+    clean_env.setenv("AWS_REGION", "us-east-1")
+    _install(clean_env, FakeEvals(_result()))
+    clean_env.setattr(cost_cli.os, "environ", _RecordingEnviron(os.environ))
+    assert cost_cli.main([*ARGV, "--region", "us-east-1"]) == 0
+    assert "AWS_REGION" not in cost_cli.os.environ.writes  # type: ignore[attr-defined]
+
+
+class _RecordingEnviron(dict):  # type: ignore[type-arg]
+    def __init__(self, source: Mapping[str, str]) -> None:
+        super().__init__(source)
+        self.writes: list[str] = []
+
+    def __setitem__(self, key: str, value: str) -> None:
+        self.writes.append(key)
+        super().__setitem__(key, value)
+
+
+def test_region_flag_overrides_when_different(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("AWS_BEARER_TOKEN_BEDROCK", "tok")
+    _install(clean_env, FakeEvals(_result()))
+    assert cost_cli.main([*ARGV, "--region", "eu-west-1"]) == 0
+    assert os.environ["AWS_REGION"] == "eu-west-1"
+
+
+def test_no_region_exits_2(
+    clean_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clean_env.setenv("AWS_BEARER_TOKEN_BEDROCK", "tok")
+    clean_env.delenv("AWS_REGION", raising=False)
+    evals = FakeEvals(_result())
+    _install(clean_env, evals)
+    assert cost_cli.main(ARGV) == 2
+    assert capsys.readouterr().err.strip() == (
+        "No AWS region: set AWS_REGION or pass --region."
+    )
+    assert evals.kwargs == {}

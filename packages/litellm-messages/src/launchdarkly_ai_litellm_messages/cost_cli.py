@@ -9,6 +9,7 @@ import os
 import sys
 import webbrowser
 from collections.abc import Mapping, Sequence
+from typing import NoReturn
 
 from launchdarkly_ai_server import shutdown
 from launchdarkly_ai_server.evaluations import (
@@ -50,8 +51,24 @@ def _stdout_isatty() -> bool:
     return sys.stdout.isatty()
 
 
+class _QuietParser(argparse.ArgumentParser):
+    """Never echoes argv values: a mistyped ``--api-key sekret`` must not reach stderr."""
+
+    def error(self, message: str) -> NoReturn:
+        if message.startswith("unrecognized arguments"):
+            text = (
+                "Unrecognized option. Bedrock keys are read from the environment "
+                "(AWS_BEARER_TOKEN_BEDROCK) or an AWS profile, never from the "
+                "command line."
+            )
+        else:
+            text = "Invalid arguments. Run ld-ai cost-optimize --help for usage."
+        print(text, file=sys.stderr)
+        raise SystemExit(2)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="ld-ai")
+    parser = _QuietParser(prog="ld-ai", allow_abbrev=False)
     sub = parser.add_subparsers(dest="command", required=True)
     cmd = sub.add_parser(
         "cost-optimize",
@@ -161,12 +178,37 @@ async def _run(args: argparse.Namespace) -> CostOptimizationResult:
         await shutdown()
 
 
+def _fail_line(exc: BaseException) -> str:
+    first = (str(exc).strip().splitlines() or [""])[0][:300]
+    return f"Cost optimization failed: {type(exc).__name__}: {first}"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    try:
+        return _main(args)
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        try:
+            asyncio.run(shutdown())  # idempotent; covers an interrupt before _run
+        except BaseException:
+            pass
+        return 130
+    except Exception as exc:
+        print(_fail_line(exc), file=sys.stderr)
+        return 2
+
+
+def _main(args: argparse.Namespace) -> int:
     if args.aws_profile:
         os.environ["AWS_PROFILE"] = args.aws_profile
-    if args.region:
+    if args.region and args.region != os.environ.get("AWS_REGION"):
         os.environ["AWS_REGION"] = args.region
+    if not args.region:
+        args.region = os.environ.get("AWS_REGION")
+    if not args.region:
+        print("No AWS region: set AWS_REGION or pass --region.", file=sys.stderr)
+        return 2
     error = _ensure_credential()
     if error:
         print(error, file=sys.stderr)
@@ -191,6 +233,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 webbrowser.open(result.url)
             except Exception:
                 pass
+    else:
+        print(f"No comparison page: {result.stopped_early or 'no runs completed'}")
     return exit_code(result)
 
 
