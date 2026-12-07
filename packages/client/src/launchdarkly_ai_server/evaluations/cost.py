@@ -9,6 +9,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib import resources
 
+from launchdarkly_ai_server.evaluations.api import EvaluationsError
+
 
 @dataclass(frozen=True)
 class PricedModel:
@@ -115,8 +117,20 @@ def inference_profile_prefix(aws_region: str | None) -> str | None:
     return None
 
 
-def evaluation_key_for(config_key: str, variation_key: str) -> str:
-    def clean(value: str) -> str:
-        return re.sub(r"[^a-z0-9._-]+", "-", value.lower()).strip("-._")
+_MAX_KEY_LENGTH = 128
+_SUFFIX = ".cost"
 
-    return f"{clean(config_key)}.{clean(variation_key)}.cost"
+
+def evaluation_key_for(config_key: str, variation_key: str) -> str:
+    def clean(name: str, value: str) -> str:
+        cleaned = re.sub(r"[^a-z0-9._-]+", "-", value.lower()).strip("-._")
+        if not cleaned:
+            raise EvaluationsError(
+                f"cannot build an evaluation key: {name} {value!r} has no "
+                "letters or digits"
+            )
+        return cleaned
+
+    base = f"{clean('config_key', config_key)}.{clean('variation_key', variation_key)}"
+    base = base[: _MAX_KEY_LENGTH - len(_SUFFIX)].rstrip("-._")
+    return f"{base}{_SUFFIX}"

@@ -4,6 +4,7 @@ import re
 
 import pytest
 
+from launchdarkly_ai_server.evaluations.api import EvaluationsError
 from launchdarkly_ai_server.evaluations.cost import (
     CostCandidate,
     PricedModel,
@@ -121,20 +122,16 @@ def test_baseline_not_on_list_still_gets_candidates() -> None:
 
 
 def test_tie_goes_to_cheaper_model() -> None:
-    # Two models sit at equal log distance from the third target.
-    baseline = _model("B.base", 100.0, 100.0)
-    cheapest = _model("B.cheapest", 1.0, 1.0)
-    targets = [100.0 * (0.01 ** (k / 5)) for k in range(1, 6)]
-    t3 = targets[2]
-    high = _model("B.high", t3 * 1.25, t3 * 1.25)
-    low = _model("B.low", t3 / 1.25, t3 / 1.25)
-    others = [_model(f"B.o{k}", t, t) for k, t in enumerate(targets) if k != 2]
-    models = [baseline, cheapest, high, low, *others]
-    approved = [m.key for m in models]
-    result = select_cost_candidates(baseline, models, approved, 1, 0)
-    keys = _keys(result)
-    assert "B.low" in keys
-    assert "B.high" not in keys
+    # limit=2, baseline 4, cheapest 0.25: targets are exactly 1.0 and 0.25.
+    # 2.0 and 0.5 are at exactly equal log distance from 1.0, so only the
+    # price tie-break decides.
+    base = _model("T.base", 4.0, 0.0)
+    two = _model("T.two", 2.0, 0.0)
+    half = _model("T.half", 0.5, 0.0)
+    cheapest = _model("T.cheapest", 0.25, 0.0)
+    pool = [base, two, half, cheapest]
+    result = select_cost_candidates(base, pool, [m.key for m in pool], 1, 0, limit=2)
+    assert _keys(result) == ["T.half", "T.cheapest"]
 
 
 @pytest.mark.parametrize(
@@ -157,3 +154,30 @@ def test_evaluation_key_for_sanitizes() -> None:
     key = evaluation_key_for("Support Bot", "v2/beta")
     assert key == "support-bot.v2-beta.cost"
     assert re.match(r"^[a-z0-9][a-z0-9._-]*$", key)
+
+
+def test_evaluation_key_for_caps_length() -> None:
+    key = evaluation_key_for("c" * 200, "v" * 200)
+    assert len(key) <= 128
+    assert key.endswith(".cost")
+    assert re.match(r"^[a-z0-9][a-z0-9._-]*$", key)
+
+
+def test_evaluation_key_for_cap_strips_trailing_separators() -> None:
+    key = evaluation_key_for("c" * 126, "v")
+    assert key == "c" * 123 + ".cost"
+
+
+@pytest.mark.parametrize(
+    ("config_key", "variation_key", "bad"),
+    [
+        ("", "v1", "config_key"),
+        ("!!!", "v1", "config_key"),
+        ("c", "//", "variation_key"),
+    ],
+)
+def test_evaluation_key_for_rejects_empty_after_sanitizing(
+    config_key: str, variation_key: str, bad: str
+) -> None:
+    with pytest.raises(EvaluationsError, match=bad):
+        evaluation_key_for(config_key, variation_key)
