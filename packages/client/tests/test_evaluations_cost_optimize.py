@@ -741,20 +741,41 @@ def called_expected_tools(
 TOOL_SCORER = Scorer(name="called-expected-tools", fn=called_expected_tools)
 
 
-def _create_agent_config(project: str, key: str) -> None:
+def _create_agent_config(
+    project: str,
+    key: str,
+    *,
+    judge_key: str | None = None,
+    tool_key: str | None = None,
+) -> None:
     _rest(
         "POST",
         f"/api/v2/projects/{project}/ai-configs",
         {"key": key, "name": key, "mode": "agent"},
     )
+    variation: dict[str, Any] = {
+        "key": "base",
+        "name": "base",
+        "modelConfigKey": HAIKU_KEY,
+        "instructions": "You are a weather assistant. Use the tools for live data.",
+    }
+    if judge_key is not None:
+        variation["judgeConfiguration"] = {
+            "judges": [{"judgeConfigKey": judge_key, "samplingRate": 1}]
+        }
+    if tool_key is not None:
+        variation["tools"] = [{"key": tool_key, "version": 1}]
+    _rest("POST", f"/api/v2/projects/{project}/ai-configs/{key}/variations", variation)
+
+
+def _create_library_tool(project: str, key: str) -> None:
     _rest(
         "POST",
-        f"/api/v2/projects/{project}/ai-configs/{key}/variations",
+        f"/api/v2/projects/{project}/ai-tools",
         {
-            "key": "base",
-            "name": "base",
-            "modelConfigKey": HAIKU_KEY,
-            "instructions": "You are a weather assistant. Use the tools for live data.",
+            "key": key,
+            "description": "Current weather in a city.",
+            "schema": {"type": "object", "properties": {"city": {"type": "string"}}},
         },
     )
 
@@ -764,6 +785,9 @@ class AgentStack:
     project: str
     config_key: str
     dataset_key: str
+    judge_key: str
+    judged_config_key: str
+    tool_config_key: str
     evals: EvaluationsModule
 
 
@@ -775,9 +799,25 @@ def agent_stack() -> Iterator[AgentStack]:
     suffix = secrets.token_hex(3)
     config_key = f"cost-agent-cfg-{suffix}"
     dataset_key = f"cost-agent-ds-{suffix}"
+    judge_key = f"cost-agent-judge-{suffix}"
+    judged_config_key = f"cost-agent-judged-{suffix}"
+    tool_key = f"cost_agent_tool_{suffix}"
+    tool_config_key = f"cost-agent-tooled-{suffix}"
     _create_agent_config(project, config_key)
+    _create_judge(project, judge_key, HAIKU_KEY)
+    _create_agent_config(project, judged_config_key, judge_key=judge_key)
+    _create_library_tool(project, tool_key)
+    _create_agent_config(project, tool_config_key, tool_key=tool_key)
     _create_dataset(project, dataset_key, AGENT_ROWS)
-    yield AgentStack(project, config_key, dataset_key, init_evaluations())
+    yield AgentStack(
+        project,
+        config_key,
+        dataset_key,
+        judge_key,
+        judged_config_key,
+        tool_config_key,
+        init_evaluations(),
+    )
 
 
 @pytest.fixture(scope="module")
@@ -868,6 +908,64 @@ def test_agent_mode_without_an_agent_handler_fails_preflight(
             )
         )
     assert messages_only.smoked == [] and messages_only.generated_by == []
+    assert (
+        agent_stack.evals._runner._get_offline_evaluation(
+            agent_stack.project, evaluation_key
+        )
+        is None
+    )
+
+
+@live
+@pytest.mark.parametrize("judges_from", ["criteria", "variation"])
+def test_agent_mode_judges_need_a_messages_handler_before_the_smoke_call(
+    agent_stack: AgentStack, judges_from: str
+) -> None:
+    stand_in = AgentStandIn()
+    evaluation_key = f"cost-agent-nojudgehandler-{secrets.token_hex(3)}"
+    if judges_from == "criteria":
+        config_key = agent_stack.config_key
+        criteria: list[Any] | None = [TOOL_SCORER, Judge(key=agent_stack.judge_key)]
+    else:
+        config_key = agent_stack.judged_config_key
+        criteria = None
+    with pytest.raises(CostOptimizationError, match=r"\('Bedrock', 'messages'\)"):
+        asyncio.run(
+            agent_stack.evals.optimize_cost(
+                ai_config=AIConfig(config_key, "base"),
+                dataset=agent_stack.dataset_key,
+                handlers=[stand_in.handler],
+                tools=_weather_tools(),
+                criteria=criteria,
+                key=evaluation_key,
+            )
+        )
+    assert stand_in.smoke_configs == [] and stand_in.generated_by == []
+    assert (
+        agent_stack.evals._runner._get_offline_evaluation(
+            agent_stack.project, evaluation_key
+        )
+        is None
+    )
+
+
+@live
+def test_variation_tools_without_tools_fail_before_the_smoke_call(
+    agent_stack: AgentStack,
+) -> None:
+    stand_in = AgentStandIn()
+    evaluation_key = f"cost-agent-notoolimpl-{secrets.token_hex(3)}"
+    with pytest.raises(CostOptimizationError, match="Pass tools="):
+        asyncio.run(
+            agent_stack.evals.optimize_cost(
+                ai_config=AIConfig(agent_stack.tool_config_key, "base"),
+                dataset=agent_stack.dataset_key,
+                handlers=[stand_in.handler],
+                criteria=[TOOL_SCORER],
+                key=evaluation_key,
+            )
+        )
+    assert stand_in.smoke_configs == [] and stand_in.generated_by == []
     assert (
         agent_stack.evals._runner._get_offline_evaluation(
             agent_stack.project, evaluation_key

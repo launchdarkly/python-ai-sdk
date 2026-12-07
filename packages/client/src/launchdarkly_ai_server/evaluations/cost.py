@@ -652,19 +652,36 @@ async def run_cost_optimization(
     dataset_ref = await asyncio.to_thread(runner._fetch_dataset, project, dataset)
     if not dataset_ref.id:
         raise CostOptimizationError(f"Dataset {dataset!r} has no id in LaunchDarkly")
+    variation = AIConfigVariation.from_api(latest, model_config)
+    if tools is None and variation.tool_versions:
+        raise CostOptimizationError(
+            f"AI Config variation {ai_config.key!r}/{ai_config.variation!r} uses "
+            "tools with no implementation: "
+            + ", ".join(repr(name) for name in variation.tool_versions)
+            + ". Pass tools= with an EvalTool for each."
+        )
     # The judges that run: those in criteria when given, else the variation's.
     judge_keys = (
         [c.key for c in run_criteria if isinstance(c, Judge)]
         if run_criteria is not None
-        else AIConfigVariation.from_api(latest, model_config).judge_keys
+        else variation.judge_keys
     )
-    await _check_judges(module, project, judge_keys)
     handler = select_eval_handler(pool, BEDROCK, handler_mode)
     if handler is None:
         raise CostOptimizationError(
             f"No handler provides for ({BEDROCK!r}, {handler_mode!r}). The "
             f"handlers provide for: {describe_handlers(pool)}."
         )
+    # Judges run in messages mode, so an agent-mode sweep that runs judges
+    # needs a messages handler too. Checked here, before any billed call.
+    if judge_keys and select_eval_handler(pool, BEDROCK, "messages") is None:
+        raise CostOptimizationError(
+            f"No handler provides for ({BEDROCK!r}, 'messages'), which the "
+            "judges "
+            + ", ".join(repr(key) for key in judge_keys)
+            + f" need. The handlers provide for: {describe_handlers(pool)}."
+        )
+    await _check_judges(module, project, judge_keys)
     with_tool = bool(tools)
 
     async def smoke(model: PricedModel) -> str | None:

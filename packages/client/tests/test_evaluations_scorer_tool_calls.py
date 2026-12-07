@@ -134,8 +134,20 @@ def _three(row: Any, output: Any, tool_calls: Any) -> float:
     return 1.0
 
 
-def _three_with_default(row: Any, output: Any, tool_calls: Any = None) -> float:
+def _three_with_default(row: Any, output: Any, threshold: float = 0.5) -> float:
     return 1.0
+
+
+def _tool_calls_with_default(row: Any, output: Any, tool_calls: Any = None) -> float:
+    return 1.0
+
+
+class _Scorers:
+    def two(self, row: Any, output: Any) -> float:
+        return 1.0
+
+    def three(self, row: Any, output: Any, tool_calls: Any) -> float:
+        return 1.0
 
 
 class _CallableThree:
@@ -148,8 +160,11 @@ class _CallableThree:
     [
         (_two, False),
         (_three, True),
-        (_three_with_default, True),
+        (_three_with_default, False),
+        (_tool_calls_with_default, True),
         (_CallableThree(), True),
+        (_Scorers().two, False),
+        (_Scorers().three, True),
         (functools.partial(_three, "row"), False),
         (lambda *args: 1.0, False),
         (lambda row, output, *rest: 1.0, False),
@@ -159,8 +174,11 @@ class _CallableThree:
     ids=[
         "two",
         "three",
-        "three-with-default",
+        "third-with-default",
+        "tool-calls-with-default",
         "callable-object",
+        "bound-method-two",
+        "bound-method-three",
         "partial-leaves-two",
         "varargs",
         "two-plus-varargs",

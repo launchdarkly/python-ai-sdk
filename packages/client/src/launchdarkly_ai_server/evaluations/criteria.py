@@ -76,8 +76,8 @@ class Scorer:
     ``fn`` may be sync or async and receives ``(row, output)``, where ``row``
     is the :class:`~launchdarkly_ai_server.evaluations.types.DatasetRow` the
     output was generated from and ``output`` is the generated output. A
-    ``fn`` that declares a third positional parameter also receives
-    ``tool_calls``: a new list of the
+    ``fn`` whose third positional parameter has no default, or is named
+    ``tool_calls``, also receives ``tool_calls``: a new list of the
     :class:`~launchdarkly_ai_server.trajectory.ToolInvocation` the row made,
     in the order they started, with each ``result`` or ``error`` rendered as
     text (a tool that raised has ``error`` set and ``result`` ``None``). Up
@@ -134,10 +134,11 @@ type Criterion = Judge | Scorer
 
 
 def accepts_tool_calls(fn: Callable[..., Any]) -> bool:
-    """Whether a scorer ``fn`` declares a third positional parameter.
+    """Whether a scorer ``fn`` takes ``tool_calls`` as its third positional parameter.
 
-    Only a named parameter counts: a ``*args`` scorer keeps receiving
-    ``(row, output)``, as it always has.
+    The third parameter counts when it has no default or is named
+    ``tool_calls``, so ``def fn(row, output, threshold=0.5)`` and a ``*args``
+    scorer keep receiving ``(row, output)``, as they always have.
     """
     try:
         parameters = inspect.signature(fn).parameters.values()
@@ -149,7 +150,10 @@ def accepts_tool_calls(fn: Callable[..., Any]) -> bool:
         if parameter.kind
         in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     ]
-    return len(positional) >= 3
+    if len(positional) < 3:
+        return False
+    third = positional[2]
+    return third.default is inspect.Parameter.empty or third.name == "tool_calls"
 
 
 def _validate_thresholds(
