@@ -25,7 +25,6 @@ _TABLE: list[tuple[str, float, float]] = [
     ("Bedrock.anthropic.claude-sonnet-5", 2.00, 10.00),
     ("Bedrock.ai21.jamba-1-5-large-v1:0", 2.00, 8.00),
     ("Bedrock.amazon.nova-2-pro-v1:0", 1.25, 10.00),
-    ("Bedrock.meta.llama3-1-405b-instruct-v1:0", 2.40, 2.40),
     ("Bedrock.anthropic.claude-haiku-4-5-20251001-v1:0", 1.00, 5.00),
     ("Bedrock.amazon.nova-pro-v1:0", 0.80, 3.20),
     ("Bedrock.amazon.nova-2-lite-v1:0", 0.30, 2.50),
@@ -62,7 +61,7 @@ def _keys(candidates: list[CostCandidate]) -> list[str]:
 
 def test_approved_list_matches_spec_order() -> None:
     assert _APPROVED == [key for key, _, _ in _TABLE]
-    assert len(_APPROVED) == 21
+    assert len(_APPROVED) == 20
     assert not any("pixtral" in key.lower() for key in _APPROVED)
 
 
@@ -75,14 +74,14 @@ def test_spec_example_picks_five_log_spaced_models() -> None:
     baseline = _MODELS["Bedrock.anthropic.claude-sonnet-4-6"]
     result = select_cost_candidates(baseline, _PRICED, _APPROVED, 3, 1)
     assert _keys(result) == [
-        "Bedrock.meta.llama3-1-405b-instruct-v1:0",
+        "Bedrock.anthropic.claude-haiku-4-5-20251001-v1:0",
         "Bedrock.amazon.nova-2-lite-v1:0",
         "Bedrock.ai21.jamba-1-5-mini-v1:0",
         "Bedrock.meta.llama3-2-3b-instruct-v1:0",
         "Bedrock.amazon.nova-micro-v1:0",
     ]
     assert result[0].price_per_row == pytest.approx(
-        price_per_row(_MODELS["Bedrock.meta.llama3-1-405b-instruct-v1:0"], 3, 1)
+        price_per_row(_MODELS["Bedrock.anthropic.claude-haiku-4-5-20251001-v1:0"], 3, 1)
     )
 
 
