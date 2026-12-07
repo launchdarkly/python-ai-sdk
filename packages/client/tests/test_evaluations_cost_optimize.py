@@ -31,7 +31,6 @@ from launchdarkly_ai_server.evaluations.api import (
 from launchdarkly_ai_server.evaluations.cost import (
     CostCandidate,
     PricedModel,
-    _await_generation_tokens,
     _is_acceptable,
     _is_daily_limit_error,
     _recommend,
@@ -281,9 +280,11 @@ def test_sweep_runs_baseline_and_candidates_under_one_key(
     assert all(run_ids) and len(set(run_ids)) == 3
     assert result.evaluation_key == f"{stack.config_key}.base.cost"
 
-    evaluation_id = stack.evals._runner._evaluation_id_for_key(
+    evaluation = stack.evals._runner._get_offline_evaluation(
         stack.project, result.evaluation_key
     )
+    assert evaluation is not None
+    evaluation_id = str(evaluation["id"])
     listed = {run["id"]: run for run in _list_runs(stack, evaluation_id)}
     assert set(run_ids) <= set(listed)
     expected_models = [HAIKU_ID, LITE_ID, MICRO_ID]
@@ -616,22 +617,3 @@ async def test_smoke_fallback_gives_up_when_no_model_works() -> None:
     assert picked is None
     assert set(reasons) == {"Bedrock.a", "Bedrock.b"}
     assert spare == []
-
-
-async def test_await_generation_tokens_waits_for_late_token_stats() -> None:
-    # The run's row counts can be terminal before its token stats are ingested.
-    reads = iter([(0, 0), (0, 0), (600, 300), (999, 999)])
-    calls: list[int] = []
-
-    def read() -> tuple[int, int]:
-        calls.append(1)
-        return next(reads)
-
-    tokens = await _await_generation_tokens(read, timeout=5.0, interval=0.0)
-    assert tokens == (600, 300)
-    assert len(calls) == 3
-
-
-async def test_await_generation_tokens_gives_up_with_zero() -> None:
-    tokens = await _await_generation_tokens(lambda: (0, 0), timeout=0.05, interval=0.01)
-    assert tokens == (0, 0)

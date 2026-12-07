@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import json
 import logging
 import math
 import os
 import re
-import time
 import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -46,9 +44,6 @@ DAILY_TOKEN_LIMIT = "daily_token_limit"
 _DAILY_LIMIT_PHRASE = "daily token limit"
 _PASS_RATE_EPSILON = 1e-9
 _MAX_REASON_LENGTH = 300
-# A run's row counts can be terminal before its token stats are ingested.
-TOKENS_POLL_TIMEOUT_SECONDS = 90.0
-TOKENS_POLL_INTERVAL_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -309,22 +304,6 @@ def _recommend(
     return min(eligible, key=lambda candidate: candidate.cost_usd or math.inf)
 
 
-async def _await_generation_tokens(
-    read: Callable[[], tuple[int, int]], *, timeout: float, interval: float
-) -> tuple[int, int]:
-    """Poll *read* until the run reports generation tokens or *timeout* passes.
-
-    Returns the last reading, which is ``(0, 0)`` when none ever arrived.
-    """
-    deadline = time.monotonic() + timeout
-    while True:
-        tokens = await asyncio.to_thread(read)
-        remaining = deadline - time.monotonic()
-        if sum(tokens) > 0 or remaining <= 0:
-            return tokens
-        await asyncio.sleep(min(interval, remaining))
-
-
 def _is_daily_limit_error(error: BaseException) -> bool:
     return (
         isinstance(error, LDApiError)
@@ -472,6 +451,12 @@ def _failed_result(model: PricedModel, error: str) -> ModelCostResult:
     )
 
 
+def _generation_tokens(run: EvalRunResult) -> tuple[int, int]:
+    """The run's generation (input, output) tokens, as its handlers reported them."""
+    usage = run.generation_usage
+    return (usage.input_tokens, usage.output_tokens) if usage else (0, 0)
+
+
 def _pass_rate(run: EvalRunResult) -> float | None:
     total = run.summary.total_rows
     return run.summary.passed_rows / total if total > 0 else None
@@ -601,19 +586,10 @@ async def run_cost_optimization(
         raise CostOptimizationError(
             f"The baseline run on {baseline_model.model_id!r} failed: {error}"
         ) from error
-    evaluation_id = await asyncio.to_thread(
-        runner._evaluation_id_for_key, project, evaluation_key
-    )
     dataset_ref = await asyncio.to_thread(runner._fetch_dataset, project, dataset)
     baseline_pass_rate = _pass_rate(baseline_run)
     total_rows = baseline_run.summary.total_rows
-    base_in, base_out = await _await_generation_tokens(
-        lambda: runner._run_generation_tokens(
-            project, evaluation_id, baseline_run.run_id
-        ),
-        timeout=TOKENS_POLL_TIMEOUT_SECONDS,
-        interval=TOKENS_POLL_INTERVAL_SECONDS,
-    )
+    base_in, base_out = _generation_tokens(baseline_run)
     if baseline_pass_rate is None or base_in + base_out == 0:
         raise CostOptimizationError(
             f"The baseline run {baseline_run.run_id} reported no rows or no "
@@ -705,19 +681,13 @@ async def run_cost_optimization(
                 handlers=pool,
                 concurrency=concurrency,
             )
-            tokens = await _await_generation_tokens(
-                functools.partial(
-                    runner._run_generation_tokens, project, evaluation_id, run.run_id
-                ),
-                timeout=TOKENS_POLL_TIMEOUT_SECONDS,
-                interval=TOKENS_POLL_INTERVAL_SECONDS,
-            )
         except Exception as error:
             results.append(_failed_result(model, f"{type(error).__name__}: {error}"))
             if _is_daily_limit_error(error):
                 stopped_early = DAILY_TOKEN_LIMIT
                 break
             continue
+        tokens = _generation_tokens(run)
         if sum(tokens) == 0:
             # Zero tokens would price at zero and win the recommendation.
             results.append(

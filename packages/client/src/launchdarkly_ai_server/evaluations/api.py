@@ -109,10 +109,7 @@ class LDApiClient:
         self._random_value = random_value
 
     def url_for(self, path: str, params: dict[str, Any] | None = None) -> str:
-        """Build a URL. A path starting ``internal/`` skips the ``api/v2`` prefix."""
-        path = path.lstrip("/")
-        root = "" if path.startswith("internal/") else "api/v2/"
-        url = f"{self.base_uri}/{root}{path}"
+        url = f"{self.base_uri}/api/v2/{path.lstrip('/')}"
         if params:
             query = {k: str(v) for k, v in params.items() if v is not None}
             if query:

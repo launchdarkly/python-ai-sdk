@@ -410,6 +410,10 @@ class EvalRunResult:
 
     ``passed`` follows ``verdict`` when there is one. Without one, ``passed``
     is True only when no row failed, errored, or is still pending.
+
+    ``generation_usage`` is the sum of the usage the generation handler
+    reported for each row this call generated. Judge and scorer usage is not
+    included. It is ``None`` when no row reported usage.
     """
 
     passed: bool
@@ -417,3 +421,4 @@ class EvalRunResult:
     run_id: str
     summary: RunSummary
     verdict: EvalVerdict | None = None
+    generation_usage: Usage | None = None

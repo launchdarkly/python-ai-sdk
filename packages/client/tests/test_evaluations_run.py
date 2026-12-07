@@ -32,6 +32,7 @@ from launchdarkly_ai_server.evaluations.types import (
     DatasetRef,
     EvaluationRef,
     EvaluationRunRef,
+    Usage,
 )
 
 
@@ -6611,3 +6612,118 @@ async def test_run_does_not_raise_when_the_verdict_read_fails(
     assert any(
         "Could not read the verdict" in record.getMessage() for record in caplog.records
     )
+
+
+def _usage_run_transport(rows: int) -> SequencedTransport:
+    return SequencedTransport(
+        [
+            response(200, {"id": "dataset-id", "name": "golden"}),
+            response(
+                200,
+                dataset_page(
+                    [
+                        {"rowIndex": index, "input": f"Question {index}"}
+                        for index in range(rows)
+                    ],
+                    total=rows,
+                ),
+            ),
+            response(404, {"message": "Evaluation not found"}),
+            response(201, {"id": "evaluation-id", "name": "support-qa", "version": 3}),
+            response(
+                201,
+                {"id": "run-id", "evaluationId": "evaluation-id", "state": "PENDING"},
+            ),
+            response(
+                200,
+                {"statusCounts": {"total": rows, "passed": rows, "pending": 0}},
+            ),
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_generation_usage_sums_rows_and_excludes_judge_usage(
+    monkeypatch: pytest.MonkeyPatch,
+    stub_sdk_client: MagicMock,
+) -> None:
+    async def fake_extract_variation(
+        key: str, context: dict[str, Any]
+    ) -> dict[str, Any]:
+        return {
+            "config": {
+                "provider": {"name": "OpenAI"},
+                "model": {"name": "gpt-4o"},
+                "messages": [{"role": "system", "content": "Judge it"}],
+            },
+            "meta": {"variationKey": "default", "version": 1},
+        }
+
+    monkeypatch.setattr(
+        "launchdarkly_ai_server.evaluations.runner.extract_variation",
+        fake_extract_variation,
+    )
+    evals = init_evaluations(
+        project_key="proj",
+        api_key="token",
+        sdk_key="sdk-key",
+        transport=_usage_run_transport(2),
+    )
+    sizes = {"Question 0": (10, 4), "Question 1": (7, 3)}
+
+    async def handler(
+        config: dict[str, Any],
+        user_input: str | None,
+        tool_handlers: dict[str, Callable[..., Any]],
+        variables: dict[str, Any],
+    ) -> dict[str, Any]:
+        if "Judge" in prompt_text(config):
+            return {
+                "output": '{"score": 1, "reasoning": "ok"}',
+                "usage": {"input_tokens": 640, "output_tokens": 48},
+            }
+        tokens_in, tokens_out = sizes[str(user_input)]
+        return {
+            "output": "generated",
+            "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out},
+        }
+
+    result = await evals.run(
+        key="support-qa",
+        dataset="golden",
+        handler=tagged(handler),
+        generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+        criteria=[Judge(key="$ld:ai:judge:accuracy")],
+    )
+
+    assert result.generation_usage == Usage(input_tokens=17, output_tokens=7)
+
+
+@pytest.mark.asyncio
+async def test_run_generation_usage_is_none_when_no_row_reports_usage(
+    stub_sdk_client: MagicMock,
+) -> None:
+    evals = init_evaluations(
+        project_key="proj",
+        api_key="token",
+        sdk_key="sdk-key",
+        transport=_usage_run_transport(1),
+    )
+
+    async def handler(
+        config: dict[str, Any],
+        user_input: str | None,
+        tool_handlers: dict[str, Callable[..., Any]],
+        variables: dict[str, Any],
+    ) -> dict[str, Any]:
+        return {"output": "generated"}
+
+    result = await evals.run(
+        key="support-qa",
+        dataset="golden",
+        handler=tagged(handler),
+        generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+        criteria=[],
+    )
+
+    assert result.generation_usage is None

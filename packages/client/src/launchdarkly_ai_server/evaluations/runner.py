@@ -88,6 +88,7 @@ from .types import (
     GenerationConfig,
     ResolvedJudge,
     RunSummary,
+    Usage,
     parse_verdict,
 )
 
@@ -445,38 +446,24 @@ class EvaluationsRunner:
             raise
         return data.get("costOptimization") is True
 
-    def _evaluation_id_for_key(self, project_key: str, key: str) -> str:
-        evaluation = self._get_offline_evaluation(project_key, key)
-        if evaluation is None:
-            raise EvaluationsError(
-                f"LaunchDarkly offline evaluation {key!r} was not found in "
-                f"project {project_key!r}"
-            )
-        return require_string(evaluation, "id", description="offline evaluation")
+    @staticmethod
+    def _sum_generation_usage(results: Sequence[Mapping[str, Any]]) -> Usage | None:
+        """Sum the usage the generation handler reported across *results*.
 
-    def _run_generation_tokens(
-        self, project_key: str, evaluation_id: str, run_id: str
-    ) -> tuple[int, int]:
-        """Return the run's total generation (input, output) tokens.
-
-        Read from the internal summary route: the public ``/api/v2`` summary
-        reports row counts only.
+        Returns ``None`` when no row reported usage. Judge and scorer usage
+        never passes through here: it belongs to the criterion results.
         """
-        summary = require_mapping(
-            self._api.get(
-                f"internal/projects/{segment(project_key)}/evaluations/"
-                f"{segment(evaluation_id)}/runs/{segment(run_id)}/summary"
-            ),
-            description="evaluation run summary",
-        )
-        tokens = summary.get("generationTokens")
-
-        def total(direction: str) -> int:
-            side = tokens.get(direction) if isinstance(tokens, Mapping) else None
-            value = side.get("total") if isinstance(side, Mapping) else None
-            return int(value) if isinstance(value, int | float) else 0
-
-        return total("input"), total("output")
+        total_input = total_output = 0
+        reported = False
+        for result in results:
+            usage = result.get("usage")
+            if not isinstance(usage, Mapping):
+                continue
+            normalized = parse_usage(dict(usage))
+            total_input += int(normalized["input"])
+            total_output += int(normalized["output"])
+            reported = True
+        return Usage(total_input, total_output) if reported else None
 
     async def _resolve_judges(
         self,
