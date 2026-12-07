@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from importlib import resources
+from typing import Any
 
 from launchdarkly_ai_server.evaluations.api import EvaluationsError
 
@@ -25,6 +26,31 @@ class PricedModel:
 class CostCandidate:
     model: PricedModel
     price_per_row: float
+
+
+def priced_model_from_api(data: Mapping[str, Any]) -> PricedModel | None:
+    """Build a ``PricedModel`` from a model-config payload.
+
+    Returns ``None`` when the identity is missing or either per-token price is
+    missing or not a positive number.
+    """
+    key, model_id, provider = data.get("key"), data.get("id"), data.get("provider")
+    if not (
+        isinstance(key, str) and isinstance(model_id, str) and isinstance(provider, str)
+    ):
+        return None
+    prices: list[float] = []
+    for field in ("costPerInputToken", "costPerOutputToken"):
+        value = data.get(field)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            return None
+        prices.append(float(value))
+    return PricedModel(key, model_id, provider, prices[0], prices[1])
 
 
 def approved_bedrock_models() -> list[str]:

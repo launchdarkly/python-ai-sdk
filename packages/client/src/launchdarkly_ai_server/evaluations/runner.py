@@ -418,6 +418,61 @@ class EvaluationsRunner:
                 ) from error
             raise
 
+    def _list_model_configs(self, project_key: str) -> list[Mapping[str, Any]]:
+        """List every model config visible in the project, with prices."""
+        data = self._api.get(
+            f"projects/{segment(project_key)}/ai-configs/model-configs",
+            params={"restricted": "false"},
+        )
+        if not isinstance(data, list):
+            raise EvaluationsError(
+                "LaunchDarkly returned an invalid model config list response"
+            )
+        return [item for item in data if isinstance(item, Mapping)]
+
+    def _cost_optimization_enabled(self, project_key: str) -> bool:
+        path = f"projects/{segment(project_key)}/offline-evaluations/features"
+        try:
+            data = require_mapping(
+                self._api.get(path), description="offline evaluation features"
+            )
+        except LDApiError as error:
+            if error.status == 404:
+                raise EvaluationsError(
+                    "This LaunchDarkly instance does not support cost optimization yet"
+                ) from error
+            raise
+        return data.get("costOptimization") is True
+
+    def _evaluation_id_for_key(self, project_key: str, key: str) -> str:
+        evaluation = self._get_offline_evaluation(project_key, key)
+        if evaluation is None:
+            raise EvaluationsError(
+                f"LaunchDarkly offline evaluation {key!r} was not found in "
+                f"project {project_key!r}"
+            )
+        return require_string(evaluation, "id", description="offline evaluation")
+
+    def _run_generation_tokens(
+        self, project_key: str, evaluation_id: str, run_id: str
+    ) -> tuple[int, int]:
+        """Return the run's total generation (input, output) tokens."""
+        summary = require_mapping(
+            self._api.get(
+                f"projects/{segment(project_key)}/evaluations/"
+                f"{segment(evaluation_id)}/runs/{segment(run_id)}/summary"
+            ),
+            description="evaluation run summary",
+        )
+        tokens = summary.get("generationTokens")
+
+        def total(direction: str) -> int:
+            side = tokens.get(direction) if isinstance(tokens, Mapping) else None
+            value = side.get("total") if isinstance(side, Mapping) else None
+            return int(value) if isinstance(value, int | float) else 0
+
+        return total("input"), total("output")
+
     async def _resolve_judges(
         self,
         project_key: str,
