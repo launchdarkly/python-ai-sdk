@@ -235,6 +235,26 @@ def bedrock_model_id(model_id: str, region: Any) -> str:
     return f"{prefix}.{model_id}"
 
 
+_BEDROCK_KEY_PREFIX = "Bedrock."
+_LITELLM_BEDROCK_ROUTE = "bedrock/"
+
+
+def bedrock_litellm_name(model_name: str, prefix: str | None) -> str:
+    """
+    Returns the LiteLLM Bedrock name for *model_name*, a model id or a Bedrock
+    model-config key.
+
+    Strips a leading ``Bedrock.``, applies the inference-profile *prefix*
+    through :func:`bedrock_model_id` and prepends ``bedrock/`` unless it is
+    already there. The cost optimization handlers in both LiteLLM packages use
+    it.
+    """
+    name = model_name.removeprefix(_BEDROCK_KEY_PREFIX).removeprefix(
+        _LITELLM_BEDROCK_ROUTE
+    )
+    return _LITELLM_BEDROCK_ROUTE + bedrock_model_id(name, prefix)
+
+
 def litellm_model_name(config: AiConfigRep) -> str:
     """
     Returns the LiteLLM ``model`` string for *config*, with a Bedrock

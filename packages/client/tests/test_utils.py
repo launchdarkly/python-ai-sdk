@@ -20,6 +20,7 @@ from launchdarkly_ai_server import (
     validate_max_retries,
 )
 from launchdarkly_ai_server.utils import (
+    bedrock_litellm_name,
     bedrock_model_id,
     litellm_model_name,
     make_graph_track_data,
@@ -632,6 +633,23 @@ class TestBedrockModelId:
         self, model_id: str, region: Any, expected: str
     ) -> None:
         assert bedrock_model_id(model_id, region) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "prefix", "expected"),
+    [
+        ("amazon.nova-micro-v1:0", "us", "bedrock/us.amazon.nova-micro-v1:0"),
+        (
+            "Bedrock.anthropic.claude-haiku-4-5-20251001-v1:0",
+            "us",
+            "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        ),
+        ("us.amazon.nova-micro-v1:0", "us", "bedrock/us.amazon.nova-micro-v1:0"),
+        ("bedrock/amazon.nova-micro-v1:0", None, "bedrock/amazon.nova-micro-v1:0"),
+    ],
+)
+def test_bedrock_litellm_name(name: str, prefix: str | None, expected: str) -> None:
+    assert bedrock_litellm_name(name, prefix) == expected
 
 
 class TestLitellmModelName:

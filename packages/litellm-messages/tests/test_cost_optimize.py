@@ -3,12 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
-import pytest
-
-from launchdarkly_ai_litellm_messages.cost_optimize import (
-    bedrock_litellm_name,
-    create_bedrock_cost_handler,
-)
+from launchdarkly_ai_litellm_messages.cost_optimize import create_bedrock_cost_handler
 
 
 def _response() -> Any:
@@ -34,23 +29,6 @@ def _config(name: str) -> dict[str, Any]:
         "model": {"name": name},
         "messages": [{"role": "user", "content": "hi"}],
     }
-
-
-@pytest.mark.parametrize(
-    ("name", "prefix", "expected"),
-    [
-        ("amazon.nova-micro-v1:0", "us", "bedrock/us.amazon.nova-micro-v1:0"),
-        (
-            "Bedrock.anthropic.claude-haiku-4-5-20251001-v1:0",
-            "us",
-            "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
-        ),
-        ("us.amazon.nova-micro-v1:0", "us", "bedrock/us.amazon.nova-micro-v1:0"),
-        ("bedrock/amazon.nova-micro-v1:0", None, "bedrock/amazon.nova-micro-v1:0"),
-    ],
-)
-def test_name_rewrite(name: str, prefix: str | None, expected: str) -> None:
-    assert bedrock_litellm_name(name, prefix) == expected
 
 
 async def test_handler_sends_rewritten_name_without_mutating_config() -> None:
