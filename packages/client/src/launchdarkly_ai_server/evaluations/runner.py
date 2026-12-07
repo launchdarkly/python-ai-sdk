@@ -35,6 +35,7 @@ from ..lifecycle import (
 )
 from ..trajectory import (
     TrajectoryRecorder,
+    generation_tool_calls,
     render_row_trajectory,
     row_fields,
 )
@@ -1086,6 +1087,9 @@ class EvaluationsRunner:
                     "inputTokens": normalized_usage["input"],
                     "outputTokens": normalized_usage["output"],
                 }
+            tool_calls = generation_tool_calls(result)
+            if tool_calls is not None:
+                generated["toolCalls"] = tool_calls
             content_hash = hashlib.sha256(
                 canonical_json(generated).encode()
             ).hexdigest()
@@ -1112,6 +1116,8 @@ class EvaluationsRunner:
                 payload["errorMessage"] = generated["errorMessage"]
             if "usage" in generated:
                 payload["usage"] = generated["usage"]
+            if "toolCalls" in generated:
+                payload["toolCalls"] = generated["toolCalls"]
             client.track(GENERATION_EVENT_NAME, context, payload, 1)
             logger.info(
                 "%s emittedAt=%s eventId=%s",

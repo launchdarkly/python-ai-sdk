@@ -366,17 +366,17 @@ async def test_complete_run_with_zero_failed_and_error_rows_passes(
         event["contentHash"]
         == hashlib.sha256(
             b'{"error":null,"output":"generated: Order A19","status":"COMPLETE",'
-            b'"usage":{"inputTokens":10,"outputTokens":4}}'
+            b'"toolCalls":[],"usage":{"inputTokens":10,"outputTokens":4}}'
         ).hexdigest()
     )
     assert event["emittedAt"].endswith("Z")
     assert datetime.fromisoformat(event["emittedAt"]).tzinfo is not None
     assert {"input", "expected_output", "metadata", "variables"}.isdisjoint(event)
-    # The captured tool trajectory reaches LaunchDarkly only inside the prompt a
-    # judge was shown, never as a generation wire field the backend has not
-    # specified.
+    # The row had a tool and called none. Only the calls' names and errors go
+    # on the wire; the full trajectory reaches LaunchDarkly only inside the
+    # prompt a judge was shown.
+    assert event["toolCalls"] == []
     assert {
-        "toolCalls",
         "tool_calls",
         "toolTrajectory",
         "tool_trajectory",

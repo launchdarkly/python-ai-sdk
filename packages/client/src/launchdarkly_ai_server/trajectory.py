@@ -217,6 +217,22 @@ def row_fields(recorder: TrajectoryRecorder) -> dict[str, Any]:
     }
 
 
+def generation_tool_calls(
+    row_result: Mapping[str, Any],
+) -> list[dict[str, str | None]] | None:
+    """The calls a generated-row record made, as a generation event sends them.
+
+    Name and error only, in call order: arguments and results are content,
+    which ``capture_content`` governs on the spans, and the event has no such
+    gate. ``[]`` when the row had tools and called none, so "called nothing"
+    stays distinct from "not recorded"; ``None`` when the row had no tools.
+    """
+    invocations: list[ToolInvocation] = list(row_result.get("tool_calls") or [])
+    if not invocations and not row_result.get("observable_tools"):
+        return None
+    return [{"name": call.name, "error": call.error} for call in invocations]
+
+
 def render_row_trajectory(row_result: Mapping[str, Any]) -> str:
     """Render the trajectory carried by a generated-row record."""
     return render_trajectory(
