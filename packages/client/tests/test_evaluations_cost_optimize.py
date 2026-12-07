@@ -348,6 +348,11 @@ def test_url_opens_cost_tab(
             "configKey": stack.config_key,
             "variationKey": stack.variation_key,
             "datasetId": stack.dataset_id,
+            "evaluationId": str(
+                stack.evals._runner._get_offline_evaluation(
+                    stack.project, result.evaluation_key
+                )["id"]
+            ),
         },
         quote_via=urllib.parse.quote,
     )
@@ -847,8 +852,10 @@ def _model_for(key: str) -> PricedModel:
 
 
 def test_cost_tab_url_encodes_keys() -> None:
-    url = _cost_tab_url("https://ld.example", "my proj", "a/b c", "v&1=x", "ds-id")
+    url = _cost_tab_url(
+        "https://ld.example", "my proj", "a/b c", "v&1=x", "ds-id", "ev/1"
+    )
     assert url == (
         "https://ld.example/projects/my%20proj/ai/evaluations"
-        "?view=cost&configKey=a%2Fb%20c&variationKey=v%261%3Dx&datasetId=ds-id"
+        "?view=cost&configKey=a%2Fb%20c&variationKey=v%261%3Dx&datasetId=ds-id&evaluationId=ev%2F1"
     )

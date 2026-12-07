@@ -351,6 +351,7 @@ def _cost_tab_url(
     config_key: str,
     variation_key: str,
     dataset_id: str,
+    evaluation_id: str,
 ) -> str:
     query = urllib.parse.urlencode(
         {
@@ -358,6 +359,7 @@ def _cost_tab_url(
             "configKey": config_key,
             "variationKey": variation_key,
             "datasetId": dataset_id,
+            "evaluationId": evaluation_id,
         },
         quote_via=urllib.parse.quote,
     )
@@ -752,6 +754,12 @@ async def run_cost_optimization(
         )
         results.append(result)
 
+    # SDK-created offline evaluations are not linked to the AI Config, so the
+    # Cost tab scopes the runs by evaluation id and dataset id.
+    evaluation = await asyncio.to_thread(
+        runner._get_offline_evaluation, project, evaluation_key
+    )
+    evaluation_id = str(evaluation["id"]) if evaluation else None
     return CostOptimizationResult(
         evaluation_key=evaluation_key,
         dataset=dataset,
@@ -760,11 +768,16 @@ async def run_cost_optimization(
         candidates=results,
         recommended=_recommend(baseline, results),
         stopped_early=stopped_early,
-        url=_cost_tab_url(
-            module.ui_base_uri,
-            project,
-            ai_config.key,
-            ai_config.variation,
-            dataset_ref.id,
+        url=(
+            _cost_tab_url(
+                module.ui_base_uri,
+                project,
+                ai_config.key,
+                ai_config.variation,
+                dataset_ref.id,
+                evaluation_id,
+            )
+            if evaluation_id
+            else None
         ),
     )
