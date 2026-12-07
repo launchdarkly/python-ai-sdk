@@ -22,6 +22,7 @@ from .api import (
     segment,
     urllib_transport,
 )
+from .cost import CostOptimizationResult, run_cost_optimization
 from .criteria import Criterion, Judge
 from .runner import (
     EvalHandler,
@@ -586,6 +587,61 @@ class EvaluationsModule:
             run_id=evaluation_run.id,
             summary=summary,
             verdict=verdict,
+        )
+
+    async def optimize_cost(
+        self,
+        *,
+        ai_config: AIConfig,
+        dataset: str,
+        handlers: Sequence[EvalHandler],
+        key: str | None = None,
+        max_candidates: int = 5,
+        models: Sequence[str] | None = None,
+        quality_tolerance: float = 0.02,
+        concurrency: int = 10,
+    ) -> CostOptimizationResult:
+        """
+        Run an AI Config variation on cheaper Bedrock models and recommend one.
+
+        The variation's current model is the baseline. It and up to
+        ``max_candidates`` cheaper models from the approved Bedrock list each
+        run as an offline evaluation on ``dataset`` (the key of a hosted
+        dataset) under one evaluation ``key``, which defaults to
+        ``<config>.<variation>.cost``. Candidates are chosen spread out in
+        price between the baseline and the cheapest approved model; pass
+        ``models`` (approved model config keys cheaper than the baseline) to
+        pick them yourself, in which case ``max_candidates`` is not used and
+        a model whose smoke call fails is reported, not replaced.
+
+        Only completion-mode variations on Bedrock models whose judges also run
+        on Bedrock are supported. ``handlers`` must include a handler for
+        ``("Bedrock", "messages")``; every model gets a one-request smoke call
+        before its run, and a failing candidate is replaced by the nearest
+        unused approved model.
+
+        A candidate is acceptable when its verdict is not ``"fail"`` and its
+        pass rate is within ``quality_tolerance`` of the baseline's. The
+        recommendation is the cheapest acceptable candidate that costs less
+        than the baseline, comparing generation tokens only. A run that fails
+        is reported on its result and the sweep goes on, except for a daily
+        token limit, which ends it with ``stopped_early="daily_token_limit"``.
+
+        Raises :class:`CostOptimizationNotEnabledError` when the feature is off
+        for the project and :class:`CostOptimizationError` when a preflight
+        check or the baseline run fails. No run is created before preflight
+        passes. The result's ``url`` opens the Cost tab.
+        """
+        return await run_cost_optimization(
+            self,
+            ai_config=ai_config,
+            dataset=dataset,
+            handlers=handlers,
+            key=key,
+            max_candidates=max_candidates,
+            models=models,
+            quality_tolerance=quality_tolerance,
+            concurrency=concurrency,
         )
 
     async def _poll_verdict(

@@ -23,6 +23,14 @@ class EvaluationsError(Exception):
     """Base error for the evaluations harness."""
 
 
+class CostOptimizationError(EvaluationsError):
+    """The cost optimization sweep cannot run, or cannot finish its baseline."""
+
+
+class CostOptimizationNotEnabledError(CostOptimizationError):
+    """Cost optimization is turned off for this LaunchDarkly project."""
+
+
 class LDApiError(EvaluationsError):
     """A non-2xx response from the LaunchDarkly API."""
 
@@ -101,7 +109,10 @@ class LDApiClient:
         self._random_value = random_value
 
     def url_for(self, path: str, params: dict[str, Any] | None = None) -> str:
-        url = f"{self.base_uri}/api/v2/{path.lstrip('/')}"
+        """Build a URL. A path starting ``internal/`` skips the ``api/v2`` prefix."""
+        path = path.lstrip("/")
+        root = "" if path.startswith("internal/") else "api/v2/"
+        url = f"{self.base_uri}/{root}{path}"
         if params:
             query = {k: str(v) for k, v in params.items() if v is not None}
             if query:

@@ -163,8 +163,10 @@ def test_run_generation_tokens_reads_totals() -> None:
         1200,
         340,
     )
-    assert transport.requests[0]["url"].endswith(
-        "/projects/proj/evaluations/e1/runs/r1/summary"
+    # The public /api/v2 summary has row counts only; token stats are served
+    # by the internal summary route.
+    assert transport.requests[0]["url"] == (
+        "https://app.launchdarkly.com/internal/projects/proj/evaluations/e1/runs/r1/summary"
     )
 
 

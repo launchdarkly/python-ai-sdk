@@ -1,0 +1,637 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import secrets
+import time
+import urllib.parse
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+
+from launchdarkly_ai_server import create_handler
+from launchdarkly_ai_server.evaluations import (
+    AIConfig,
+    CostOptimizationError,
+    CostOptimizationNotEnabledError,
+    CostOptimizationResult,
+    EvaluationsModule,
+    LDApiError,
+    ModelCostResult,
+    init_evaluations,
+)
+from launchdarkly_ai_server.evaluations.api import (
+    HttpResponse,
+    LDApiClient,
+    urllib_transport,
+)
+from launchdarkly_ai_server.evaluations.cost import (
+    CostCandidate,
+    PricedModel,
+    _await_generation_tokens,
+    _is_acceptable,
+    _is_daily_limit_error,
+    _recommend,
+    _smoke_with_fallback,
+    smoke_call,
+)
+
+live = pytest.mark.skipif(
+    os.environ.get("LD_COST_IT") != "1", reason="needs the local cost stack"
+)
+
+HAIKU_KEY = "Bedrock.anthropic.claude-haiku-4-5-20251001-v1:0"
+HAIKU_ID = "anthropic.claude-haiku-4-5-20251001-v1:0"
+LITE_KEY = "Bedrock.amazon.nova-lite-v1:0"
+LITE_ID = "amazon.nova-lite-v1:0"
+MICRO_KEY = "Bedrock.amazon.nova-micro-v1:0"
+MICRO_ID = "amazon.nova-micro-v1:0"
+
+# (input, output) generation tokens the stand-in reports per row, by model id.
+# Cheaper models report fewer tokens, so cost falls on both price and volume.
+# They are kept tiny: ai-evaluator enforces a daily token limit per member.
+MODEL_TOKENS = {HAIKU_ID: (20, 10), LITE_ID: (15, 6), MICRO_ID: (10, 3)}
+# The stand-in answers badly for this model, so the judge scores it 0.
+BAD_MODEL_ID = MICRO_ID
+
+
+# ---------------------------------------------------------------------------
+# The LLM stand-in: a real Bedrock call cannot run in tests and costs money.
+# ---------------------------------------------------------------------------
+
+
+class StandIn:
+    """Deterministic ``("Bedrock", "messages")`` handler that records its calls."""
+
+    def __init__(self, failing_models: frozenset[str] = frozenset()) -> None:
+        self.failing_models = failing_models
+        self.generated_by: list[str] = []
+        self.handler = create_handler(("Bedrock", "messages"), self._call)
+
+    async def _call(
+        self,
+        config: Mapping[str, Any],
+        user_input: Any = None,
+        tool_handlers: Any = None,
+        variables: Mapping[str, Any] | None = None,
+        history: Any = None,
+    ) -> dict[str, Any]:
+        model_id = str(config["model"]["name"])
+        if model_id in self.failing_models:
+            raise RuntimeError(f"AccessDeniedException: no access to {model_id}\nx")
+        if variables and "formatting_instructions" in variables:
+            score = 0 if "BAD" in str(user_input) else 1
+            return {
+                "output": json.dumps({"score": score, "reasoning": "ok"}),
+                "usage": {"input_tokens": 5, "output_tokens": 1},
+            }
+        if user_input is None:  # the smoke call
+            return {"output": "ok", "usage": {"input_tokens": 3, "output_tokens": 1}}
+        self.generated_by.append(model_id)
+        tokens_in, tokens_out = MODEL_TOKENS[model_id]
+        text = "BAD answer" if model_id == BAD_MODEL_ID else "good answer"
+        return {
+            "output": text,
+            "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out},
+        }
+
+
+# ---------------------------------------------------------------------------
+# Fixture helpers: real resources in the local stack, created over its REST API.
+# ---------------------------------------------------------------------------
+
+
+def _rest(method: str, path: str, body: Any = None) -> Any:
+    base = os.environ["LD_API_BASE_URI"].rstrip("/")
+    headers = {
+        "Authorization": os.environ["LD_API_TOKEN"],
+        "Accept": "application/json",
+    }
+    payload = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        payload = json.dumps(body).encode()
+    response = urllib_transport(method, f"{base}{path}", headers, payload, 30.0)
+    if response.status >= 300:
+        raise AssertionError(f"{method} {path} -> {response.status}: {response.body}")
+    return json.loads(response.body) if response.body else None
+
+
+def _create_judge(project: str, key: str, model_config_key: str) -> None:
+    _rest(
+        "POST",
+        f"/api/v2/projects/{project}/ai-configs",
+        {
+            "key": key,
+            "name": key,
+            "mode": "judge",
+            "isInverted": False,
+            "evaluationMetricKey": f"$ld:ai:judge:{key}",
+            "defaultVariation": {
+                "key": "v1",
+                "name": "v1",
+                "modelConfigKey": model_config_key,
+                "messages": [{"role": "system", "content": "Judge the answer."}],
+            },
+        },
+    )
+
+
+def _create_completion_config(project: str, key: str, judge_key: str) -> None:
+    _rest(
+        "POST",
+        f"/api/v2/projects/{project}/ai-configs",
+        {"key": key, "name": key, "mode": "completion"},
+    )
+    _rest(
+        "POST",
+        f"/api/v2/projects/{project}/ai-configs/{key}/variations",
+        {
+            "key": "base",
+            "name": "base",
+            "modelConfigKey": HAIKU_KEY,
+            "messages": [{"role": "system", "content": "Answer briefly."}],
+            "judgeConfiguration": {
+                "judges": [{"judgeConfigKey": judge_key, "samplingRate": 1}]
+            },
+        },
+    )
+
+
+def _create_dataset(project: str, key: str) -> str:
+    created = _rest(
+        "POST",
+        f"/internal/projects/{project}/datasets",
+        {"name": key, "key": key, "format": "jsonl", "filename": "rows.jsonl"},
+    )
+    rows = [
+        {"input": "What is 2+2?", "expected_output": "4"},
+        {"input": "Capital of France?", "expected_output": "Paris"},
+        {"input": "Color of the sky?", "expected_output": "blue"},
+    ]
+    upload = created["upload"]
+    response = urllib_transport(
+        upload["uploadMethod"],
+        upload["uploadUrl"],
+        dict(upload["uploadHeaders"]),
+        "\n".join(json.dumps(row) for row in rows).encode(),
+        30.0,
+    )
+    assert response.status < 300
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        # The dataset is not readable by key until its file has been imported.
+        try:
+            dataset = _rest("GET", f"/api/v2/projects/{project}/datasets/{key}")
+        except AssertionError:
+            dataset = {}
+        if dataset.get("status") == "ready" and dataset.get("rowCount") == len(rows):
+            return str(dataset["id"])
+        time.sleep(1)
+    raise AssertionError(f"dataset {key} never became ready")
+
+
+@dataclass
+class Stack:
+    project: str
+    config_key: str
+    variation_key: str
+    dataset_key: str
+    dataset_id: str
+    judge_key: str
+    other_judge_key: str
+    other_config_key: str
+    evals: EvaluationsModule
+
+
+@pytest.fixture(scope="module")
+def stack() -> Iterator[Stack]:
+    if os.environ.get("LD_COST_IT") != "1":
+        pytest.skip("needs the local cost stack")
+    project = os.environ["LD_PROJECT_KEY"]
+    suffix = secrets.token_hex(3)
+    judge_key = f"cost-judge-{suffix}"
+    other_judge_key = f"cost-oai-judge-{suffix}"
+    config_key = f"cost-cfg-{suffix}"
+    other_config_key = f"cost-oai-cfg-{suffix}"
+    dataset_key = f"cost-ds-{suffix}"
+    _create_judge(project, judge_key, HAIKU_KEY)
+    _create_judge(project, other_judge_key, "OpenAI.gpt-4o-mini")
+    _create_completion_config(project, config_key, judge_key)
+    _create_completion_config(project, other_config_key, other_judge_key)
+    dataset_id = _create_dataset(project, dataset_key)
+    yield Stack(
+        project=project,
+        config_key=config_key,
+        variation_key="base",
+        dataset_key=dataset_key,
+        dataset_id=dataset_id,
+        judge_key=judge_key,
+        other_judge_key=other_judge_key,
+        other_config_key=other_config_key,
+        evals=init_evaluations(),
+    )
+
+
+@pytest.fixture(scope="module")
+def sweep(stack: Stack) -> Iterator[tuple[CostOptimizationResult, StandIn]]:
+    stand_in = StandIn()
+    result = asyncio.run(
+        stack.evals.optimize_cost(
+            ai_config=AIConfig(stack.config_key, stack.variation_key),
+            dataset=stack.dataset_key,
+            handlers=[stand_in.handler],
+            models=[LITE_KEY, MICRO_KEY],
+        )
+    )
+    yield result, stand_in
+
+
+def _list_runs(stack: Stack, evaluation_id: str) -> list[dict[str, Any]]:
+    """The runs of one evaluation, as the Cost tab reads them (internal route)."""
+    page = _rest(
+        "GET",
+        f"/internal/projects/{stack.project}/evaluations/runs"
+        f"?datasetId={stack.dataset_id}&limit=100",
+    )
+    return [
+        item
+        for item in page["items"]
+        if isinstance(item, dict) and item["evaluation"]["id"] == evaluation_id
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Integration tests against the local stack
+# ---------------------------------------------------------------------------
+
+
+@live
+def test_sweep_runs_baseline_and_candidates_under_one_key(
+    stack: Stack, sweep: tuple[CostOptimizationResult, StandIn]
+) -> None:
+    result, stand_in = sweep
+    runs = [result.baseline, *result.candidates]
+    assert [run.model_config_key for run in runs] == [HAIKU_KEY, LITE_KEY, MICRO_KEY]
+    assert [run.is_baseline for run in runs] == [True, False, False]
+    run_ids = [run.run_id for run in runs]
+    assert all(run_ids) and len(set(run_ids)) == 3
+    assert result.evaluation_key == f"{stack.config_key}.base.cost"
+
+    evaluation_id = stack.evals._runner._evaluation_id_for_key(
+        stack.project, result.evaluation_key
+    )
+    listed = {run["id"]: run for run in _list_runs(stack, evaluation_id)}
+    assert set(run_ids) <= set(listed)
+    expected_models = [HAIKU_ID, LITE_ID, MICRO_ID]
+    for run_id, model_id in zip(run_ids, expected_models, strict=True):
+        assert listed[str(run_id)]["evaluation"]["generationModel"] == model_id
+    assert set(stand_in.generated_by) == set(expected_models)
+
+
+@live
+def test_recommends_cheapest_acceptable_model(
+    sweep: tuple[CostOptimizationResult, StandIn],
+) -> None:
+    result, _ = sweep
+    baseline = result.baseline
+    lite, micro = result.candidates
+    assert baseline.pass_rate == 1.0
+    assert baseline.input_tokens == 3 * MODEL_TOKENS[HAIKU_ID][0]
+    assert baseline.output_tokens == 3 * MODEL_TOKENS[HAIKU_ID][1]
+    # 60 in * 1e-6 + 30 out * 5e-6 = 0.00021 (Haiku 4.5 list price)
+    assert baseline.cost_usd == pytest.approx(0.00021)
+    assert lite.input_tokens == 3 * MODEL_TOKENS[LITE_ID][0]
+    assert lite.cost_usd is not None and lite.cost_usd < baseline.cost_usd
+    assert lite.cost_change is not None and lite.cost_change < 0
+    assert lite.pass_rate == 1.0 and lite.pass_rate_change == 0.0
+    assert lite.acceptable
+    # The stand-in answers badly for Nova Micro, so the judge fails every row.
+    assert micro.pass_rate == 0.0
+    assert micro.verdict == "fail"
+    assert not micro.acceptable
+    assert result.recommended is not None
+    assert result.recommended.model_config_key == LITE_KEY
+    assert result.stopped_early is None
+
+
+@live
+def test_url_opens_cost_tab(
+    stack: Stack, sweep: tuple[CostOptimizationResult, StandIn]
+) -> None:
+    result, _ = sweep
+    ui = os.environ["LD_UI_BASE_URI"].rstrip("/")
+    query = urllib.parse.urlencode(
+        {
+            "view": "cost",
+            "configKey": stack.config_key,
+            "variationKey": stack.variation_key,
+            "datasetId": stack.dataset_id,
+        },
+        quote_via=urllib.parse.quote,
+    )
+    assert result.url == f"{ui}/projects/{stack.project}/ai/evaluations?{query}"
+
+
+@live
+def test_non_bedrock_judge_fails_preflight(stack: Stack) -> None:
+    stand_in = StandIn()
+    with pytest.raises(CostOptimizationError) as raised:
+        asyncio.run(
+            stack.evals.optimize_cost(
+                ai_config=AIConfig(stack.other_config_key, "base"),
+                dataset=stack.dataset_key,
+                handlers=[stand_in.handler],
+            )
+        )
+    assert stack.other_judge_key in str(raised.value)
+    assert "Bedrock" in str(raised.value)
+    assert stand_in.generated_by == []
+
+
+@live
+def test_failed_smoke_call_names_model_and_region(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_REGION", "eu-west-1")
+    stand_in = StandIn(failing_models=frozenset({HAIKU_ID}))
+    evaluation_key = f"cost-smoke-{secrets.token_hex(3)}"
+    with pytest.raises(CostOptimizationError) as raised:
+        asyncio.run(
+            stack.evals.optimize_cost(
+                ai_config=AIConfig(stack.config_key, stack.variation_key),
+                dataset=stack.dataset_key,
+                handlers=[stand_in.handler],
+                key=evaluation_key,
+            )
+        )
+    message = str(raised.value)
+    assert HAIKU_ID in message
+    assert "eu-west-1" in message
+    assert "AccessDeniedException" in message
+    assert "Traceback" not in message
+    # No run was created: the evaluation was never reconciled.
+    assert (
+        stack.evals._runner._get_offline_evaluation(stack.project, evaluation_key)
+        is None
+    )
+
+
+# ---------------------------------------------------------------------------
+# Unit tests: no stack needed
+# ---------------------------------------------------------------------------
+
+
+class FakeTransport:
+    def __init__(self, status: int, body: Any) -> None:
+        self.status, self.body = status, body
+        self.requests: list[tuple[str, str]] = []
+
+    def __call__(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> HttpResponse:
+        self.requests.append((method, url))
+        return HttpResponse(status=self.status, body=json.dumps(self.body))
+
+
+async def test_flag_off_raises_not_enabled_before_any_run() -> None:
+    transport = FakeTransport(200, {"costOptimization": False})
+    evals = EvaluationsModule(
+        LDApiClient(api_key="token", transport=transport), "proj", "sdk-key"
+    )
+    stand_in = StandIn()
+    with pytest.raises(CostOptimizationNotEnabledError):
+        await evals.optimize_cost(
+            ai_config=AIConfig("cfg", "var"),
+            dataset="ds",
+            handlers=[stand_in.handler],
+        )
+    assert len(transport.requests) == 1
+    assert transport.requests[0][0] == "GET"
+    assert transport.requests[0][1].endswith(
+        "/projects/proj/offline-evaluations/features"
+    )
+    assert issubclass(CostOptimizationNotEnabledError, CostOptimizationError)
+
+
+async def test_features_route_404_raises_not_enabled_before_any_run() -> None:
+    transport = FakeTransport(404, {"message": "nope"})
+    evals = EvaluationsModule(
+        LDApiClient(api_key="token", transport=transport), "proj", "sdk-key"
+    )
+    with pytest.raises(
+        CostOptimizationNotEnabledError,
+        match="does not support cost optimization yet",
+    ):
+        await evals.optimize_cost(
+            ai_config=AIConfig("cfg", "var"),
+            dataset="ds",
+            handlers=[StandIn().handler],
+        )
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_candidates": 0},
+        {"quality_tolerance": -0.1},
+        {"quality_tolerance": float("nan")},
+        {"concurrency": 0},
+        {"key": "Not A Key"},
+        {"dataset": " "},
+    ],
+)
+async def test_invalid_arguments_fail_before_any_request(
+    kwargs: dict[str, Any],
+) -> None:
+    transport = FakeTransport(200, {"costOptimization": True})
+    evals = EvaluationsModule(
+        LDApiClient(api_key="token", transport=transport), "proj", "sdk-key"
+    )
+    args: dict[str, Any] = {
+        "ai_config": AIConfig("cfg", "var"),
+        "dataset": "ds",
+        "handlers": [StandIn().handler],
+        **kwargs,
+    }
+    with pytest.raises(CostOptimizationError):
+        await evals.optimize_cost(**args)
+    assert transport.requests == []
+
+
+async def test_smoke_call_succeeds() -> None:
+    stand_in = StandIn()
+    assert await smoke_call(stand_in.handler, MICRO_ID) is None
+
+
+async def test_smoke_call_sends_one_small_completion_request() -> None:
+    seen: list[Mapping[str, Any]] = []
+
+    async def handler(config: Mapping[str, Any], *_: Any) -> dict[str, Any]:
+        seen.append(config)
+        return {"output": "ok", "usage": {}}
+
+    assert await smoke_call(handler, MICRO_ID) is None  # type: ignore[arg-type]
+    assert seen == [
+        {
+            "provider": {"name": "Bedrock"},
+            "model": {"name": MICRO_ID, "parameters": {"max_tokens": 5}},
+            "messages": [{"role": "user", "content": "Reply with ok"}],
+        }
+    ]
+
+
+async def test_smoke_call_reports_failure_reason() -> None:
+    async def failing(*_: Any) -> Any:
+        raise RuntimeError("AccessDeniedException: no access\nsecret line")
+
+    reason = await smoke_call(failing, MICRO_ID)  # type: ignore[arg-type]
+    assert reason is not None
+    assert "AccessDeniedException" in reason
+    assert "RuntimeError" in reason
+    assert "\n" not in reason
+    assert "secret line" not in reason
+
+
+def _result(
+    key: str,
+    *,
+    cost: float | None,
+    pass_rate: float | None = 1.0,
+    verdict: str | None = "pass",
+    baseline: bool = False,
+    error: str | None = None,
+    acceptable: bool = True,
+) -> ModelCostResult:
+    return ModelCostResult(
+        model_config_key=key,
+        is_baseline=baseline,
+        run_id=None if error else f"run-{key}",
+        url=None,
+        input_tokens=0,
+        output_tokens=0,
+        cost_usd=cost,
+        cost_per_row=None if cost is None else cost / 3,
+        pass_rate=pass_rate,
+        verdict=verdict,  # type: ignore[arg-type]
+        cost_change=None,
+        pass_rate_change=None,
+        acceptable=acceptable,
+        error=error,
+    )
+
+
+@pytest.mark.parametrize(
+    ("verdict", "pass_rate", "expected"),
+    [
+        ("pass", 0.90, True),
+        (None, 0.89, True),
+        ("fail", 0.99, False),
+        ("pass", 0.87, False),
+        ("pass", 0.88, True),  # exactly baseline minus tolerance
+        ("pass", None, False),
+    ],
+)
+def test_acceptable_rule(
+    verdict: str | None, pass_rate: float | None, expected: bool
+) -> None:
+    assert (
+        _is_acceptable(
+            verdict,  # type: ignore[arg-type]
+            pass_rate,
+            baseline_pass_rate=0.90,
+            quality_tolerance=0.02,
+        )
+        is expected
+    )
+
+
+def test_recommend_picks_cheapest_acceptable_cheaper_than_baseline() -> None:
+    baseline = _result("base", cost=10.0, baseline=True)
+    cheap_bad = _result("cheap-bad", cost=1.0, acceptable=False, verdict="fail")
+    mid = _result("mid", cost=4.0)
+    cheap = _result("cheap", cost=2.0)
+    errored = _result("errored", cost=None, error="boom", acceptable=False)
+    pricey = _result("pricey", cost=12.0)
+    assert _recommend(baseline, [cheap_bad, mid, cheap, errored, pricey]) is cheap
+    assert _recommend(baseline, [cheap_bad, errored, pricey]) is None
+    assert _recommend(baseline, []) is None
+
+
+def test_daily_limit_error_detection() -> None:
+    limit = LDApiError(
+        429,
+        "POST",
+        "/runs",
+        '{"message": "You\'ve reached your daily token limit. Please wait"}',
+    )
+    assert _is_daily_limit_error(limit)
+    assert not _is_daily_limit_error(LDApiError(429, "POST", "/runs", "slow down"))
+    assert not _is_daily_limit_error(
+        LDApiError(500, "POST", "/runs", "daily token limit")
+    )
+    assert not _is_daily_limit_error(RuntimeError("daily token limit"))
+
+
+def _priced(key: str, price: float) -> CostCandidate:
+    model = PricedModel(key, key.removeprefix("Bedrock."), "Bedrock", price, price)
+    return CostCandidate(model, price)
+
+
+async def test_failed_smoke_call_falls_back_to_nearest_unused_model() -> None:
+    pool = [_priced(f"Bedrock.m{i}", p) for i, p in enumerate([8e-6, 4e-6, 2e-6, 1e-6])]
+    chosen = pool[1]  # 4e-6 fails
+    spare = [pool[0], pool[2], pool[3]]
+    attempted: list[str] = []
+
+    async def smoke(model: PricedModel) -> str | None:
+        attempted.append(model.key)
+        return "AccessDenied" if model.key == chosen.model.key else None
+
+    picked, reasons = await _smoke_with_fallback(chosen, spare, smoke)
+    # 2e-6 and 8e-6 are equally near in log price; ties go to the cheaper.
+    assert picked is not None and picked.model.key == "Bedrock.m2"
+    assert attempted == ["Bedrock.m1", "Bedrock.m2"]
+    assert reasons == {"Bedrock.m1": "AccessDenied"}
+    assert [c.model.key for c in spare] == ["Bedrock.m0", "Bedrock.m3"]  # m2 consumed
+
+
+async def test_smoke_fallback_gives_up_when_no_model_works() -> None:
+    chosen = _priced("Bedrock.a", 2e-6)
+    spare = [_priced("Bedrock.b", 1e-6)]
+
+    async def smoke(model: PricedModel) -> str | None:
+        return f"nope {model.key}"
+
+    picked, reasons = await _smoke_with_fallback(chosen, spare, smoke)
+    assert picked is None
+    assert set(reasons) == {"Bedrock.a", "Bedrock.b"}
+    assert spare == []
+
+
+async def test_await_generation_tokens_waits_for_late_token_stats() -> None:
+    # The run's row counts can be terminal before its token stats are ingested.
+    reads = iter([(0, 0), (0, 0), (600, 300), (999, 999)])
+    calls: list[int] = []
+
+    def read() -> tuple[int, int]:
+        calls.append(1)
+        return next(reads)
+
+    tokens = await _await_generation_tokens(read, timeout=5.0, interval=0.0)
+    assert tokens == (600, 300)
+    assert len(calls) == 3
+
+
+async def test_await_generation_tokens_gives_up_with_zero() -> None:
+    tokens = await _await_generation_tokens(lambda: (0, 0), timeout=0.05, interval=0.01)
+    assert tokens == (0, 0)

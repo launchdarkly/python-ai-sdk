@@ -8,7 +8,6 @@ import pytest
 from launchdarkly_ai_litellm_messages.cost_optimize import (
     bedrock_litellm_name,
     create_bedrock_cost_handler,
-    smoke_call,
 )
 
 
@@ -62,23 +61,3 @@ async def test_handler_sends_rewritten_name_without_mutating_config() -> None:
     await handler(config, "question")
     assert completion.models == ["bedrock/us.amazon.nova-micro-v1:0"]
     assert config["model"]["name"] == "Bedrock.amazon.nova-micro-v1:0"
-
-
-async def test_smoke_call_succeeds() -> None:
-    completion = RecordingCompletion()
-    handler = create_bedrock_cost_handler("us", completion=completion)
-    assert await smoke_call(handler, "amazon.nova-micro-v1:0") is None
-    assert completion.models == ["bedrock/us.amazon.nova-micro-v1:0"]
-
-
-async def test_smoke_call_reports_failure_reason() -> None:
-    async def failing(**_: Any) -> Any:
-        raise RuntimeError("AccessDeniedException: no access\nsecret line")
-
-    handler = create_bedrock_cost_handler("us", completion=failing)
-    reason = await smoke_call(handler, "amazon.nova-micro-v1:0")
-    assert reason is not None
-    assert "AccessDeniedException" in reason
-    assert "RuntimeError" in reason
-    assert "\n" not in reason
-    assert "secret line" not in reason

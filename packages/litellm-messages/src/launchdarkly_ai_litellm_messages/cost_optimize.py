@@ -1,4 +1,4 @@
-"""Bedrock handler and smoke call used by AI Config cost optimization."""
+"""Bedrock handler used by AI Config cost optimization."""
 
 from __future__ import annotations
 
@@ -43,19 +43,3 @@ def create_bedrock_cost_handler(
         return await inner(rewritten, user_input, tool_handlers, variables, history)
 
     return create_handler(("Bedrock", "messages"), fn)
-
-
-async def smoke_call(handler: ProviderHandler, model_id: str) -> str | None:
-    """Sends one tiny request. Returns ``None`` on success, else a one-line reason."""
-    config = {
-        "provider": {"name": "Bedrock"},
-        "model": {"name": model_id, "parameters": {"max_tokens": 5}},
-        "messages": [{"role": "user", "content": "Reply with ok"}],
-    }
-    try:
-        await handler(config)
-    except Exception as exc:  # any failure is reported, never raised
-        lines = str(exc).splitlines()
-        first = lines[0].strip() if lines else ""
-        return f"{type(exc).__name__}: {first}" if first else type(exc).__name__
-    return None

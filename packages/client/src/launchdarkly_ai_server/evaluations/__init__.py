@@ -2,8 +2,14 @@
 
 from .api import (
     DEFAULT_BASE_URI,
+    CostOptimizationError,
+    CostOptimizationNotEnabledError,
     EvaluationsError,
     LDApiError,
+)
+from .cost import (
+    CostOptimizationResult,
+    ModelCostResult,
 )
 from .criteria import Criterion, Judge, Scorer
 from .module import EvaluationsModule, init_evaluations
@@ -24,6 +30,9 @@ from .types import (
 __all__ = [
     "DEFAULT_BASE_URI",
     "AIConfig",
+    "CostOptimizationError",
+    "CostOptimizationNotEnabledError",
+    "CostOptimizationResult",
     "Criterion",
     "CriterionSummary",
     "DatasetRow",
@@ -37,6 +46,7 @@ __all__ = [
     "GenerationOverrides",
     "Judge",
     "LDApiError",
+    "ModelCostResult",
     "RunSummary",
     "Scorer",
     "Usage",

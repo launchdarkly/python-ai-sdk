@@ -1,16 +1,54 @@
-"""Pure, network-free logic for AI Config cost optimization."""
+"""AI Config cost optimization: pricing, candidate selection and the sweep."""
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import json
+import logging
 import math
+import os
 import re
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+import time
+import urllib.parse
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from importlib import resources
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from launchdarkly_ai_server.evaluations.api import EvaluationsError
+from launchdarkly_ai_server.evaluations.api import (
+    CostOptimizationError,
+    CostOptimizationNotEnabledError,
+    EvaluationsError,
+    LDApiError,
+    segment,
+)
+from launchdarkly_ai_server.evaluations.runner import (
+    EvalHandler,
+    describe_handlers,
+    select_eval_handler,
+)
+from launchdarkly_ai_server.evaluations.types import (
+    AIConfig,
+    AIConfigVariation,
+    EvalRunResult,
+    EvalVerdict,
+)
+from launchdarkly_ai_server.lifecycle import extract_variation
+
+if TYPE_CHECKING:
+    from launchdarkly_ai_server.evaluations.module import EvaluationsModule
+
+logger = logging.getLogger(__name__)
+
+BEDROCK = "Bedrock"
+DAILY_TOKEN_LIMIT = "daily_token_limit"
+_DAILY_LIMIT_PHRASE = "daily token limit"
+_PASS_RATE_EPSILON = 1e-9
+_MAX_REASON_LENGTH = 300
+# A run's row counts can be terminal before its token stats are ingested.
+TOKENS_POLL_TIMEOUT_SECONDS = 90.0
+TOKENS_POLL_INTERVAL_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -40,8 +78,8 @@ def priced_model_from_api(data: Mapping[str, Any]) -> PricedModel | None:
     ):
         return None
     prices: list[float] = []
-    for field in ("costPerInputToken", "costPerOutputToken"):
-        value = data.get(field)
+    for price_field in ("costPerInputToken", "costPerOutputToken"):
+        value = data.get(price_field)
         if (
             isinstance(value, bool)
             or not isinstance(value, int | float)
@@ -160,3 +198,564 @@ def evaluation_key_for(config_key: str, variation_key: str) -> str:
     base = f"{clean('config_key', config_key)}.{clean('variation_key', variation_key)}"
     base = base[: _MAX_KEY_LENGTH - len(_SUFFIX)].rstrip("-._")
     return f"{base}{_SUFFIX}"
+
+
+@dataclass
+class ModelCostResult:
+    """One model's run in a cost optimization sweep.
+
+    ``cost_change`` is the fractional change in generation cost against the
+    baseline (``-0.9`` is 90% cheaper) and ``pass_rate_change`` the difference
+    in pass rate (``-0.05`` is five points lower). Both are ``None`` for the
+    baseline and for a model whose run did not produce a result. ``error`` is
+    set, ``run_id`` is ``None`` and ``acceptable`` is ``False`` for a model
+    that never ran or whose run failed.
+    """
+
+    model_config_key: str
+    is_baseline: bool
+    run_id: str | None
+    url: str | None
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float | None
+    cost_per_row: float | None
+    pass_rate: float | None
+    verdict: EvalVerdict | None
+    cost_change: float | None
+    pass_rate_change: float | None
+    acceptable: bool
+    error: str | None = None
+
+
+@dataclass
+class CostOptimizationResult:
+    """The outcome of ``EvaluationsModule.optimize_cost()``.
+
+    ``candidates`` lists the models tried, most expensive first. ``recommended``
+    is the cheapest acceptable candidate that costs less than the baseline, or
+    ``None``. ``stopped_early`` names why the sweep ended before every
+    candidate ran (``"daily_token_limit"``). ``url`` opens the Cost tab for
+    this AI Config variation and dataset.
+    """
+
+    evaluation_key: str
+    dataset: str
+    quality_tolerance: float
+    baseline: ModelCostResult
+    candidates: list[ModelCostResult] = field(default_factory=list)
+    recommended: ModelCostResult | None = None
+    stopped_early: str | None = None
+    url: str | None = None
+
+
+def _aws_region() -> str:
+    region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
+    return region or "unknown (AWS_REGION is not set)"
+
+
+async def smoke_call(
+    handler: EvalHandler, model_id: str, provider: str = BEDROCK
+) -> str | None:
+    """Send one tiny request through *handler*.
+
+    Returns ``None`` on success, otherwise ``"ExceptionClass: first line of the
+    message"``. It never raises and never returns more than that one line, so a
+    caller can show the reason without leaking anything else.
+    """
+    config = {
+        "provider": {"name": provider},
+        "model": {"name": model_id, "parameters": {"max_tokens": 5}},
+        "messages": [{"role": "user", "content": "Reply with ok"}],
+    }
+    try:
+        await handler(config)
+    except Exception as exc:  # any failure is reported, never raised
+        lines = str(exc).splitlines()
+        first = lines[0].strip()[:_MAX_REASON_LENGTH] if lines else ""
+        return f"{type(exc).__name__}: {first}" if first else type(exc).__name__
+    return None
+
+
+def _is_acceptable(
+    verdict: EvalVerdict | None,
+    pass_rate: float | None,
+    *,
+    baseline_pass_rate: float,
+    quality_tolerance: float,
+) -> bool:
+    """A model is acceptable unless it failed its verdict or lost too much quality."""
+    if verdict == "fail" or pass_rate is None:
+        return False
+    return pass_rate >= baseline_pass_rate - quality_tolerance - _PASS_RATE_EPSILON
+
+
+def _recommend(
+    baseline: ModelCostResult, candidates: Sequence[ModelCostResult]
+) -> ModelCostResult | None:
+    """The cheapest acceptable candidate that costs less than the baseline."""
+    if baseline.cost_usd is None:
+        return None
+    eligible = [
+        candidate
+        for candidate in candidates
+        if candidate.acceptable
+        and not candidate.is_baseline
+        and candidate.cost_usd is not None
+        and candidate.cost_usd < baseline.cost_usd
+    ]
+    if not eligible:
+        return None
+    return min(eligible, key=lambda candidate: candidate.cost_usd or math.inf)
+
+
+async def _await_generation_tokens(
+    read: Callable[[], tuple[int, int]], *, timeout: float, interval: float
+) -> tuple[int, int]:
+    """Poll *read* until the run reports generation tokens or *timeout* passes.
+
+    Returns the last reading, which is ``(0, 0)`` when none ever arrived.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        tokens = await asyncio.to_thread(read)
+        remaining = deadline - time.monotonic()
+        if sum(tokens) > 0 or remaining <= 0:
+            return tokens
+        await asyncio.sleep(min(interval, remaining))
+
+
+def _is_daily_limit_error(error: BaseException) -> bool:
+    return (
+        isinstance(error, LDApiError)
+        and error.status == 429
+        and _DAILY_LIMIT_PHRASE in error.body.lower()
+    )
+
+
+async def _smoke_with_fallback(
+    chosen: CostCandidate,
+    spare: list[CostCandidate],
+    smoke: Callable[[PricedModel], Awaitable[str | None]],
+) -> tuple[CostCandidate | None, dict[str, str]]:
+    """Smoke-call *chosen*; on failure try the nearest unused spare model.
+
+    "Nearest" is by log price per row, ties to the cheaper. Each model tried
+    after *chosen* is removed from *spare*, so no model runs for two steps.
+    Returns the first model whose smoke call succeeds (or ``None``) and the
+    failure reason of every model that failed.
+    """
+    failures: dict[str, str] = {}
+    current: CostCandidate | None = chosen
+    while current is not None:
+        reason = await smoke(current.model)
+        if reason is None:
+            return current, failures
+        failures[current.model.key] = reason
+        if not spare:
+            return None, failures
+        target = math.log(chosen.price_per_row)
+        current = min(
+            spare,
+            key=lambda c: (
+                round(abs(math.log(c.price_per_row) - target), 9),
+                c.price_per_row,
+            ),
+        )
+        spare.remove(current)
+    return None, failures
+
+
+def _cost_tab_url(
+    ui_base_uri: str,
+    project_key: str,
+    config_key: str,
+    variation_key: str,
+    dataset_id: str,
+) -> str:
+    query = urllib.parse.urlencode(
+        {
+            "view": "cost",
+            "configKey": config_key,
+            "variationKey": variation_key,
+            "datasetId": dataset_id,
+        },
+        quote_via=urllib.parse.quote,
+    )
+    return f"{ui_base_uri}/projects/{segment(project_key)}/ai/evaluations?{query}"
+
+
+def _validate_sweep_arguments(
+    module: EvaluationsModule,
+    *,
+    ai_config: AIConfig,
+    dataset: str,
+    handlers: Sequence[EvalHandler],
+    key: str | None,
+    max_candidates: int,
+    quality_tolerance: float,
+    concurrency: int,
+) -> tuple[str, list[EvalHandler]]:
+    """Check every argument before any request. Returns the key and handler pool."""
+    if not isinstance(dataset, str) or not dataset.strip():
+        raise CostOptimizationError("dataset must be the key of a hosted dataset")
+    if max_candidates < 1:
+        raise CostOptimizationError("max_candidates must be at least 1")
+    if not math.isfinite(quality_tolerance) or quality_tolerance < 0:
+        raise CostOptimizationError(
+            "quality_tolerance must be a number that is not negative"
+        )
+    try:
+        evaluation_key = key or evaluation_key_for(ai_config.key, ai_config.variation)
+        module._validate_run_args(
+            key=evaluation_key,
+            concurrency=concurrency,
+            poll_interval_seconds=0,
+            poll_timeout_seconds=0,
+        )
+        pool = module._validate_handlers(None, handlers)
+    except CostOptimizationError:
+        raise
+    except EvaluationsError as error:
+        raise CostOptimizationError(str(error)) from error
+    return evaluation_key, pool
+
+
+async def _check_judges(
+    module: EvaluationsModule, project_key: str, judge_keys: Sequence[str]
+) -> None:
+    """Every judge of the variation must run on Bedrock, like the models."""
+    await module._resolve_client()
+    context = {"kind": "evaluation", "key": project_key}
+    for judge_key in judge_keys:
+        try:
+            variation = await extract_variation(judge_key, context)
+        except Exception as error:
+            raise CostOptimizationError(
+                f"Failed to resolve LaunchDarkly judge {judge_key!r}: {error}"
+            ) from error
+        config = variation.get("config")
+        provider = config.get("provider") if isinstance(config, Mapping) else None
+        name = provider.get("name") if isinstance(provider, Mapping) else None
+        if name != BEDROCK:
+            raise CostOptimizationError(
+                f"Judge {judge_key!r} runs on provider {name!r}. Cost "
+                f"optimization needs every judge on {BEDROCK}, so that one "
+                "handler serves the whole sweep."
+            )
+
+
+def _smoke_failure(model_id: str, reason: str) -> CostOptimizationError:
+    return CostOptimizationError(
+        f"Bedrock model {model_id!r} failed its smoke call in region "
+        f"{_aws_region()}: {reason}. Check that the model is enabled in that "
+        "region and that your AWS credentials can invoke it."
+    )
+
+
+def _failed_result(model: PricedModel, error: str) -> ModelCostResult:
+    return ModelCostResult(
+        model_config_key=model.key,
+        is_baseline=False,
+        run_id=None,
+        url=None,
+        input_tokens=0,
+        output_tokens=0,
+        cost_usd=None,
+        cost_per_row=None,
+        pass_rate=None,
+        verdict=None,
+        cost_change=None,
+        pass_rate_change=None,
+        acceptable=False,
+        error=error,
+    )
+
+
+def _pass_rate(run: EvalRunResult) -> float | None:
+    total = run.summary.total_rows
+    return run.summary.passed_rows / total if total > 0 else None
+
+
+def _priced_bedrock_models(
+    configs: Sequence[Mapping[str, Any]],
+) -> list[PricedModel]:
+    priced = (priced_model_from_api(config) for config in configs)
+    return [
+        model for model in priced if model is not None and model.provider == BEDROCK
+    ]
+
+
+def _explicit_candidates(
+    models: Sequence[str],
+    baseline: PricedModel,
+    priced: Sequence[PricedModel],
+    avg_input_tokens: float,
+    avg_output_tokens: float,
+) -> list[CostCandidate]:
+    approved = set(approved_bedrock_models())
+    by_key = {model.key: model for model in priced}
+    baseline_price = price_per_row(baseline, avg_input_tokens, avg_output_tokens)
+    candidates: list[CostCandidate] = []
+    for key in dict.fromkeys(models):
+        model = by_key.get(key)
+        if key not in approved:
+            raise CostOptimizationError(f"{key!r} is not an approved Bedrock model")
+        if model is None:
+            raise CostOptimizationError(f"{key!r} has no price in this project")
+        price = price_per_row(model, avg_input_tokens, avg_output_tokens)
+        if key == baseline.key or price >= baseline_price:
+            raise CostOptimizationError(
+                f"{key!r} does not cost less than the baseline {baseline.key!r}"
+            )
+        candidates.append(CostCandidate(model, price))
+    return sorted(candidates, key=lambda c: c.price_per_row, reverse=True)
+
+
+async def run_cost_optimization(
+    module: EvaluationsModule,
+    *,
+    ai_config: AIConfig,
+    dataset: str,
+    handlers: Sequence[EvalHandler],
+    key: str | None,
+    max_candidates: int,
+    models: Sequence[str] | None,
+    quality_tolerance: float,
+    concurrency: int,
+) -> CostOptimizationResult:
+    """Run the baseline and cheaper Bedrock models and recommend one.
+
+    See ``EvaluationsModule.optimize_cost`` for the contract.
+    """
+    evaluation_key, pool = _validate_sweep_arguments(
+        module,
+        ai_config=ai_config,
+        dataset=dataset,
+        handlers=handlers,
+        key=key,
+        max_candidates=max_candidates,
+        quality_tolerance=quality_tolerance,
+        concurrency=concurrency,
+    )
+    project = module.project_key
+    runner = module._runner
+
+    # Preflight: nothing below creates a run until every check has passed.
+    if not await asyncio.to_thread(runner._cost_optimization_enabled, project):
+        raise CostOptimizationNotEnabledError(
+            "Cost optimization is not enabled for this LaunchDarkly project"
+        )
+    mode = await asyncio.to_thread(runner._fetch_ai_config_mode, project, ai_config.key)
+    if mode != "completion":
+        raise CostOptimizationError(
+            f"AI Config {ai_config.key!r} is in {mode!r} mode. Cost "
+            "optimization supports completion-mode variations only."
+        )
+    latest = await asyncio.to_thread(
+        runner._fetch_config_variation, project, ai_config.key, ai_config.variation
+    )
+    model_config = await asyncio.to_thread(
+        runner._fetch_linked_model_config, project, latest
+    )
+    if model_config is None:
+        raise CostOptimizationError(
+            f"Variation {ai_config.variation!r} of {ai_config.key!r} links no "
+            "model config, so its model cannot be priced."
+        )
+    configs = await asyncio.to_thread(runner._list_model_configs, project)
+    priced = _priced_bedrock_models(configs)
+    baseline_key = str(latest.get("modelConfigKey"))
+    baseline_model = next((m for m in priced if m.key == baseline_key), None)
+    if baseline_model is None:
+        raise CostOptimizationError(
+            f"The variation's model config {baseline_key!r} is not a priced "
+            f"{BEDROCK} model. Cost optimization compares {BEDROCK} models only."
+        )
+    judge_keys = AIConfigVariation.from_api(latest, model_config).judge_keys
+    await _check_judges(module, project, judge_keys)
+    handler = select_eval_handler(pool, BEDROCK, "messages")
+    if handler is None:
+        raise CostOptimizationError(
+            f"No handler provides for ({BEDROCK!r}, 'messages'). The handlers "
+            f"provide for: {describe_handlers(pool)}."
+        )
+
+    async def smoke(model: PricedModel) -> str | None:
+        return await smoke_call(handler, model.model_id)
+
+    reason = await smoke(baseline_model)
+    if reason is not None:
+        raise _smoke_failure(baseline_model.model_id, reason)
+
+    # Baseline: the variation as it is served today.
+    try:
+        baseline_run = await module.run(
+            key=evaluation_key,
+            dataset=dataset,
+            ai_config=ai_config,
+            handlers=pool,
+            concurrency=concurrency,
+        )
+    except Exception as error:
+        raise CostOptimizationError(
+            f"The baseline run on {baseline_model.model_id!r} failed: {error}"
+        ) from error
+    evaluation_id = await asyncio.to_thread(
+        runner._evaluation_id_for_key, project, evaluation_key
+    )
+    dataset_ref = await asyncio.to_thread(runner._fetch_dataset, project, dataset)
+    baseline_pass_rate = _pass_rate(baseline_run)
+    total_rows = baseline_run.summary.total_rows
+    base_in, base_out = await _await_generation_tokens(
+        lambda: runner._run_generation_tokens(
+            project, evaluation_id, baseline_run.run_id
+        ),
+        timeout=TOKENS_POLL_TIMEOUT_SECONDS,
+        interval=TOKENS_POLL_INTERVAL_SECONDS,
+    )
+    if baseline_pass_rate is None or base_in + base_out == 0:
+        raise CostOptimizationError(
+            f"The baseline run {baseline_run.run_id} reported no rows or no "
+            "generation tokens, so there is nothing to compare against."
+        )
+
+    def measure(
+        model: PricedModel, run: EvalRunResult, tokens: tuple[int, int]
+    ) -> ModelCostResult:
+        cost = tokens[0] * model.cost_per_input_token + (
+            tokens[1] * model.cost_per_output_token
+        )
+        return ModelCostResult(
+            model_config_key=model.key,
+            is_baseline=False,
+            run_id=run.run_id,
+            url=run.url,
+            input_tokens=tokens[0],
+            output_tokens=tokens[1],
+            cost_usd=cost,
+            cost_per_row=cost / run.summary.total_rows
+            if run.summary.total_rows
+            else None,
+            pass_rate=_pass_rate(run),
+            verdict=run.verdict,
+            cost_change=None,
+            pass_rate_change=None,
+            acceptable=False,
+        )
+
+    baseline = measure(baseline_model, baseline_run, (base_in, base_out))
+    baseline.is_baseline = True
+    baseline.acceptable = _is_acceptable(
+        baseline.verdict,
+        baseline.pass_rate,
+        baseline_pass_rate=baseline_pass_rate,
+        quality_tolerance=quality_tolerance,
+    )
+    assert baseline.cost_usd is not None
+
+    avg_input = base_in / total_rows
+    avg_output = base_out / total_rows
+    spare: list[CostCandidate] = []
+    if models is not None:
+        chosen = _explicit_candidates(
+            models, baseline_model, priced, avg_input, avg_output
+        )
+    else:
+        approved = approved_bedrock_models()
+        chosen = select_cost_candidates(
+            baseline_model, priced, approved, avg_input, avg_output, max_candidates
+        )
+        chosen_keys = {candidate.model.key for candidate in chosen}
+        spare = [
+            candidate
+            for candidate in select_cost_candidates(
+                baseline_model, priced, approved, avg_input, avg_output, len(priced)
+            )
+            if candidate.model.key not in chosen_keys
+        ]
+
+    results: list[ModelCostResult] = []
+    stopped_early: str | None = None
+    for candidate in chosen:
+        picked, failures = await _smoke_with_fallback(candidate, spare, smoke)
+        for failed_key, failed_reason in failures.items():
+            logger.warning(
+                "Bedrock model %s failed its smoke call in region %s: %s",
+                failed_key,
+                _aws_region(),
+                failed_reason,
+            )
+        if picked is None:
+            results.append(
+                _failed_result(
+                    candidate.model,
+                    "smoke call failed in region "
+                    f"{_aws_region()}: {failures[candidate.model.key]}",
+                )
+            )
+            continue
+        model = picked.model
+        try:
+            run = await module.run(
+                key=evaluation_key,
+                dataset=dataset,
+                ai_config=ai_config,
+                generation={"provider": BEDROCK, "model": model.model_id},
+                handlers=pool,
+                concurrency=concurrency,
+            )
+            tokens = await _await_generation_tokens(
+                functools.partial(
+                    runner._run_generation_tokens, project, evaluation_id, run.run_id
+                ),
+                timeout=TOKENS_POLL_TIMEOUT_SECONDS,
+                interval=TOKENS_POLL_INTERVAL_SECONDS,
+            )
+        except Exception as error:
+            results.append(_failed_result(model, f"{type(error).__name__}: {error}"))
+            if _is_daily_limit_error(error):
+                stopped_early = DAILY_TOKEN_LIMIT
+                break
+            continue
+        if sum(tokens) == 0:
+            # Zero tokens would price at zero and win the recommendation.
+            results.append(
+                _failed_result(
+                    model,
+                    f"Run {run.run_id} reported no generation tokens, so it "
+                    "cannot be priced.",
+                )
+            )
+            continue
+        result = measure(model, run, tokens)
+        if result.cost_usd is not None:
+            result.cost_change = (
+                result.cost_usd - baseline.cost_usd
+            ) / baseline.cost_usd
+        if result.pass_rate is not None:
+            result.pass_rate_change = result.pass_rate - baseline_pass_rate
+        result.acceptable = _is_acceptable(
+            result.verdict,
+            result.pass_rate,
+            baseline_pass_rate=baseline_pass_rate,
+            quality_tolerance=quality_tolerance,
+        )
+        results.append(result)
+
+    return CostOptimizationResult(
+        evaluation_key=evaluation_key,
+        dataset=dataset,
+        quality_tolerance=quality_tolerance,
+        baseline=baseline,
+        candidates=results,
+        recommended=_recommend(baseline, results),
+        stopped_early=stopped_early,
+        url=_cost_tab_url(
+            module.ui_base_uri,
+            project,
+            ai_config.key,
+            ai_config.variation,
+            dataset_ref.id or "",
+        ),
+    )

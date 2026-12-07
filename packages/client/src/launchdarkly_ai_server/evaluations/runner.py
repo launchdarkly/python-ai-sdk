@@ -47,6 +47,7 @@ from ..utils import (
     to_ld_context,
 )
 from .api import (
+    CostOptimizationNotEnabledError,
     EvaluationsError,
     LDApiClient,
     LDApiError,
@@ -438,7 +439,7 @@ class EvaluationsRunner:
             )
         except LDApiError as error:
             if error.status == 404:
-                raise EvaluationsError(
+                raise CostOptimizationNotEnabledError(
                     "This LaunchDarkly instance does not support cost optimization yet"
                 ) from error
             raise
@@ -456,10 +457,14 @@ class EvaluationsRunner:
     def _run_generation_tokens(
         self, project_key: str, evaluation_id: str, run_id: str
     ) -> tuple[int, int]:
-        """Return the run's total generation (input, output) tokens."""
+        """Return the run's total generation (input, output) tokens.
+
+        Read from the internal summary route: the public ``/api/v2`` summary
+        reports row counts only.
+        """
         summary = require_mapping(
             self._api.get(
-                f"projects/{segment(project_key)}/evaluations/"
+                f"internal/projects/{segment(project_key)}/evaluations/"
                 f"{segment(evaluation_id)}/runs/{segment(run_id)}/summary"
             ),
             description="evaluation run summary",
