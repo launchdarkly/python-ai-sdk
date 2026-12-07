@@ -58,6 +58,9 @@ class ToolInvocation:
     arguments: Any = None
     result: Any = None
     error: str | None = None
+    #: The raised exception's class name, beside ``error``. Not content, so it
+    #: is what a capture-off destination is given instead of the message.
+    error_type: str | None = field(default=None, compare=False)
     #: Epoch nanoseconds around the call, so a caller can time a span to it.
     #: Excluded from equality: a judge sees the same step whenever it ran.
     started_ns: int | None = field(default=None, compare=False)
@@ -152,7 +155,7 @@ class TrajectoryRecorder:
             try:
                 result = original(*args, **kwargs)
             except Exception as error:
-                self._complete(slot, error=f"{error}")
+                self._complete(slot, error=error)
                 raise
             if inspect.isawaitable(result):
                 # Record on completion, so a pending coroutine's repr never
@@ -168,7 +171,7 @@ class TrajectoryRecorder:
         try:
             result = await awaitable
         except Exception as error:
-            self._complete(slot, error=f"{error}")
+            self._complete(slot, error=error)
             raise
         self._complete(slot, result=result)
         return result
@@ -189,7 +192,7 @@ class TrajectoryRecorder:
         return len(self._invocations) - 1
 
     def _complete(
-        self, slot: int | None, *, result: Any = None, error: str | None = None
+        self, slot: int | None, *, result: Any = None, error: Exception | None = None
     ) -> None:
         if slot is None:
             return
@@ -198,22 +201,32 @@ class TrajectoryRecorder:
         self._invocations[slot] = replace(
             self._invocations[slot],
             result=None if error is not None else _render_value(result),
-            error=None if error is None else _truncate(error),
+            error=None if error is None else _truncate(f"{error}"),
+            error_type=None if error is None else type(error).__name__,
             ended_ns=time_ns(),
         )
 
 
-def row_fields(recorder: TrajectoryRecorder) -> dict[str, Any]:
+#: The error sent for a call that never finished: cancelled, or never awaited.
+UNFINISHED_CALL_ERROR = "did not complete"
+
+
+def row_fields(
+    recorder: TrajectoryRecorder, *, capture_content: bool = False
+) -> dict[str, Any]:
     """The trajectory keys a generated-row record carries.
 
-    Paired with :func:`render_row_trajectory` so one module owns both halves:
-    renaming a key without its reader would render every trajectory empty,
-    which reads exactly like an agent that called no tools.
+    Paired with :func:`render_row_trajectory` and :func:`generation_tool_calls`
+    so one module owns both halves: renaming a key without its reader would
+    render every trajectory empty, which reads exactly like an agent that
+    called no tools. ``capture_content`` is the row's content decision, which
+    gates what leaves the process on its generation event.
     """
     return {
         "tool_calls": recorder.invocations,
         "tool_calls_omitted": recorder.omitted,
         "observable_tools": recorder.observable_tools,
+        "capture_content": capture_content,
     }
 
 
@@ -222,15 +235,33 @@ def generation_tool_calls(
 ) -> list[dict[str, str | None]] | None:
     """The calls a generated-row record made, as a generation event sends them.
 
-    Name and error only, in call order: arguments and results are content,
-    which ``capture_content`` governs on the spans, and the event has no such
-    gate. ``[]`` when the row had tools and called none, so "called nothing"
-    stays distinct from "not recorded"; ``None`` when the row had no tools.
+    Name and error only, in call order: arguments and results never go on the
+    event. An error message can echo them, so it is sent only when the row's
+    ``capture_content`` is on; otherwise, or when the message is empty, the
+    exception's type name stands in. A record without a capture decision is
+    treated as capture off. ``[]`` when the row had tools and called none, so
+    "called nothing" stays distinct from "not recorded"; ``None`` when the row
+    had no tools.
     """
     invocations: list[ToolInvocation] = list(row_result.get("tool_calls") or [])
     if not invocations and not row_result.get("observable_tools"):
         return None
-    return [{"name": call.name, "error": call.error} for call in invocations]
+    capture = row_result.get("capture_content") is True
+    return [
+        {"name": call.name, "error": _wire_error(call, capture=capture)}
+        for call in invocations
+    ]
+
+
+def _wire_error(call: ToolInvocation, *, capture: bool) -> str | None:
+    if call.ended_ns is None:
+        # Reserved but never completed: reporting null would read as success.
+        return UNFINISHED_CALL_ERROR
+    if call.error is None:
+        return None
+    if capture and call.error:
+        return call.error
+    return call.error_type or "error"
 
 
 def render_row_trajectory(row_result: Mapping[str, Any]) -> str:

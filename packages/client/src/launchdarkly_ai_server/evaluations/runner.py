@@ -1001,7 +1001,7 @@ class EvaluationsRunner:
                     "generated_at": completed.isoformat().replace("+00:00", "Z"),
                     "latency_ms": round((time.perf_counter() - started_clock) * 1000),
                     "status": "COMPLETE",
-                    **row_fields(recorder),
+                    **row_fields(recorder, capture_content=capture_for_call(handler)),
                 }
                 usage = result.get("usage")
                 if isinstance(usage, Mapping):
@@ -1027,7 +1027,7 @@ class EvaluationsRunner:
                     "status": "ERROR",
                     "error": {"code": 5001, "message": f"handler raised: {error}"},
                     # The calls that ran are what explain why it raised.
-                    **row_fields(recorder),
+                    **row_fields(recorder, capture_content=capture_for_call(handler)),
                 }
             finally:
                 controller.release()
