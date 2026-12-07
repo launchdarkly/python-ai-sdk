@@ -44,6 +44,8 @@ HANDLERS: dict[str, str] = {
     "opencode-agents": "launchdarkly_ai_opencode_agents.spans",
     "vercel-messages": "launchdarkly_ai_vercel_messages.spans",
     "vercel-agents": "launchdarkly_ai_vercel_agents.spans",
+    "bedrock-messages": "launchdarkly_ai_bedrock_messages.spans",
+    "bedrock-agents": "launchdarkly_ai_bedrock_agents.spans",
 }
 
 #: `claude-agents` builds its `chat` span inside an inference tracker rather than in a standalone
@@ -504,6 +506,7 @@ class TestOpenLLMetryCarrier:
 #: The handlers whose streaming path dispatches tools inline, in the generator itself. Each holds the
 #: open `execute_tool` span in a local, so each needs that local in its `finally`.
 INLINE_TOOL_LOOP_HANDLERS: dict[str, str] = {
+    "bedrock-messages": "launchdarkly_ai_bedrock_messages.handler",
     "claude-messages": "launchdarkly_ai_claude_messages.handler",
     "openai-messages": "launchdarkly_ai_openai_messages.handler",
     "langchain-messages": "launchdarkly_ai_langchain_messages.handler",
@@ -512,6 +515,7 @@ INLINE_TOOL_LOOP_HANDLERS: dict[str, str] = {
 #: The handlers that dispatch tools through the vendor's own hook or callback object. The open spans
 #: live in that object, so the same duty is discharged by an `abandon_open_spans`-style method.
 HOOK_BASED_TOOL_HANDLERS: dict[str, str] = {
+    "bedrock-agents": "launchdarkly_ai_bedrock_agents.handler",
     "claude-agents": "launchdarkly_ai_claude_agents.handler",
     "openai-agents": "launchdarkly_ai_openai_agents.handler",
     "langchain-agents": "launchdarkly_ai_langchain_agents.handler",
@@ -707,6 +711,8 @@ class TestStreamingTeardownClosesToolSpans:
 #: variation as `feature_flag.result.value` only when capture is on, so each must pass its resolved
 #: setting. Left off, the keyword defaults to False and capture-on runs silently lose the value.
 ROOT_SPAN_HANDLERS: dict[str, str] = {
+    "bedrock-agents": "launchdarkly_ai_bedrock_agents.handler",
+    "bedrock-messages": "launchdarkly_ai_bedrock_messages.handler",
     "claude-agents": "launchdarkly_ai_claude_agents.handler",
     "claude-messages": "launchdarkly_ai_claude_messages.handler",
     "langchain-agents": "launchdarkly_ai_langchain_agents.handler",
