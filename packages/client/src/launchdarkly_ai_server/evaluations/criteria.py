@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import inspect
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from math import isnan
 from typing import Any, Literal
 
+from ..trajectory import ToolInvocation
 from .types import DatasetRow
 
-type ScorerFn = Callable[[DatasetRow, Any], float | Awaitable[float]]
+type ScorerFn = (
+    Callable[[DatasetRow, Any], float | Awaitable[float]]
+    | Callable[[DatasetRow, Any, list[ToolInvocation]], float | Awaitable[float]]
+)
 
 type SuccessDirection = Literal["higher_is_better", "lower_is_better"]
 
@@ -70,7 +75,13 @@ class Scorer:
 
     ``fn`` may be sync or async and receives ``(row, output)``, where ``row``
     is the :class:`~launchdarkly_ai_server.evaluations.types.DatasetRow` the
-    output was generated from and ``output`` is the generated output. It must
+    output was generated from and ``output`` is the generated output. A
+    ``fn`` that declares a third positional parameter also receives
+    ``tool_calls``: a new list of the
+    :class:`~launchdarkly_ai_server.trajectory.ToolInvocation` the row made,
+    in the order they started, with each ``result`` or ``error`` rendered as
+    text (a tool that raised has ``error`` set and ``result`` ``None``). Up
+    to ``MAX_RECORDED_TOOL_CALLS`` calls are recorded. It must
     return a finite number from 0 to 1. A scorer that answers a yes/no
     question returns ``1.0`` or ``0.0``. A ``bool``, a non-finite number, or
     a number out of range gives an ``invalid_score`` result.
@@ -120,6 +131,25 @@ class Scorer:
 
 
 type Criterion = Judge | Scorer
+
+
+def accepts_tool_calls(fn: Callable[..., Any]) -> bool:
+    """Whether a scorer ``fn`` declares a third positional parameter.
+
+    Only a named parameter counts: a ``*args`` scorer keeps receiving
+    ``(row, output)``, as it always has.
+    """
+    try:
+        parameters = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    positional = [
+        parameter
+        for parameter in parameters
+        if parameter.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    return len(positional) >= 3
 
 
 def _validate_thresholds(

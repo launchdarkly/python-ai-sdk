@@ -55,7 +55,7 @@ from .api import (
     require_string,
     segment,
 )
-from .criteria import Criterion, Judge, Scorer
+from .criteria import Criterion, Judge, Scorer, accepts_tool_calls
 from .events import (
     CriterionEventPayload,
     CriterionStatus,
@@ -1203,7 +1203,12 @@ class EvaluationsRunner:
             metadata=row.get("metadata"),
         )
         try:
-            score_value = scorer.fn(dataset_row, row.get("output"))
+            if accepts_tool_calls(scorer.fn):
+                score_value = scorer.fn(  # type: ignore[call-arg]
+                    dataset_row, row.get("output"), list(row.get("tool_calls") or [])
+                )
+            else:
+                score_value = scorer.fn(dataset_row, row.get("output"))  # type: ignore[call-arg]
             if inspect.isawaitable(score_value):
                 score_value = await score_value
         except Exception as error:
