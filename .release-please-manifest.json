@@ -12,5 +12,6 @@
   "packages/vercel-agents": "1.0.2",
   "packages/litellm-messages": "1.1.1",
   "packages/litellm-agents": "1.0.2",
-  "packages/typesafe": "1.0.0"
+  "packages/typesafe": "1.0.0",
+  "packages/google-adk-agents": "0.1.0"
 }
