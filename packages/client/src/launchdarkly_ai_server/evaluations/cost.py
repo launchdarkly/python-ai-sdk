@@ -471,30 +471,59 @@ def _priced_bedrock_models(
     ]
 
 
-def _explicit_candidates(
+def _validate_explicit_models(
     models: Sequence[str],
     baseline: PricedModel,
     priced: Sequence[PricedModel],
-    avg_input_tokens: float,
-    avg_output_tokens: float,
-) -> list[CostCandidate]:
+) -> list[PricedModel]:
+    """Check a caller's ``models`` before anything runs. Repeats count once."""
     approved = set(approved_bedrock_models())
     by_key = {model.key: model for model in priced}
-    baseline_price = price_per_row(baseline, avg_input_tokens, avg_output_tokens)
-    candidates: list[CostCandidate] = []
+    chosen: list[PricedModel] = []
     for key in dict.fromkeys(models):
-        model = by_key.get(key)
         if key not in approved:
             raise CostOptimizationError(f"{key!r} is not an approved Bedrock model")
+        if key == baseline.key:
+            raise CostOptimizationError(
+                f"{key!r} is the baseline model, so it is not a candidate"
+            )
+        model = by_key.get(key)
         if model is None:
             raise CostOptimizationError(f"{key!r} has no price in this project")
+        chosen.append(model)
+    if not chosen:
+        raise CostOptimizationError("models must name at least one model")
+    return chosen
+
+
+def _explicit_candidates(
+    models: Sequence[PricedModel],
+    baseline: PricedModel,
+    avg_input_tokens: float,
+    avg_output_tokens: float,
+) -> tuple[list[CostCandidate], list[ModelCostResult]]:
+    """Split validated models into those cheaper than the baseline and the rest.
+
+    How a model compares needs the baseline's token averages, so it is judged
+    after the baseline run. The rest become error results and never run.
+    """
+    baseline_price = price_per_row(baseline, avg_input_tokens, avg_output_tokens)
+    candidates: list[CostCandidate] = []
+    rejected: list[ModelCostResult] = []
+    for model in models:
         price = price_per_row(model, avg_input_tokens, avg_output_tokens)
-        if key == baseline.key or price >= baseline_price:
-            raise CostOptimizationError(
-                f"{key!r} does not cost less than the baseline {baseline.key!r}"
+        if price < baseline_price:
+            candidates.append(CostCandidate(model, price))
+        else:
+            rejected.append(
+                _failed_result(
+                    model,
+                    f"does not cost less than the baseline {baseline.key!r} at "
+                    "this dataset's token volume, so it was not run",
+                )
             )
-        candidates.append(CostCandidate(model, price))
-    return sorted(candidates, key=lambda c: c.price_per_row, reverse=True)
+    candidates.sort(key=lambda c: c.price_per_row, reverse=True)
+    return candidates, rejected
 
 
 async def run_cost_optimization(
@@ -557,6 +586,14 @@ async def run_cost_optimization(
             f"The variation's model config {baseline_key!r} is not a priced "
             f"{BEDROCK} model. Cost optimization compares {BEDROCK} models only."
         )
+    explicit_models = (
+        _validate_explicit_models(models, baseline_model, priced)
+        if models is not None
+        else None
+    )
+    dataset_ref = await asyncio.to_thread(runner._fetch_dataset, project, dataset)
+    if not dataset_ref.id:
+        raise CostOptimizationError(f"Dataset {dataset!r} has no id in LaunchDarkly")
     judge_keys = AIConfigVariation.from_api(latest, model_config).judge_keys
     await _check_judges(module, project, judge_keys)
     handler = select_eval_handler(pool, BEDROCK, "messages")
@@ -586,7 +623,6 @@ async def run_cost_optimization(
         raise CostOptimizationError(
             f"The baseline run on {baseline_model.model_id!r} failed: {error}"
         ) from error
-    dataset_ref = await asyncio.to_thread(runner._fetch_dataset, project, dataset)
     baseline_pass_rate = _pass_rate(baseline_run)
     total_rows = baseline_run.summary.total_rows
     base_in, base_out = _generation_tokens(baseline_run)
@@ -628,15 +664,21 @@ async def run_cost_optimization(
         baseline_pass_rate=baseline_pass_rate,
         quality_tolerance=quality_tolerance,
     )
-    assert baseline.cost_usd is not None
+    baseline_cost = baseline.cost_usd
+    if baseline_cost is None:
+        raise CostOptimizationError(
+            f"The baseline run {baseline_run.run_id} could not be priced"
+        )
 
     avg_input = base_in / total_rows
     avg_output = base_out / total_rows
     spare: list[CostCandidate] = []
-    if models is not None:
-        chosen = _explicit_candidates(
-            models, baseline_model, priced, avg_input, avg_output
+    results: list[ModelCostResult] = []
+    if explicit_models is not None:
+        chosen, rejected = _explicit_candidates(
+            explicit_models, baseline_model, avg_input, avg_output
         )
+        results.extend(rejected)
     else:
         approved = approved_bedrock_models()
         chosen = select_cost_candidates(
@@ -651,7 +693,6 @@ async def run_cost_optimization(
             if candidate.model.key not in chosen_keys
         ]
 
-    results: list[ModelCostResult] = []
     stopped_early: str | None = None
     for candidate in chosen:
         picked, failures = await _smoke_with_fallback(candidate, spare, smoke)
@@ -700,9 +741,7 @@ async def run_cost_optimization(
             continue
         result = measure(model, run, tokens)
         if result.cost_usd is not None:
-            result.cost_change = (
-                result.cost_usd - baseline.cost_usd
-            ) / baseline.cost_usd
+            result.cost_change = (result.cost_usd - baseline_cost) / baseline_cost
         if result.pass_rate is not None:
             result.pass_rate_change = result.pass_rate - baseline_pass_rate
         result.acceptable = _is_acceptable(
@@ -726,6 +765,6 @@ async def run_cost_optimization(
             project,
             ai_config.key,
             ai_config.variation,
-            dataset_ref.id or "",
+            dataset_ref.id,
         ),
     )

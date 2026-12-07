@@ -31,10 +31,15 @@ from launchdarkly_ai_server.evaluations.api import (
 from launchdarkly_ai_server.evaluations.cost import (
     CostCandidate,
     PricedModel,
+    _cost_tab_url,
     _is_acceptable,
     _is_daily_limit_error,
+    _priced_bedrock_models,
     _recommend,
     _smoke_with_fallback,
+    _validate_explicit_models,
+    approved_bedrock_models,
+    select_cost_candidates,
     smoke_call,
 )
 
@@ -65,8 +70,16 @@ BAD_MODEL_ID = MICRO_ID
 class StandIn:
     """Deterministic ``("Bedrock", "messages")`` handler that records its calls."""
 
-    def __init__(self, failing_models: frozenset[str] = frozenset()) -> None:
+    def __init__(
+        self,
+        failing_models: frozenset[str] = frozenset(),
+        generation_failures: frozenset[str] = frozenset(),
+    ) -> None:
+        # Fails every call (smoke and generation) for these model ids.
         self.failing_models = failing_models
+        # Passes the smoke call but fails generation for these model ids.
+        self.generation_failures = generation_failures
+        self.smoked: list[str] = []
         self.generated_by: list[str] = []
         self.handler = create_handler(("Bedrock", "messages"), self._call)
 
@@ -79,6 +92,8 @@ class StandIn:
         history: Any = None,
     ) -> dict[str, Any]:
         model_id = str(config["model"]["name"])
+        if user_input is None:  # the smoke call, recorded even when it fails
+            self.smoked.append(model_id)
         if model_id in self.failing_models:
             raise RuntimeError(f"AccessDeniedException: no access to {model_id}\nx")
         if variables and "formatting_instructions" in variables:
@@ -87,10 +102,12 @@ class StandIn:
                 "output": json.dumps({"score": score, "reasoning": "ok"}),
                 "usage": {"input_tokens": 5, "output_tokens": 1},
             }
-        if user_input is None:  # the smoke call
+        if user_input is None:
             return {"output": "ok", "usage": {"input_tokens": 3, "output_tokens": 1}}
+        if model_id in self.generation_failures:
+            raise RuntimeError(f"ThrottlingException: {model_id} is overloaded")
         self.generated_by.append(model_id)
-        tokens_in, tokens_out = MODEL_TOKENS[model_id]
+        tokens_in, tokens_out = MODEL_TOKENS.get(model_id, (8, 2))
         text = "BAD answer" if model_id == BAD_MODEL_ID else "good answer"
         return {
             "output": text,
@@ -381,6 +398,209 @@ def test_failed_smoke_call_names_model_and_region(
     )
 
 
+FLAG_KEY = "enable-ai-config-cost-optimization"
+DEV_FLAG_URL = f"http://localhost:8765/dev/projects/default/overrides/{FLAG_KEY}"
+
+
+def _set_local_flag(value: bool) -> None:
+    response = urllib_transport(
+        "PUT",
+        DEV_FLAG_URL,
+        {"Content-Type": "application/json"},
+        json.dumps(value).encode(),
+        10.0,
+    )
+    assert response.status < 300, f"flag override PUT failed: {response.status}"
+
+
+def _wait_for_features_flag(stack: Stack, expected: bool) -> None:
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        if stack.evals._runner._cost_optimization_enabled(stack.project) is expected:
+            return
+        time.sleep(1)
+    raise AssertionError(f"features route never reported costOptimization={expected}")
+
+
+@live
+def test_flag_off_raises_not_enabled_before_any_run(stack: Stack) -> None:
+    stand_in = StandIn()
+    evaluation_key = f"cost-flag-off-{secrets.token_hex(3)}"
+    _set_local_flag(False)
+    try:
+        _wait_for_features_flag(stack, False)
+        with pytest.raises(CostOptimizationNotEnabledError):
+            asyncio.run(
+                stack.evals.optimize_cost(
+                    ai_config=AIConfig(stack.config_key, stack.variation_key),
+                    dataset=stack.dataset_key,
+                    handlers=[stand_in.handler],
+                    key=evaluation_key,
+                )
+            )
+    finally:
+        _set_local_flag(True)
+        _wait_for_features_flag(stack, True)
+    assert issubclass(CostOptimizationNotEnabledError, CostOptimizationError)
+    assert stand_in.smoked == [] and stand_in.generated_by == []
+    assert (
+        stack.evals._runner._get_offline_evaluation(stack.project, evaluation_key)
+        is None
+    )
+
+
+@live
+@pytest.mark.parametrize(
+    "models",
+    [[HAIKU_KEY], ["Bedrock.not-an-approved-model"], [LITE_KEY, HAIKU_KEY]],
+    ids=["baseline", "unapproved", "baseline-among-valid"],
+)
+def test_invalid_models_fail_before_any_run(stack: Stack, models: list[str]) -> None:
+    stand_in = StandIn()
+    evaluation_key = f"cost-bad-models-{secrets.token_hex(3)}"
+    with pytest.raises(CostOptimizationError):
+        asyncio.run(
+            stack.evals.optimize_cost(
+                ai_config=AIConfig(stack.config_key, stack.variation_key),
+                dataset=stack.dataset_key,
+                handlers=[stand_in.handler],
+                key=evaluation_key,
+                models=models,
+            )
+        )
+    # Not even the baseline ran: no generation, and no evaluation was created.
+    assert stand_in.generated_by == []
+    assert (
+        stack.evals._runner._get_offline_evaluation(stack.project, evaluation_key)
+        is None
+    )
+
+
+@live
+def test_default_sweep_replaces_a_candidate_that_fails_its_smoke_call(
+    stack: Stack,
+) -> None:
+    runner = stack.evals._runner
+    priced = _priced_bedrock_models(runner._list_model_configs(stack.project))
+    baseline = next(m for m in priced if m.key == HAIKU_KEY)
+    # The stand-in reports 20 input and 10 output tokens per baseline row.
+    picked = select_cost_candidates(
+        baseline, priced, approved_bedrock_models(), 20, 10, limit=5
+    )
+    assert len(picked) == 5
+    doomed = picked[2].model
+    stand_in = StandIn(failing_models=frozenset({doomed.model_id}))
+
+    result = asyncio.run(
+        stack.evals.optimize_cost(
+            ai_config=AIConfig(stack.config_key, stack.variation_key),
+            dataset=stack.dataset_key,
+            handlers=[stand_in.handler],
+        )
+    )
+
+    keys = [candidate.model_config_key for candidate in result.candidates]
+    assert len(keys) == 5 and len(set(keys)) == 5
+    assert doomed.key not in keys
+    assert doomed.model_id not in stand_in.generated_by
+    assert doomed.model_id in stand_in.smoked  # it was tried, and failed
+    approved = set(approved_bedrock_models())
+    assert set(keys) <= approved and HAIKU_KEY not in keys
+    # The replacement is a model that was not among the original picks.
+    replacements = set(keys) - {c.model.key for c in picked}
+    assert len(replacements) == 1
+    assert all(
+        candidate.run_id and not candidate.error for candidate in result.candidates
+    )
+    assert result.stopped_early is None
+
+
+@live
+def test_a_candidate_run_that_raises_is_reported_and_the_sweep_goes_on(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_run = stack.evals.run
+
+    async def run(**kwargs: Any) -> Any:
+        if kwargs.get("generation", {}).get("model") == LITE_ID:
+            raise RuntimeError("the run blew up")
+        return await real_run(**kwargs)
+
+    monkeypatch.setattr(stack.evals, "run", run)
+    stand_in = StandIn()
+    result = asyncio.run(
+        stack.evals.optimize_cost(
+            ai_config=AIConfig(stack.config_key, stack.variation_key),
+            dataset=stack.dataset_key,
+            handlers=[stand_in.handler],
+            models=[LITE_KEY, MICRO_KEY],
+        )
+    )
+    lite, micro = result.candidates
+    assert lite.model_config_key == LITE_KEY
+    assert lite.error is not None and "the run blew up" in lite.error
+    assert lite.run_id is None and not lite.acceptable
+    assert micro.model_config_key == MICRO_KEY and micro.run_id and micro.error is None
+    assert result.stopped_early is None
+    assert result.recommended is None  # Micro fails its verdict, Lite never ran
+
+
+@live
+def test_a_candidate_run_with_no_generated_rows_is_an_error_result(
+    stack: Stack,
+) -> None:
+    stand_in = StandIn(generation_failures=frozenset({LITE_ID}))
+    result = asyncio.run(
+        stack.evals.optimize_cost(
+            ai_config=AIConfig(stack.config_key, stack.variation_key),
+            dataset=stack.dataset_key,
+            handlers=[stand_in.handler],
+            models=[LITE_KEY],
+        )
+    )
+    (lite,) = result.candidates
+    # Every row errored, so no usage was reported and it cannot be priced.
+    assert lite.error is not None and "no generation tokens" in lite.error
+    assert not lite.acceptable
+    assert result.recommended is None
+
+
+@live
+def test_daily_token_limit_stops_the_sweep(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_run = stack.evals.run
+    attempted: list[str] = []
+
+    async def run(**kwargs: Any) -> Any:
+        model = kwargs.get("generation", {}).get("model")
+        if model is None:
+            return await real_run(**kwargs)
+        attempted.append(str(model))
+        raise LDApiError(
+            429,
+            "POST",
+            "/runs",
+            '{"code":"token_limit_exceeded","message":"You\'ve reached your daily '
+            'token limit. Please wait until the limit resets."}',
+        )
+
+    monkeypatch.setattr(stack.evals, "run", run)
+    result = asyncio.run(
+        stack.evals.optimize_cost(
+            ai_config=AIConfig(stack.config_key, stack.variation_key),
+            dataset=stack.dataset_key,
+            handlers=[StandIn().handler],
+            models=[LITE_KEY, MICRO_KEY],
+        )
+    )
+    assert result.stopped_early == "daily_token_limit"
+    assert attempted == [LITE_ID]  # Micro was never tried
+    (lite,) = result.candidates
+    assert lite.error is not None and "daily token limit" in lite.error
+    assert result.baseline.run_id  # the baseline result survives
+
+
 # ---------------------------------------------------------------------------
 # Unit tests: no stack needed
 # ---------------------------------------------------------------------------
@@ -401,26 +621,6 @@ class FakeTransport:
     ) -> HttpResponse:
         self.requests.append((method, url))
         return HttpResponse(status=self.status, body=json.dumps(self.body))
-
-
-async def test_flag_off_raises_not_enabled_before_any_run() -> None:
-    transport = FakeTransport(200, {"costOptimization": False})
-    evals = EvaluationsModule(
-        LDApiClient(api_key="token", transport=transport), "proj", "sdk-key"
-    )
-    stand_in = StandIn()
-    with pytest.raises(CostOptimizationNotEnabledError):
-        await evals.optimize_cost(
-            ai_config=AIConfig("cfg", "var"),
-            dataset="ds",
-            handlers=[stand_in.handler],
-        )
-    assert len(transport.requests) == 1
-    assert transport.requests[0][0] == "GET"
-    assert transport.requests[0][1].endswith(
-        "/projects/proj/offline-evaluations/features"
-    )
-    assert issubclass(CostOptimizationNotEnabledError, CostOptimizationError)
 
 
 async def test_features_route_404_raises_not_enabled_before_any_run() -> None:
@@ -617,3 +817,38 @@ async def test_smoke_fallback_gives_up_when_no_model_works() -> None:
     assert picked is None
     assert set(reasons) == {"Bedrock.a", "Bedrock.b"}
     assert spare == []
+
+
+def test_validate_explicit_models_rejects_bad_keys_before_any_run() -> None:
+    approved = approved_bedrock_models()
+    by_key = {key: _model_for(key) for key in approved[:3]}
+    baseline = by_key[approved[0]]
+    priced = list(by_key.values())
+    assert [
+        m.key for m in _validate_explicit_models([approved[1]], baseline, priced)
+    ] == [approved[1]]
+    with pytest.raises(CostOptimizationError, match="not an approved"):
+        _validate_explicit_models(["Bedrock.nope"], baseline, priced)
+    with pytest.raises(CostOptimizationError, match="no price"):
+        _validate_explicit_models([approved[5]], baseline, priced)
+    with pytest.raises(CostOptimizationError, match="baseline"):
+        _validate_explicit_models([baseline.key], baseline, priced)
+    with pytest.raises(CostOptimizationError, match="at least one"):
+        _validate_explicit_models([], baseline, priced)
+    # A repeated key is one model.
+    assert (
+        len(_validate_explicit_models([approved[1], approved[1]], baseline, priced))
+        == 1
+    )
+
+
+def _model_for(key: str) -> PricedModel:
+    return PricedModel(key, key.removeprefix("Bedrock."), "Bedrock", 1e-6, 5e-6)
+
+
+def test_cost_tab_url_encodes_keys() -> None:
+    url = _cost_tab_url("https://ld.example", "my proj", "a/b c", "v&1=x", "ds-id")
+    assert url == (
+        "https://ld.example/projects/my%20proj/ai/evaluations"
+        "?view=cost&configKey=a%2Fb%20c&variationKey=v%261%3Dx&datasetId=ds-id"
+    )
