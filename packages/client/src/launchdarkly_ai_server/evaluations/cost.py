@@ -12,7 +12,7 @@ import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib import resources
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from launchdarkly_ai_server.evaluations.api import (
     CostOptimizationError,
@@ -21,11 +21,13 @@ from launchdarkly_ai_server.evaluations.api import (
     LDApiError,
     segment,
 )
+from launchdarkly_ai_server.evaluations.criteria import Criterion, Judge
 from launchdarkly_ai_server.evaluations.runner import (
     EvalHandler,
     describe_handlers,
     select_eval_handler,
 )
+from launchdarkly_ai_server.evaluations.tools import EvalTool, validate_tools
 from launchdarkly_ai_server.evaluations.types import (
     AIConfig,
     AIConfigVariation,
@@ -249,22 +251,63 @@ def _aws_region() -> str:
     return region or "unknown (AWS_REGION is not set)"
 
 
+_SMOKE_PROMPT = "Reply with ok"
+_SMOKE_INSTRUCTIONS = "This is a connectivity check. Reply with ok."
+_SMOKE_TOOL = "ping"
+# Room for a tool call, should the model make one, so it is not cut short.
+_SMOKE_TOOL_MAX_TOKENS = 64
+
+
+def _smoke_tool(_arguments: Any = None) -> str:
+    return "ok"
+
+
 async def smoke_call(
-    handler: EvalHandler, model_id: str, provider: str = BEDROCK
+    handler: EvalHandler,
+    model_id: str,
+    provider: str = BEDROCK,
+    *,
+    mode: Literal["agent", "messages"] = "messages",
+    with_tool: bool = False,
 ) -> str | None:
     """Send one tiny request through *handler*.
+
+    In ``"messages"`` mode the request is one user message; in ``"agent"``
+    mode it is instructions plus a user input, as an agent handler expects.
+    ``with_tool`` also offers one trivial tool, so a model without tool use
+    fails here instead of on every row of its run.
 
     Returns ``None`` on success, otherwise ``"ExceptionClass: first line of the
     message"``. It never raises and never returns more than that one line, so a
     caller can show the reason without leaking anything else.
     """
-    config = {
+    max_tokens = _SMOKE_TOOL_MAX_TOKENS if with_tool else 5
+    config: dict[str, Any] = {
         "provider": {"name": provider},
-        "model": {"name": model_id, "parameters": {"max_tokens": 5}},
-        "messages": [{"role": "user", "content": "Reply with ok"}],
+        "model": {"name": model_id, "parameters": {"max_tokens": max_tokens}},
     }
+    user_input: str | None = None
+    if mode == "agent":
+        config["instructions"] = _SMOKE_INSTRUCTIONS
+        user_input = _SMOKE_PROMPT
+    else:
+        config["messages"] = [{"role": "user", "content": _SMOKE_PROMPT}]
+    tool_handlers: dict[str, Any] | None = None
+    if with_tool:
+        config["tools"] = {
+            _SMOKE_TOOL: {
+                "description": "Returns ok. Only call it when asked to.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string", "description": "Any text."}
+                    },
+                },
+            }
+        }
+        tool_handlers = {_SMOKE_TOOL: _smoke_tool}
     try:
-        await handler(config)
+        await handler(config, user_input, tool_handlers)
     except Exception as exc:  # any failure is reported, never raised
         lines = str(exc).splitlines()
         first = lines[0].strip()[:_MAX_REASON_LENGTH] if lines else ""
@@ -372,6 +415,8 @@ def _validate_sweep_arguments(
     ai_config: AIConfig,
     dataset: str,
     handlers: Sequence[EvalHandler],
+    tools: Sequence[EvalTool] | None,
+    criteria: Sequence[Criterion] | None,
     key: str | None,
     max_candidates: int,
     quality_tolerance: float,
@@ -395,6 +440,9 @@ def _validate_sweep_arguments(
             poll_timeout_seconds=0,
         )
         pool = module._validate_handlers(None, handlers)
+        validate_tools(list(tools or []), module.project_key)
+        if criteria is not None:
+            module._validate_criteria(list(criteria))
     except CostOptimizationError:
         raise
     except EvaluationsError as error:
@@ -534,6 +582,8 @@ async def run_cost_optimization(
     ai_config: AIConfig,
     dataset: str,
     handlers: Sequence[EvalHandler],
+    tools: Sequence[EvalTool] | None,
+    criteria: Sequence[Criterion] | None,
     key: str | None,
     max_candidates: int,
     models: Sequence[str] | None,
@@ -549,11 +599,14 @@ async def run_cost_optimization(
         ai_config=ai_config,
         dataset=dataset,
         handlers=handlers,
+        tools=tools,
+        criteria=criteria,
         key=key,
         max_candidates=max_candidates,
         quality_tolerance=quality_tolerance,
         concurrency=concurrency,
     )
+    run_criteria = list(criteria) if criteria is not None else None
     project = module.project_key
     runner = module._runner
 
@@ -563,11 +616,14 @@ async def run_cost_optimization(
             "Cost optimization is not enabled for this LaunchDarkly project"
         )
     mode = await asyncio.to_thread(runner._fetch_ai_config_mode, project, ai_config.key)
-    if mode != "completion":
+    if mode not in ("completion", "agent"):
         raise CostOptimizationError(
             f"AI Config {ai_config.key!r} is in {mode!r} mode. Cost "
-            "optimization supports completion-mode variations only."
+            "optimization supports completion-mode and agent-mode variations only."
         )
+    handler_mode: Literal["agent", "messages"] = (
+        "agent" if mode == "agent" else "messages"
+    )
     latest = await asyncio.to_thread(
         runner._fetch_config_variation, project, ai_config.key, ai_config.variation
     )
@@ -596,17 +652,25 @@ async def run_cost_optimization(
     dataset_ref = await asyncio.to_thread(runner._fetch_dataset, project, dataset)
     if not dataset_ref.id:
         raise CostOptimizationError(f"Dataset {dataset!r} has no id in LaunchDarkly")
-    judge_keys = AIConfigVariation.from_api(latest, model_config).judge_keys
+    # The judges that run: those in criteria when given, else the variation's.
+    judge_keys = (
+        [c.key for c in run_criteria if isinstance(c, Judge)]
+        if run_criteria is not None
+        else AIConfigVariation.from_api(latest, model_config).judge_keys
+    )
     await _check_judges(module, project, judge_keys)
-    handler = select_eval_handler(pool, BEDROCK, "messages")
+    handler = select_eval_handler(pool, BEDROCK, handler_mode)
     if handler is None:
         raise CostOptimizationError(
-            f"No handler provides for ({BEDROCK!r}, 'messages'). The handlers "
-            f"provide for: {describe_handlers(pool)}."
+            f"No handler provides for ({BEDROCK!r}, {handler_mode!r}). The "
+            f"handlers provide for: {describe_handlers(pool)}."
         )
+    with_tool = bool(tools)
 
     async def smoke(model: PricedModel) -> str | None:
-        return await smoke_call(handler, model.model_id)
+        return await smoke_call(
+            handler, model.model_id, mode=handler_mode, with_tool=with_tool
+        )
 
     reason = await smoke(baseline_model)
     if reason is not None:
@@ -619,6 +683,8 @@ async def run_cost_optimization(
             dataset=dataset,
             ai_config=ai_config,
             handlers=pool,
+            tools=tools,
+            criteria=run_criteria,
             concurrency=concurrency,
         )
     except Exception as error:
@@ -722,6 +788,8 @@ async def run_cost_optimization(
                 ai_config=ai_config,
                 generation={"provider": BEDROCK, "model": model.model_id},
                 handlers=pool,
+                tools=tools,
+                criteria=run_criteria,
                 concurrency=concurrency,
             )
         except Exception as error:

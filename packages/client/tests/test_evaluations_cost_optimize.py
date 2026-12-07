@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import secrets
 import time
 import urllib.parse
+from collections import Counter
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -18,9 +20,13 @@ from launchdarkly_ai_server.evaluations import (
     CostOptimizationError,
     CostOptimizationNotEnabledError,
     CostOptimizationResult,
+    DatasetRow,
+    EvalTool,
     EvaluationsModule,
+    Judge,
     LDApiError,
     ModelCostResult,
+    Scorer,
     init_evaluations,
 )
 from launchdarkly_ai_server.evaluations.api import (
@@ -42,6 +48,7 @@ from launchdarkly_ai_server.evaluations.cost import (
     select_cost_candidates,
     smoke_call,
 )
+from launchdarkly_ai_server.trajectory import ToolInvocation
 
 live = pytest.mark.skipif(
     os.environ.get("LD_COST_IT") != "1", reason="needs the local cost stack"
@@ -177,17 +184,21 @@ def _create_completion_config(project: str, key: str, judge_key: str) -> None:
     )
 
 
-def _create_dataset(project: str, key: str) -> str:
+QA_ROWS: list[dict[str, Any]] = [
+    {"input": "What is 2+2?", "expected_output": "4"},
+    {"input": "Capital of France?", "expected_output": "Paris"},
+    {"input": "Color of the sky?", "expected_output": "blue"},
+]
+
+
+def _create_dataset(
+    project: str, key: str, rows: list[dict[str, Any]] = QA_ROWS
+) -> str:
     created = _rest(
         "POST",
         f"/internal/projects/{project}/datasets",
         {"name": key, "key": key, "format": "jsonl", "filename": "rows.jsonl"},
     )
-    rows = [
-        {"input": "What is 2+2?", "expected_output": "4"},
-        {"input": "Capital of France?", "expected_output": "Paris"},
-        {"input": "Color of the sky?", "expected_output": "blue"},
-    ]
     upload = created["upload"]
     response = urllib_transport(
         upload["uploadMethod"],
@@ -607,6 +618,329 @@ def test_daily_token_limit_stops_the_sweep(
 
 
 # ---------------------------------------------------------------------------
+# Agent mode with tools
+# ---------------------------------------------------------------------------
+
+AGENT_ROWS: list[dict[str, Any]] = [
+    {"input": "What is the weather in Denver?", "expected_output": "get_weather"},
+    {
+        "input": "Any weather alerts in Colorado?",
+        "expected_output": "get_alerts",
+        "metadata": {"also_allowed": ["get_weather"]},
+    },
+    {"input": "What causes a rainbow?", "expected_output": "none"},
+]
+# Calls get_alerts for every row, so it passes only the alerts row.
+WRONG_TOOL_MODEL_ID = MICRO_ID
+
+
+class AgentStandIn:
+    """Deterministic ``("Bedrock", "agent")`` handler that calls the run's tools.
+
+    It picks a tool from the question, as a model would, and calls it through
+    the ``tool_handlers`` it is given, so the run records the call.
+    """
+
+    def __init__(self, no_tool_use: frozenset[str] = frozenset()) -> None:
+        # Models that reject any request offering tools, as Bedrock does for a
+        # model without tool use.
+        self.no_tool_use = no_tool_use
+        self.smoke_configs: list[Mapping[str, Any]] = []
+        self.smoke_tool_results: list[Any] = []
+        self.generation_configs: list[Mapping[str, Any]] = []
+        self.generated_by: list[str] = []
+        self.handler = create_handler(("Bedrock", "agent"), self._call)
+
+    async def _call(
+        self,
+        config: Mapping[str, Any],
+        user_input: Any = None,
+        tool_handlers: Any = None,
+        variables: Any = None,
+        history: Any = None,
+    ) -> dict[str, Any]:
+        model_id = str(config["model"]["name"])
+        smoke = not str(user_input).endswith("?")
+        if smoke:
+            self.smoke_configs.append(config)
+        if config.get("tools") and model_id in self.no_tool_use:
+            raise RuntimeError(
+                f"ValidationException: {model_id} does not support tool use\nx"
+            )
+        if smoke:
+            for name in config.get("tools") or {}:
+                self.smoke_tool_results.append(
+                    await _maybe_await(tool_handlers[name]({}))
+                )
+            return {"output": "ok", "usage": {"input_tokens": 3, "output_tokens": 1}}
+        self.generation_configs.append(config)
+        self.generated_by.append(model_id)
+        question = str(user_input).lower()
+        if model_id == WRONG_TOOL_MODEL_ID or "alert" in question:
+            await _maybe_await(tool_handlers["get_alerts"]({"region": "CO"}))
+        elif "weather" in question:
+            await _maybe_await(tool_handlers["get_weather"]({"city": "Denver"}))
+        tokens_in, tokens_out = MODEL_TOKENS.get(model_id, (8, 2))
+        return {
+            "output": "an answer",
+            "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out},
+        }
+
+
+async def _maybe_await(value: Any) -> Any:
+    return await value if inspect.isawaitable(value) else value
+
+
+def _weather_tools() -> list[EvalTool]:
+    def get_weather(args: dict[str, Any]) -> str:
+        return f"sunny in {args['city']}"
+
+    def get_alerts(args: dict[str, Any]) -> str:
+        return f"no alerts in {args['region']}"
+
+    return [
+        EvalTool(
+            key="get_weather",
+            implementation=get_weather,
+            schema={"type": "object", "properties": {"city": {"type": "string"}}},
+            description="Current weather in a city.",
+        ),
+        EvalTool(
+            key="get_alerts",
+            implementation=get_alerts,
+            schema={"type": "object", "properties": {"region": {"type": "string"}}},
+            description="Severe weather alerts for a US state.",
+        ),
+    ]
+
+
+def called_expected_tools(
+    row: DatasetRow, output: Any, tool_calls: list[ToolInvocation]
+) -> float:
+    """``tool_eval.py``'s rule: ``expected`` is a comma-separated list of tools
+    or ``none``. Every listed tool answered (no error) at least as often as it
+    is listed, and no tool outside it and ``metadata.also_allowed`` was called.
+    """
+    expected = str(row.expected_output)
+    if expected == "none":
+        return 0.0 if tool_calls else 1.0
+    wanted = Counter(expected.split(","))
+    answered = Counter(
+        call.name
+        for call in tool_calls
+        if call.error is None
+        and call.result
+        and not str(call.result).startswith("Error:")
+    )
+    allowed = set((row.metadata or {}).get("also_allowed", []))
+    unexpected = {call.name for call in tool_calls} - wanted.keys() - allowed
+    passed = not unexpected and all(answered[t] >= n for t, n in wanted.items())
+    return 1.0 if passed else 0.0
+
+
+TOOL_SCORER = Scorer(name="called-expected-tools", fn=called_expected_tools)
+
+
+def _create_agent_config(project: str, key: str) -> None:
+    _rest(
+        "POST",
+        f"/api/v2/projects/{project}/ai-configs",
+        {"key": key, "name": key, "mode": "agent"},
+    )
+    _rest(
+        "POST",
+        f"/api/v2/projects/{project}/ai-configs/{key}/variations",
+        {
+            "key": "base",
+            "name": "base",
+            "modelConfigKey": HAIKU_KEY,
+            "instructions": "You are a weather assistant. Use the tools for live data.",
+        },
+    )
+
+
+@dataclass
+class AgentStack:
+    project: str
+    config_key: str
+    dataset_key: str
+    evals: EvaluationsModule
+
+
+@pytest.fixture(scope="module")
+def agent_stack() -> Iterator[AgentStack]:
+    if os.environ.get("LD_COST_IT") != "1":
+        pytest.skip("needs the local cost stack")
+    project = os.environ["LD_PROJECT_KEY"]
+    suffix = secrets.token_hex(3)
+    config_key = f"cost-agent-cfg-{suffix}"
+    dataset_key = f"cost-agent-ds-{suffix}"
+    _create_agent_config(project, config_key)
+    _create_dataset(project, dataset_key, AGENT_ROWS)
+    yield AgentStack(project, config_key, dataset_key, init_evaluations())
+
+
+@pytest.fixture(scope="module")
+def agent_sweep(
+    agent_stack: AgentStack,
+) -> Iterator[tuple[CostOptimizationResult, AgentStandIn]]:
+    stand_in = AgentStandIn()
+    result = asyncio.run(
+        agent_stack.evals.optimize_cost(
+            ai_config=AIConfig(agent_stack.config_key, "base"),
+            dataset=agent_stack.dataset_key,
+            handlers=[stand_in.handler],
+            tools=_weather_tools(),
+            criteria=[TOOL_SCORER],
+            models=[LITE_KEY, MICRO_KEY],
+        )
+    )
+    yield result, stand_in
+
+
+@live
+def test_agent_sweep_scores_tool_calls_and_recommends(
+    agent_sweep: tuple[CostOptimizationResult, AgentStandIn],
+) -> None:
+    result, stand_in = agent_sweep
+    baseline = result.baseline
+    lite, micro = result.candidates
+    assert [
+        baseline.model_config_key,
+        lite.model_config_key,
+        micro.model_config_key,
+    ] == [
+        HAIKU_KEY,
+        LITE_KEY,
+        MICRO_KEY,
+    ]
+    assert baseline.pass_rate == 1.0 and baseline.verdict == "pass"
+    assert baseline.input_tokens == 3 * MODEL_TOKENS[HAIKU_ID][0]
+    assert lite.pass_rate == 1.0 and lite.acceptable
+    # Micro calls get_alerts for every row: only the alerts row passes.
+    assert micro.pass_rate == pytest.approx(1 / 3)
+    assert micro.verdict == "fail" and not micro.acceptable
+    assert result.recommended is not None
+    assert result.recommended.model_config_key == LITE_KEY
+    assert set(stand_in.generated_by) == {HAIKU_ID, LITE_ID, MICRO_ID}
+
+
+@live
+def test_agent_sweep_gives_every_run_the_tools_and_instructions(
+    agent_sweep: tuple[CostOptimizationResult, AgentStandIn],
+) -> None:
+    _, stand_in = agent_sweep
+    assert len(stand_in.generation_configs) == 9
+    for config in stand_in.generation_configs:
+        assert set(config["tools"]) == {"get_weather", "get_alerts"}
+        assert config["instructions"].startswith("You are a weather assistant.")
+
+
+@live
+def test_agent_smoke_calls_offer_one_trivial_tool(
+    agent_sweep: tuple[CostOptimizationResult, AgentStandIn],
+) -> None:
+    _, stand_in = agent_sweep
+    smoked = [config["model"]["name"] for config in stand_in.smoke_configs]
+    assert smoked == [HAIKU_ID, LITE_ID, MICRO_ID]
+    for config in stand_in.smoke_configs:
+        assert config["provider"] == {"name": "Bedrock"}
+        assert list(config["tools"]) == ["ping"]
+        assert config["instructions"]
+    assert stand_in.smoke_tool_results == ["ok", "ok", "ok"]
+
+
+@live
+def test_agent_mode_without_an_agent_handler_fails_preflight(
+    agent_stack: AgentStack,
+) -> None:
+    messages_only = StandIn()
+    evaluation_key = f"cost-agent-nohandler-{secrets.token_hex(3)}"
+    with pytest.raises(CostOptimizationError, match=r"\('Bedrock', 'agent'\)"):
+        asyncio.run(
+            agent_stack.evals.optimize_cost(
+                ai_config=AIConfig(agent_stack.config_key, "base"),
+                dataset=agent_stack.dataset_key,
+                handlers=[messages_only.handler],
+                tools=_weather_tools(),
+                criteria=[TOOL_SCORER],
+                key=evaluation_key,
+            )
+        )
+    assert messages_only.smoked == [] and messages_only.generated_by == []
+    assert (
+        agent_stack.evals._runner._get_offline_evaluation(
+            agent_stack.project, evaluation_key
+        )
+        is None
+    )
+
+
+@live
+def test_a_candidate_without_tool_use_fails_its_smoke_call(
+    agent_stack: AgentStack,
+) -> None:
+    stand_in = AgentStandIn(no_tool_use=frozenset({MICRO_ID}))
+    result = asyncio.run(
+        agent_stack.evals.optimize_cost(
+            ai_config=AIConfig(agent_stack.config_key, "base"),
+            dataset=agent_stack.dataset_key,
+            handlers=[stand_in.handler],
+            tools=_weather_tools(),
+            criteria=[TOOL_SCORER],
+            models=[MICRO_KEY],
+        )
+    )
+    (micro,) = result.candidates
+    assert micro.run_id is None and not micro.acceptable
+    assert micro.error is not None and "does not support tool use" in micro.error
+    assert MICRO_ID not in stand_in.generated_by
+    assert result.recommended is None
+
+
+@live
+def test_a_baseline_without_tool_use_fails_preflight(
+    agent_stack: AgentStack,
+) -> None:
+    stand_in = AgentStandIn(no_tool_use=frozenset({HAIKU_ID}))
+    evaluation_key = f"cost-agent-notools-{secrets.token_hex(3)}"
+    with pytest.raises(CostOptimizationError, match="does not support tool use"):
+        asyncio.run(
+            agent_stack.evals.optimize_cost(
+                ai_config=AIConfig(agent_stack.config_key, "base"),
+                dataset=agent_stack.dataset_key,
+                handlers=[stand_in.handler],
+                tools=_weather_tools(),
+                criteria=[TOOL_SCORER],
+                key=evaluation_key,
+            )
+        )
+    assert stand_in.generated_by == []
+    assert (
+        agent_stack.evals._runner._get_offline_evaluation(
+            agent_stack.project, evaluation_key
+        )
+        is None
+    )
+
+
+@live
+def test_a_non_bedrock_judge_in_criteria_fails_preflight(stack: Stack) -> None:
+    stand_in = StandIn()
+    with pytest.raises(CostOptimizationError) as raised:
+        asyncio.run(
+            stack.evals.optimize_cost(
+                ai_config=AIConfig(stack.config_key, stack.variation_key),
+                dataset=stack.dataset_key,
+                handlers=[stand_in.handler],
+                criteria=[Judge(key=stack.other_judge_key)],
+            )
+        )
+    assert stack.other_judge_key in str(raised.value)
+    assert stand_in.smoked == [] and stand_in.generated_by == []
+
+
+# ---------------------------------------------------------------------------
 # Unit tests: no stack needed
 # ---------------------------------------------------------------------------
 
@@ -694,6 +1028,62 @@ async def test_smoke_call_sends_one_small_completion_request() -> None:
             "messages": [{"role": "user", "content": "Reply with ok"}],
         }
     ]
+
+
+async def test_agent_smoke_call_sends_instructions_and_a_question() -> None:
+    seen: list[tuple[Mapping[str, Any], Any, Any]] = []
+
+    async def handler(
+        config: Mapping[str, Any], user_input: Any = None, tool_handlers: Any = None
+    ) -> dict[str, Any]:
+        seen.append((config, user_input, tool_handlers))
+        return {"output": "ok", "usage": {}}
+
+    assert await smoke_call(handler, MICRO_ID, mode="agent") is None  # type: ignore[arg-type]
+    ((config, user_input, tool_handlers),) = seen
+    assert config["provider"] == {"name": "Bedrock"}
+    assert config["model"]["name"] == MICRO_ID
+    assert config["instructions"]
+    assert "messages" not in config and "tools" not in config
+    assert user_input == "Reply with ok"
+    assert not tool_handlers
+
+
+async def test_smoke_call_with_tools_offers_one_trivial_tool() -> None:
+    seen: list[tuple[Mapping[str, Any], Any]] = []
+
+    async def handler(
+        config: Mapping[str, Any], user_input: Any = None, tool_handlers: Any = None
+    ) -> dict[str, Any]:
+        seen.append((config, tool_handlers))
+        return {"output": "ok", "usage": {}}
+
+    for mode in ("agent", "messages"):
+        assert (
+            await smoke_call(handler, MICRO_ID, mode=mode, with_tool=True)  # type: ignore[arg-type]
+            is None
+        )
+    for config, tool_handlers in seen:
+        assert list(config["tools"]) == ["ping"]
+        assert config["tools"]["ping"]["parameters"]["type"] == "object"
+        assert list(tool_handlers) == ["ping"]
+        assert tool_handlers["ping"]({}) == "ok"
+    # The messages smoke call is the completion one, plus the tool.
+    messages_config = seen[1][0]
+    assert messages_config["messages"] == [{"role": "user", "content": "Reply with ok"}]
+
+
+async def test_smoke_call_reports_a_model_without_tool_use() -> None:
+    async def no_tools(config: Mapping[str, Any], *_: Any) -> Any:
+        if config.get("tools"):
+            raise RuntimeError(
+                "ValidationException: This model doesn't support tool use."
+            )
+        return {"output": "ok", "usage": {}}
+
+    assert await smoke_call(no_tools, MICRO_ID, mode="agent") is None  # type: ignore[arg-type]
+    reason = await smoke_call(no_tools, MICRO_ID, mode="agent", with_tool=True)  # type: ignore[arg-type]
+    assert reason is not None and "doesn't support tool use" in reason
 
 
 async def test_smoke_call_reports_failure_reason() -> None:

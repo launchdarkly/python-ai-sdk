@@ -35,6 +35,8 @@ FORWARDED_LISTS: dict[str, set[str]] = {
     "launchdarkly_ai_openai_agents.handler": {"_MODEL_SETTINGS_FORWARDED_KEYS"},
     "launchdarkly_ai_openai_messages.handler": {"_RESPONSES_FORWARDED_KEYS"},
     "launchdarkly_ai_litellm_agents.handler": {"_MODEL_SETTINGS_FORWARDED_KEYS"},
+    # Delegates to the core handler above, which forwards the parameters.
+    "launchdarkly_ai_litellm_agents.cost_optimize": set(),
     "launchdarkly_ai_litellm_messages.handler": {"_COMPLETION_FORWARDED_KEYS"},
     # Delegates to the core handler above, which forwards the parameters.
     "launchdarkly_ai_litellm_messages.cost_optimize": set(),

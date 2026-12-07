@@ -597,6 +597,8 @@ class EvaluationsModule:
         ai_config: AIConfig,
         dataset: str,
         handlers: Sequence[EvalHandler],
+        tools: Sequence[EvalTool] | None = None,
+        criteria: list[Criterion] | None = None,
         key: str | None = None,
         max_candidates: int = 5,
         models: Sequence[str] | None = None,
@@ -616,11 +618,20 @@ class EvaluationsModule:
         pick them yourself, in which case ``max_candidates`` is not used and
         a model whose smoke call fails is reported, not replaced.
 
-        Only completion-mode variations on Bedrock models whose judges also run
-        on Bedrock are supported. ``handlers`` must include a handler for
-        ``("Bedrock", "messages")``; every model gets a one-request smoke call
+        Completion-mode and agent-mode variations on Bedrock models whose
+        judges also run on Bedrock are supported. ``handlers`` must include a
+        handler for ``("Bedrock", "messages")`` for a completion-mode variation
+        and for ``("Bedrock", "agent")`` for an agent-mode one (plus a messages
+        handler when judges run); every model gets a one-request smoke call
         before its run, and a failing candidate is replaced by the nearest
         unused approved model.
+
+        ``tools`` and ``criteria`` are passed to every run, as in ``run()``.
+        When ``tools`` is given, each smoke call also offers one trivial tool,
+        so a model without tool use fails its smoke call. To score which tools
+        an agent called, pass a :class:`Scorer` whose ``fn`` takes a third
+        ``tool_calls`` parameter. Every :class:`Judge` in ``criteria`` must run
+        on Bedrock.
 
         A candidate is acceptable when its verdict is not ``"fail"`` and its
         pass rate is within ``quality_tolerance`` of the baseline's. The
@@ -639,6 +650,8 @@ class EvaluationsModule:
             ai_config=ai_config,
             dataset=dataset,
             handlers=handlers,
+            tools=tools,
+            criteria=criteria,
             key=key,
             max_candidates=max_candidates,
             models=models,
