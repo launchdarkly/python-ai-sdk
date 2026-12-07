@@ -414,6 +414,11 @@ class EvalRunResult:
     ``generation_usage`` is the sum of the usage the generation handler
     reported for each row this call generated. Judge and scorer usage is not
     included. It is ``None`` when no row reported usage.
+
+    ``provider_errors`` counts the rows whose handler still failed with a
+    transient provider error (unavailable, throttled, connection or timeout)
+    after its retries. They are among ``summary.error_rows``, and LaunchDarkly
+    counts them against the verdict like any other error.
     """
 
     passed: bool
@@ -422,3 +427,4 @@ class EvalRunResult:
     summary: RunSummary
     verdict: EvalVerdict | None = None
     generation_usage: Usage | None = None
+    provider_errors: int = 0

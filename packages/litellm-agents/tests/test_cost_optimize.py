@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import Any
 
+import litellm
+import pytest
 from agents.items import ModelResponse
 from agents.models.interface import Model
 from agents.usage import Usage
@@ -17,6 +19,7 @@ from openai.types.responses import (
 from launchdarkly_ai_litellm_agents.cost_optimize import (
     create_bedrock_agent_cost_handler,
 )
+from launchdarkly_ai_server import provider_retry
 
 
 class FakeBedrockModel(Model):
@@ -127,3 +130,111 @@ async def test_a_model_id_already_routed_is_kept() -> None:
         {**_config("bedrock/amazon.nova-micro-v1:0"), "tools": {}}, "hello", {}
     )
     assert names == ["bedrock/amazon.nova-micro-v1:0"]
+
+
+# ---------------------------------------------------------------------------
+# Transient Bedrock errors are retried, per model call; nothing else is.
+# ---------------------------------------------------------------------------
+
+_BEDROCK = {"llm_provider": "bedrock", "model": "bedrock/us.anthropic.claude-haiku"}
+
+
+@pytest.fixture(autouse=True)
+def no_backoff_wait(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    delays: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(provider_retry, "_sleep", sleep)
+    return delays
+
+
+class FlakyBedrockModel(FakeBedrockModel):
+    """Fails the given model calls (1-based) once each with *error*."""
+
+    def __init__(self, error: BaseException, failing_calls: set[int]) -> None:
+        super().__init__()
+        self.error = error
+        self.failing_calls = failing_calls
+        self.calls = 0
+
+    async def get_response(self, *args: Any, **kwargs: Any) -> ModelResponse:
+        self.calls += 1
+        if self.calls in self.failing_calls:
+            raise self.error
+        return await super().get_response(*args, **kwargs)
+
+
+async def test_a_transient_error_mid_loop_retries_the_model_call_not_the_tools(
+    no_backoff_wait: list[float],
+) -> None:
+    # Call 1 asks for the tool; call 2 (the answer) hits a 503 and is retried.
+    model = FlakyBedrockModel(
+        litellm.ServiceUnavailableError(
+            message="BedrockException - Bedrock is unable to process your request",
+            **_BEDROCK,
+        ),
+        failing_calls={2},
+    )
+    ran: list[dict[str, Any]] = []
+
+    def get_weather(arguments: dict[str, Any]) -> str:
+        ran.append(arguments)
+        return "sunny"
+
+    handler = create_bedrock_agent_cost_handler(
+        "us", model_factory=lambda name, parameters: model
+    )
+    result = await handler(
+        _config("Bedrock.anthropic.claude-haiku"),
+        "Weather in Denver?",
+        {"get_weather": get_weather},
+    )
+
+    assert result["output"] == "It is sunny."
+    assert model.calls == 3
+    assert ran == [{"city": "Denver"}]
+    assert len(no_backoff_wait) == 1
+
+
+async def test_a_rate_limit_on_the_first_call_is_retried() -> None:
+    model = FlakyBedrockModel(
+        litellm.RateLimitError(message="ThrottlingException", **_BEDROCK),
+        failing_calls={1, 2},
+    )
+    handler = create_bedrock_agent_cost_handler(
+        "us", model_factory=lambda name, parameters: model
+    )
+
+    result = await handler(
+        {**_config("Bedrock.anthropic.claude-haiku"), "tools": {}}, "hello", {}
+    )
+
+    assert result["output"] == "It is sunny."
+    assert model.calls == 3
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        litellm.AuthenticationError(message="bad token", **_BEDROCK),
+        litellm.BadRequestError(message="invalid model identifier", **_BEDROCK),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+async def test_auth_and_bad_request_errors_are_not_retried(
+    error: BaseException, no_backoff_wait: list[float]
+) -> None:
+    model = FlakyBedrockModel(error, failing_calls={1})
+    handler = create_bedrock_agent_cost_handler(
+        "us", model_factory=lambda name, parameters: model
+    )
+
+    with pytest.raises(type(error)):
+        await handler(
+            {**_config("Bedrock.anthropic.claude-haiku"), "tools": {}}, "hello", {}
+        )
+
+    assert model.calls == 1
+    assert no_backoff_wait == []

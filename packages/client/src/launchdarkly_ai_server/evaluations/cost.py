@@ -45,6 +45,9 @@ BEDROCK = "Bedrock"
 DAILY_TOKEN_LIMIT = "daily_token_limit"
 _DAILY_LIMIT_PHRASE = "daily token limit"
 _PASS_RATE_EPSILON = 1e-9
+#: A run with more than this share of its rows lost to an unavailable
+#: provider is too incomplete to judge, so it gets no verdict.
+_MAX_PROVIDER_ERROR_SHARE = 0.10
 _MAX_REASON_LENGTH = 300
 
 
@@ -207,6 +210,12 @@ class ModelCostResult:
     baseline and for a model whose run did not produce a result. ``error`` is
     set, ``run_id`` is ``None`` and ``acceptable`` is ``False`` for a model
     that never ran or whose run failed.
+
+    ``provider_errors`` counts the rows lost to an unavailable provider after
+    their retries. They are left out of ``pass_rate`` and ``verdict``. When
+    they are more than 10% of the rows, ``verdict`` is ``None``, ``error``
+    says the provider was unavailable, and ``acceptable`` is ``False``, while
+    ``run_id`` stays set.
     """
 
     model_config_key: str
@@ -223,6 +232,7 @@ class ModelCostResult:
     pass_rate_change: float | None
     acceptable: bool
     error: str | None = None
+    provider_errors: int = 0
 
 
 @dataclass
@@ -321,9 +331,11 @@ def _is_acceptable(
     *,
     baseline_pass_rate: float,
     quality_tolerance: float,
+    error: str | None = None,
 ) -> bool:
-    """A model is acceptable unless it failed its verdict or lost too much quality."""
-    if verdict == "fail" or pass_rate is None:
+    """A model is acceptable unless its run errored, it failed its verdict, or
+    it lost too much quality."""
+    if error is not None or verdict == "fail" or pass_rate is None:
         return False
     return pass_rate >= baseline_pass_rate - quality_tolerance - _PASS_RATE_EPSILON
 
@@ -508,8 +520,75 @@ def _generation_tokens(run: EvalRunResult) -> tuple[int, int]:
 
 
 def _pass_rate(run: EvalRunResult) -> float | None:
+    """Passed rows over the rows the provider answered."""
+    judged = run.summary.total_rows - run.provider_errors
+    return run.summary.passed_rows / judged if judged > 0 else None
+
+
+def _verdict(run: EvalRunResult) -> EvalVerdict | None:
+    """The run's verdict with its provider-error rows left out.
+
+    LaunchDarkly counts every errored row as not passing. A row the provider
+    never answered says nothing about the model, so each criterion with a
+    pass rate threshold is judged again over the answered rows, by
+    LaunchDarkly's rule: the run fails when any criterion's share of passing
+    rows is below its threshold. Without per-criterion counts the reported
+    verdict stands.
+    """
+    if run.provider_errors == 0:
+        return run.verdict
+    judged_rows = run.summary.total_rows - run.provider_errors
+    judged = [
+        criterion
+        for criterion in run.summary.criteria
+        if criterion.pass_rate_threshold is not None
+    ]
+    if not judged or judged_rows <= 0:
+        return run.verdict
+    for criterion in judged:
+        threshold = criterion.pass_rate_threshold or 0.0
+        if criterion.passed_rows / judged_rows < threshold - _PASS_RATE_EPSILON:
+            return "fail"
+    return "pass"
+
+
+def _provider_error(run: EvalRunResult) -> str | None:
+    """Why the run gets no verdict, when too many rows lost their provider."""
     total = run.summary.total_rows
-    return run.summary.passed_rows / total if total > 0 else None
+    if total <= 0 or run.provider_errors / total <= _MAX_PROVIDER_ERROR_SHARE:
+        return None
+    return (
+        f"The provider was unavailable for {run.provider_errors} of {total} rows "
+        f"of run {run.run_id} after retries, more than "
+        f"{_MAX_PROVIDER_ERROR_SHARE:.0%}, so the run was not judged. Run it again."
+    )
+
+
+def _measure(
+    model: PricedModel, run: EvalRunResult, tokens: tuple[int, int]
+) -> ModelCostResult:
+    """*model*'s result from *run*; acceptability and the changes are set later."""
+    cost = tokens[0] * model.cost_per_input_token + (
+        tokens[1] * model.cost_per_output_token
+    )
+    error = _provider_error(run)
+    return ModelCostResult(
+        model_config_key=model.key,
+        is_baseline=False,
+        run_id=run.run_id,
+        url=run.url,
+        input_tokens=tokens[0],
+        output_tokens=tokens[1],
+        cost_usd=cost,
+        cost_per_row=cost / run.summary.total_rows if run.summary.total_rows else None,
+        pass_rate=_pass_rate(run),
+        verdict=None if error is not None else _verdict(run),
+        cost_change=None,
+        pass_rate_change=None,
+        acceptable=False,
+        error=error,
+        provider_errors=run.provider_errors,
+    )
 
 
 def _priced_bedrock_models(
@@ -717,31 +796,10 @@ async def run_cost_optimization(
             "generation tokens, so there is nothing to compare against."
         )
 
-    def measure(
-        model: PricedModel, run: EvalRunResult, tokens: tuple[int, int]
-    ) -> ModelCostResult:
-        cost = tokens[0] * model.cost_per_input_token + (
-            tokens[1] * model.cost_per_output_token
-        )
-        return ModelCostResult(
-            model_config_key=model.key,
-            is_baseline=False,
-            run_id=run.run_id,
-            url=run.url,
-            input_tokens=tokens[0],
-            output_tokens=tokens[1],
-            cost_usd=cost,
-            cost_per_row=cost / run.summary.total_rows
-            if run.summary.total_rows
-            else None,
-            pass_rate=_pass_rate(run),
-            verdict=run.verdict,
-            cost_change=None,
-            pass_rate_change=None,
-            acceptable=False,
-        )
-
-    baseline = measure(baseline_model, baseline_run, (base_in, base_out))
+    baseline = _measure(baseline_model, baseline_run, (base_in, base_out))
+    if baseline.error is not None:
+        # Every candidate is compared with the baseline's pass rate.
+        raise CostOptimizationError(baseline.error)
     baseline.is_baseline = True
     baseline.acceptable = _is_acceptable(
         baseline.verdict,
@@ -826,7 +884,7 @@ async def run_cost_optimization(
                 )
             )
             continue
-        result = measure(model, run, tokens)
+        result = _measure(model, run, tokens)
         if result.cost_usd is not None:
             result.cost_change = (result.cost_usd - baseline_cost) / baseline_cost
         if result.pass_rate is not None:
@@ -836,6 +894,7 @@ async def run_cost_optimization(
             result.pass_rate,
             baseline_pass_rate=baseline_pass_rate,
             quality_tolerance=quality_tolerance,
+            error=result.error,
         )
         results.append(result)
 

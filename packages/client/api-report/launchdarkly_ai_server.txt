@@ -47,9 +47,10 @@ DatasetRow  [class, @dataclass]
 end_span_once(span: Any, tracker: set[int], abandoned: bool = False, cancelled: bool = False) -> None
 end_unfinished_spans(*spans: Any) -> None
 EvalRunResult  [class, @dataclass]
-  __init__(passed: bool, url: str, run_id: str, summary: RunSummary, verdict: EvalVerdict | None = None, generation_usage: Usage | None = None)
+  __init__(passed: bool, url: str, run_id: str, summary: RunSummary, verdict: EvalVerdict | None = None, generation_usage: Usage | None = None, provider_errors: int = 0)
   generation_usage: Usage | None = None
   passed: bool
+  provider_errors: int = 0
   run_id: str
   summary: RunSummary
   url: str

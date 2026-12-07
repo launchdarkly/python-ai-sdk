@@ -2,13 +2,42 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
+from agents.models.interface import Model
+
 from launchdarkly_ai_server import ProviderHandler, create_handler
+from launchdarkly_ai_server.provider_retry import retry_transient
 from launchdarkly_ai_server.utils import bedrock_litellm_name
 
-from .handler import ModelFactory, create_litellm_agents_handler
+from .handler import ModelFactory, _litellm_model, create_litellm_agents_handler
+
+
+class _RetryingModel(Model):
+    """A model whose each ``get_response`` is retried on a transient provider error.
+
+    The agent runner calls ``get_response`` once per turn and runs the tools
+    between turns, so retrying here repeats one model call and never a tool.
+    A stream is passed through unretried: its events may already have been
+    consumed when it fails.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+        return await retry_transient(lambda: self._inner.get_response(*args, **kwargs))
+
+    def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        stream: AsyncIterator[Any] = self._inner.stream_response(*args, **kwargs)
+        return stream
+
+    async def close(self) -> None:
+        await self._inner.close()
+
+    def get_retry_advice(self, request: Any) -> Any:
+        return self._inner.get_retry_advice(request)
 
 
 def create_bedrock_agent_cost_handler(
@@ -19,8 +48,18 @@ def create_bedrock_agent_cost_handler(
     Pass it to ``EvaluationsModule.optimize_cost()`` for an agent-mode AI
     Config. *prefix* is the inference-profile prefix (``"us"``, ``"eu"``, ...),
     as ``inference_profile_prefix()`` returns it for an AWS Region.
+
+    Each model call in the tool loop is retried up to three times, with
+    jittered exponential backoff, when Bedrock is unavailable, throttles, or
+    the connection fails or times out. Tools are not re-run. Authentication,
+    invalid-model and bad-request errors are not retried.
     """
-    inner = create_litellm_agents_handler(model_factory=model_factory)
+    base_factory = model_factory or (lambda name, _parameters: _litellm_model(name))
+
+    def retrying_factory(name: str, parameters: dict[str, Any]) -> Any:
+        return _RetryingModel(base_factory(name, parameters))
+
+    inner = create_litellm_agents_handler(model_factory=retrying_factory)
 
     async def fn(
         config: Mapping[str, Any],

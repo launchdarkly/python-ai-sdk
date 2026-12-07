@@ -33,6 +33,7 @@ from ..lifecycle import (
     effective_capture_content,
     extract_variation,
 )
+from ..provider_retry import is_transient_provider_error
 from ..trajectory import (
     TrajectoryRecorder,
     generation_tool_calls,
@@ -99,6 +100,16 @@ DATASET_PAGE_SIZE = 200
 DATASET_UPLOAD_BATCH_SIZE = 500
 GENERATION_EVENT_NAME = "$ld:ai:offline-evals:generation"
 CRITERION_EVENT_NAME = "$ld:ai:offline-evals:criterion"
+
+#: ``error.code`` of a row whose handler raised.
+HANDLER_ERROR_CODE = 5001
+#: ``error.code`` and top-level ``errorCode`` of a row whose handler raised a
+#: transient provider error (unavailable, throttled, connection or timeout)
+#: that outlasted its retries: provider_unavailable. An integer because
+#: ai-evaluator stores ``errorCode`` as one and rejects an event whose
+#: ``errorCode`` is anything else. Outside the HTTP range, as ai-evaluator's
+#: own sentinel codes are, so it never reads as a status a provider returned.
+PROVIDER_UNAVAILABLE_ERROR_CODE = 5003
 
 EvalHandler = Callable[..., Awaitable[dict[str, Any]]]
 
@@ -465,6 +476,16 @@ class EvaluationsRunner:
             total_output += int(normalized["output"])
             reported = True
         return Usage(total_input, total_output) if reported else None
+
+    @staticmethod
+    def _count_provider_errors(results: Sequence[Mapping[str, Any]]) -> int:
+        """How many of *results* were lost to an unavailable provider."""
+        return sum(
+            1
+            for result in results
+            if isinstance(result.get("error"), Mapping)
+            and result["error"].get("code") == PROVIDER_UNAVAILABLE_ERROR_CODE
+        )
 
     async def _resolve_judges(
         self,
@@ -1025,7 +1046,14 @@ class EvaluationsRunner:
                     "generated_at": completed.isoformat().replace("+00:00", "Z"),
                     "latency_ms": round((time.perf_counter() - started_clock) * 1000),
                     "status": "ERROR",
-                    "error": {"code": 5001, "message": f"handler raised: {error}"},
+                    "error": {
+                        "code": (
+                            PROVIDER_UNAVAILABLE_ERROR_CODE
+                            if is_transient_provider_error(error)
+                            else HANDLER_ERROR_CODE
+                        ),
+                        "message": f"handler raised: {error}",
+                    },
                     # The calls that ran are what explain why it raised.
                     **row_fields(recorder, capture_content=capture_for_call(handler)),
                 }
@@ -1118,6 +1146,11 @@ class EvaluationsRunner:
                 payload["usage"] = generated["usage"]
             if "toolCalls" in generated:
                 payload["toolCalls"] = generated["toolCalls"]
+            if (
+                isinstance(error, Mapping)
+                and error.get("code") == PROVIDER_UNAVAILABLE_ERROR_CODE
+            ):
+                payload["errorCode"] = PROVIDER_UNAVAILABLE_ERROR_CODE
             client.track(GENERATION_EVENT_NAME, context, payload, 1)
             logger.info(
                 "%s emittedAt=%s eventId=%s",

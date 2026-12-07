@@ -6727,3 +6727,44 @@ async def test_run_generation_usage_is_none_when_no_row_reports_usage(
     )
 
     assert result.generation_usage is None
+
+
+class _ServiceUnavailableError(Exception):
+    """Named like LiteLLM's; the core package never imports LiteLLM."""
+
+    status_code = 503
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (_ServiceUnavailableError("Bedrock is unable to process your request"), 1),
+        (RuntimeError("Max turns (10) exceeded"), 0),
+    ],
+    ids=["provider-unavailable", "other-error"],
+)
+@pytest.mark.asyncio
+async def test_run_result_counts_rows_lost_to_an_unavailable_provider(
+    error: BaseException, expected: int
+) -> None:
+    transport = SequencedTransport(
+        _reuse_run_responses(
+            _existing_offline_evaluation(),
+            response(200, _existing_offline_evaluation(version=4)),
+        )
+    )
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        raise error
+
+    result = await evals.run(
+        key="support-qa",
+        dataset="golden",
+        handler=tagged(handler),
+        generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+    )
+
+    assert result.provider_errors == expected

@@ -512,6 +512,7 @@ class EvaluationsModule:
                 row_spans=row_spans,
             )
             generation_usage = self._runner._sum_generation_usage(results)
+            provider_errors = self._runner._count_provider_errors(results)
             self._runner._emit_generation_events(
                 client,
                 project_key=self._project_key,
@@ -589,6 +590,7 @@ class EvaluationsModule:
             summary=summary,
             verdict=verdict,
             generation_usage=generation_usage,
+            provider_errors=provider_errors,
         )
 
     async def optimize_cost(
