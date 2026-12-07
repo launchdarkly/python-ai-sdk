@@ -1,0 +1,25 @@
+{
+  "models": [
+    "Bedrock.anthropic.claude-fable-5-1",
+    "Bedrock.anthropic.claude-opus-5-5",
+    "Bedrock.anthropic.claude-sonnet-4-6",
+    "Bedrock.mistral.mistral-large-2407-v1:0",
+    "Bedrock.cohere.command-r-plus-v1:0",
+    "Bedrock.anthropic.claude-sonnet-5",
+    "Bedrock.ai21.jamba-1-5-large-v1:0",
+    "Bedrock.amazon.nova-2-pro-v1:0",
+    "Bedrock.meta.llama3-1-405b-instruct-v1:0",
+    "Bedrock.anthropic.claude-haiku-4-5-20251001-v1:0",
+    "Bedrock.amazon.nova-pro-v1:0",
+    "Bedrock.amazon.nova-2-lite-v1:0",
+    "Bedrock.cohere.command-r-v1:0",
+    "Bedrock.meta.llama3-3-70b-instruct-v1:0",
+    "Bedrock.ai21.jamba-1-5-mini-v1:0",
+    "Bedrock.meta.llama3-1-8b-instruct-v1:0",
+    "Bedrock.meta.llama3-2-11b-instruct-v1:0",
+    "Bedrock.meta.llama3-2-3b-instruct-v1:0",
+    "Bedrock.amazon.nova-lite-v1:0",
+    "Bedrock.meta.llama3-2-1b-instruct-v1:0",
+    "Bedrock.amazon.nova-micro-v1:0"
+  ]
+}
