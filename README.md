@@ -605,6 +605,7 @@ The OpenTelemetry SDK packages are **optional** — detected at runtime via `imp
 | `LD_SDK_KEY` | LaunchDarkly server-side SDK key |
 | `LD_SERVICE_NAME` | OTel `service.name` resource attribute (default: `python-sdk`) |
 | `LD_ENVIRONMENT` | `deployment.environment` resource attribute (e.g. `production`, `staging`) |
+| `LD_ENVIRONMENT_ID` | LaunchDarkly environment ID for AI Config Monitoring trace correlation. Sent as `environmentId` on AI events, as `feature_flag.set.id` on the root span's `feature_flag` event and as `launchdarkly.environment.id` on the root span itself, shadow roots included. The Python SDK cannot read the ID from the LaunchDarkly client, so this variable is the only source; all three are omitted when it is unset |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP endpoint override (default: LaunchDarkly Observability backend) |
 
 See `.env.example` for a complete template.
