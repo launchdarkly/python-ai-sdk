@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.3](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-opencode-agents-1.0.2...launchdarkly-ai-opencode-agents-1.0.3) (2026-12-07)
+
+
+### Bug Fixes
+
+* **opencode-agents:** allow longer message reads for caller-bounded turns ([#339](https://github.com/launchdarkly/python-ai-sdk/issues/339)) ([8866d9e](https://github.com/launchdarkly/python-ai-sdk/commit/8866d9e7cb4cfc88890dfa02d9e427a3e6fe372f))
+
 ## [1.0.2](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-opencode-agents-1.0.1...launchdarkly-ai-opencode-agents-1.0.2) (2026-11-24)
 
 
