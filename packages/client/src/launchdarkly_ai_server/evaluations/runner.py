@@ -654,6 +654,8 @@ class EvaluationsRunner:
         criteria: list[Criterion] | None = None,
         *,
         include_key: bool,
+        config_key: str | None = None,
+        variation_key: str | None = None,
     ) -> dict[str, Any]:
         """Build the offline-evaluation create/patch body for ``key``.
 
@@ -694,6 +696,12 @@ class EvaluationsRunner:
         body["criteria"] = [
             criterion.to_criteria_wire() for criterion in (criteria or [])
         ]
+        # Link the evaluation to the AI Config variation it follows, so its runs
+        # can be traced back to that config. Omitted when the run is not seeded
+        # from an AI Config, which leaves any existing link as it is.
+        if config_key is not None and variation_key is not None:
+            body["configKey"] = config_key
+            body["variationKey"] = variation_key
         return body
 
     def _parse_evaluation_ref(self, raw: Mapping[str, Any], key: str) -> EvaluationRef:
@@ -736,6 +744,8 @@ class EvaluationsRunner:
         generation: GenerationConfig,
         tools: Sequence[EvalTool],
         criteria: list[Criterion] | None = None,
+        config_key: str | None = None,
+        variation_key: str | None = None,
     ) -> EvaluationRef:
         """Reconcile a keyed offline evaluation via GET → POST|PATCH.
 
@@ -747,10 +757,22 @@ class EvaluationsRunner:
         """
         collection = f"projects/{segment(project_key)}/offline-evaluations"
         create_body = self._evaluation_config_body(
-            key, generation, tools, criteria, include_key=True
+            key,
+            generation,
+            tools,
+            criteria,
+            include_key=True,
+            config_key=config_key,
+            variation_key=variation_key,
         )
         patch_body = self._evaluation_config_body(
-            key, generation, tools, criteria, include_key=False
+            key,
+            generation,
+            tools,
+            criteria,
+            include_key=False,
+            config_key=config_key,
+            variation_key=variation_key,
         )
 
         if self._get_offline_evaluation(project_key, key) is None:

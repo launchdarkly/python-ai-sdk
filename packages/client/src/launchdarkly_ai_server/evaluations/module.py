@@ -472,6 +472,8 @@ class EvaluationsModule:
             run_generation,
             run_tools,
             run_criteria,
+            ai_config.key if ai_config is not None else None,
+            ai_config.variation if ai_config is not None else None,
         )
         evaluation_run = await asyncio.to_thread(
             self._runner._create_evaluation_run,

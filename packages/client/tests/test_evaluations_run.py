@@ -4090,6 +4090,44 @@ async def test_run_seeds_generation_from_the_latest_ai_config_variation() -> Non
 
 
 @pytest.mark.asyncio
+async def test_run_links_the_evaluation_to_the_ai_config_variation() -> None:
+    transport = SequencedTransport(fetched_run_responses(config_variation_page()))
+    evals = init_evaluations(project_key="proj", api_key="token", transport=transport)
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "generated"}
+
+    await evals.run(
+        key="eval-key",
+        dataset="golden",
+        handler=tagged(handler, ("OpenAI", "agent")),
+        ai_config=AIConfig(key="support-agent", variation="control"),
+    )
+
+    body = evaluation_post(transport)
+    assert body["configKey"] == "support-agent"
+    assert body["variationKey"] == "control"
+
+
+def test_evaluation_body_carries_the_link_on_create_and_patch_only_when_given() -> None:
+    evals = init_evaluations(project_key="proj", api_key="token")
+    generation: Any = {"provider": "OpenAI", "model": "gpt-4o", "parameters": {}}
+    link = {"config_key": "support-agent", "variation_key": "control"}
+
+    for include_key in (True, False):
+        linked = evals._runner._evaluation_config_body(
+            "eval-key", generation, [], None, include_key=include_key, **link
+        )
+        assert linked["configKey"] == "support-agent"
+        assert linked["variationKey"] == "control"
+        unlinked = evals._runner._evaluation_config_body(
+            "eval-key", generation, [], None, include_key=include_key
+        )
+        assert "configKey" not in unlinked
+        assert "variationKey" not in unlinked
+
+
+@pytest.mark.asyncio
 async def test_explicit_generation_overrides_the_fetched_variation() -> None:
     transport = SequencedTransport(fetched_run_responses(config_variation_page()))
     evals = init_evaluations(project_key="proj", api_key="token", transport=transport)
