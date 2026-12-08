@@ -963,6 +963,12 @@ class EvaluationsRunner:
                     row_span.set_status(Status(StatusCode.OK))
                 return payload
             except Exception as error:
+                logger.warning(
+                    "Evaluation row %s errored: handler raised %s: %s",
+                    row.row_index,
+                    type(error).__name__,
+                    error,
+                )
                 if row_spans is not None:
                     row_span.set_attribute("error.type", type(error).__name__)
                     row_span.set_status(Status(StatusCode.ERROR, f"{error}"))
@@ -1160,6 +1166,13 @@ class EvaluationsRunner:
             if inspect.isawaitable(score_value):
                 score_value = await score_value
         except Exception as error:
+            logger.warning(
+                "Scorer %r errored on row %s: scorer fn raised %s: %s",
+                scorer.name,
+                row["row_index"],
+                type(error).__name__,
+                error,
+            )
             return self._criterion_error_result(
                 base, started_clock, "scorer_raised", f"scorer fn raised: {error}"
             )

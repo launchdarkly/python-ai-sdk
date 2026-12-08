@@ -3978,6 +3978,80 @@ async def test_a_failed_row_keeps_the_calls_made_before_the_handler_raised() -> 
     assert results[0]["tool_calls"][0].result == "shipped"
 
 
+@pytest.mark.asyncio
+async def test_a_handler_exception_is_logged_and_the_row_still_errors(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A row that errors names its exception type and message in the log."""
+    from launchdarkly_ai_server.evaluations.api import LDApiClient
+    from launchdarkly_ai_server.evaluations.runner import EvaluationsRunner
+
+    runner = EvaluationsRunner(
+        LDApiClient(api_key="token", transport=failing_transport)
+    )
+
+    async def handler(
+        config: dict[str, Any],
+        user_input: str | None,
+        tool_handlers: dict[str, Callable[..., Any]],
+    ) -> dict[str, Any]:
+        return {"output": "unreachable"}
+
+    caplog.set_level("WARNING", logger="launchdarkly_ai_server.evaluations.runner")
+    results = await runner._run_rows(
+        [DatasetRow(row_index=7, input="Question")],
+        handler,
+        {"provider": {"name": "OpenAI"}, "model": {"name": "gpt-4o"}},
+        {},
+        1,
+        evaluation_run_id="run-id",
+    )
+
+    error_message = results[0]["error"]["message"]
+    assert results[0]["status"] == "ERROR"
+    assert error_message.startswith("handler raised: ")
+    assert error_message.removeprefix("handler raised: ") in caplog.text
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "row 7" in warnings[0].getMessage()
+    assert "TypeError" in warnings[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_a_scorer_exception_is_logged_and_the_criterion_still_errors(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A scorer that raises logs its type and message and records an ERROR result."""
+    from launchdarkly_ai_server.evaluations.api import LDApiClient
+    from launchdarkly_ai_server.evaluations.runner import EvaluationsRunner
+
+    runner = EvaluationsRunner(
+        LDApiClient(api_key="token", transport=failing_transport)
+    )
+
+    def broken(row: DatasetRow, output: Any) -> float:
+        raise ZeroDivisionError("division by zero in scorer")
+
+    caplog.set_level("WARNING", logger="launchdarkly_ai_server.evaluations.runner")
+    result = await runner._run_scorer_for_result(
+        {"row_index": 3, "output": "answer", "input": "q", "variables": {}},
+        Scorer(name="broken", fn=broken),
+        set(),
+    )
+
+    assert result["status"] == "ERROR"
+    assert result["error"]["code"] == "scorer_raised"
+    assert result["error"]["message"] == (
+        "scorer fn raised: division by zero in scorer"
+    )
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "'broken'" in message
+    assert "row 3" in message
+    assert "ZeroDivisionError: division by zero in scorer" in message
+
+
 AGENT_AI_CONFIG = {"key": "support-agent", "mode": "agent"}
 
 
