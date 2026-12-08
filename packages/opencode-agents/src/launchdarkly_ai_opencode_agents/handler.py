@@ -10,6 +10,7 @@ yields ``chunk`` then ``done``.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import secrets
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Mapping
@@ -43,7 +44,6 @@ from launchdarkly_ai_server.utils import model_parameters, number_or_zero
 from ._version import PACKAGE_NAME, __version__
 from .process import Command, OpenCodeServe, serve_from
 from .server import (
-    MESSAGE_TIMEOUT_SECONDS,
     ModelResolver,
     default_model,
     disconnect_mcp_bridge,
@@ -665,6 +665,7 @@ def create_opencode_handler(
     model: ModelResolver | None = None,
     agent: str | None = None,
     command: Command = None,
+    message_timeout_seconds: float | None = None,
 ) -> ProviderHandler:
     """Return a handler that starts ``opencode serve`` for each call.
 
@@ -684,7 +685,11 @@ def create_opencode_handler(
     the context, one call starts and stops its own process. A judge routed
     here runs as a full OpenCode agent: the server's tools, in *cwd*, apply to
     the judge prompt too. This package does not offer a tool-less judge agent.
-    *model* overrides provider and model selection.
+    *model* overrides provider and model selection. *message_timeout_seconds*
+    sets the synchronous message POST read timeout. It must be finite and
+    positive, and defaults to 600 seconds when omitted or ``None``. Set it to
+    at least the caller's turn budget and enforce that budget around the
+    stream. This option does not control the SSE or MCP bridge timeout.
     """
     bound = serve_from(cwd=cwd, config=config, env=env, command=command)
     report_usage("opencode-agents.createOpenCodeHandler", PACKAGE_NAME, __version__)
@@ -693,6 +698,7 @@ def create_opencode_handler(
         capture_content=capture_content,
         model=model or default_model,
         agent=agent,
+        message_timeout_seconds=message_timeout_seconds,
     )
 
 
@@ -717,6 +723,7 @@ def opencode_agents(
         )
     model = kwargs.pop("model", None)
     agent = kwargs.pop("agent", None)
+    message_timeout_seconds = kwargs.pop("message_timeout_seconds", None)
     return _config(
         key=config_key,
         handler=OpenCodeHandler(
@@ -724,6 +731,7 @@ def opencode_agents(
             capture_content=capture_content,
             model=model or default_model,
             agent=agent,
+            message_timeout_seconds=message_timeout_seconds,
         ),
         **kwargs,
     ).invoke(user_input, context, variables, history)
@@ -835,6 +843,9 @@ def _build_tool_ruleset(offered_names: list[str]) -> list[dict[str, str]]:
     return ruleset
 
 
+_MCP_BRIDGE_TIMEOUT_MS = 600_000
+
+
 class OpenCodeHandler(ProviderHandler):
     """Handler whose async context owns one ``opencode serve`` process."""
 
@@ -845,7 +856,13 @@ class OpenCodeHandler(ProviderHandler):
         capture_content: bool | None,
         model: ModelResolver,
         agent: str | None,
+        message_timeout_seconds: float | None = None,
     ) -> None:
+        if message_timeout_seconds is not None and (
+            not math.isfinite(message_timeout_seconds) or message_timeout_seconds <= 0
+        ):
+            raise ValueError("message_timeout_seconds must be finite and positive")
+        self._message_timeout_seconds = message_timeout_seconds
         self._serve = serve
         self._model = model
         self._agent = agent
@@ -968,7 +985,7 @@ class OpenCodeHandler(ProviderHandler):
                     name=bridge_name,
                     url=f"{bridge.base_url}/mcp/{run_id}",
                     token=bridge.token,
-                    timeout_ms=int(MESSAGE_TIMEOUT_SECONDS * 1000),
+                    timeout_ms=_MCP_BRIDGE_TIMEOUT_MS,
                 )
                 for key in plan.callables:
                     composed = bridge_tool_name(bridge_name, key)
@@ -986,6 +1003,7 @@ class OpenCodeHandler(ProviderHandler):
                     provider_id=provider_id,
                     model_id=model_id,
                     agent=self._agent,
+                    message_timeout_seconds=self._message_timeout_seconds,
                     capture=capture,
                     parameters=select_forwarded_parameters(
                         model_parameters(config), _PROMPT_FORWARDED_KEYS
@@ -1082,6 +1100,7 @@ async def _reduce_session(
     model_id: str,
     agent: str | None,
     capture: bool,
+    message_timeout_seconds: float | None,
     parameters: Mapping[str, Any],
     permission: list[dict[str, str]] | None,
     config: AiConfigRep,
@@ -1106,6 +1125,7 @@ async def _reduce_session(
             agent=agent,
             session_ids=session_ids,
             permission=permission,
+            message_timeout_seconds=message_timeout_seconds,
         )
     ) as raw_events:
         async for raw in raw_events:

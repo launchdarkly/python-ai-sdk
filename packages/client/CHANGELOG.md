@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.2.1](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-server-1.2.0...launchdarkly-ai-server-1.2.1) (2026-12-07)
+
+
+### Experimental
+
+* **shadow-requests:** send shadow events under $ld:ai-shadow:* keys ([a48604f](https://github.com/launchdarkly/python-ai-sdk/commit/a48604f55fb3855a4198d43c593c28ed7dd44add))
+
+
+### Documentation
+
+* fix the reconcile version and document dropped model parameters ([#332](https://github.com/launchdarkly/python-ai-sdk/issues/332)) ([2873c85](https://github.com/launchdarkly/python-ai-sdk/commit/2873c8542bbf4cadedecf91fcd3a31d91b6ccdce))
+
 ## [1.2.0](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-server-1.1.0...launchdarkly-ai-server-1.2.0) (2026-11-24)
 
 
