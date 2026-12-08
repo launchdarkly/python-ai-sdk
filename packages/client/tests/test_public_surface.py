@@ -163,6 +163,7 @@ ROOT_SURFACE = frozenset(
         "RunSummary",
         "CriterionSummary",
         "EvaluationsError",
+        "make_run_key",
     }
 )
 

@@ -225,6 +225,7 @@ LDClientInterface(Protocol)  [class]
   track(event_name: str, context: Any, data: Any = None, metric_value: float | None = None, /) -> None
   variation(key: str, context: Any, default_value: Any, /) -> Any
 LDContext = dict[str, Any]
+make_run_key(sweep_id: str, provider: str, model: str) -> str
 make_track_data(node: GraphNode, graph_key: str, run_id: str) -> dict[str, Any]
 MANIFEST_FILENAME = '.launchdarkly-skills.json'
 MANIFEST_VERSION = 1

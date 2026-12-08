@@ -7,6 +7,7 @@ from .api import (
 )
 from .criteria import Criterion, Judge, Scorer
 from .module import EvaluationsModule, init_evaluations
+from .run_key import make_run_key
 from .tools import EvalTool
 from .types import (
     AIConfig,
@@ -41,4 +42,5 @@ __all__ = [
     "Scorer",
     "Usage",
     "init_evaluations",
+    "make_run_key",
 ]
