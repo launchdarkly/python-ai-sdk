@@ -164,6 +164,9 @@ ROOT_SURFACE = frozenset(
         "CriterionSummary",
         "EvaluationsError",
         "make_run_key",
+        "run_sweep",
+        "SweepCandidate",
+        "SweepCandidateResult",
     }
 )
 

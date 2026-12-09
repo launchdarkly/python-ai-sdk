@@ -6,6 +6,7 @@ from .api import (
     LDApiError,
 )
 from .criteria import Criterion, Judge, Scorer
+from .model_selection import SweepCandidate, SweepCandidateResult, run_sweep
 from .module import EvaluationsModule, init_evaluations
 from .run_key import make_run_key
 from .tools import EvalTool
@@ -40,7 +41,10 @@ __all__ = [
     "LDApiError",
     "RunSummary",
     "Scorer",
+    "SweepCandidate",
+    "SweepCandidateResult",
     "Usage",
     "init_evaluations",
     "make_run_key",
+    "run_sweep",
 ]
