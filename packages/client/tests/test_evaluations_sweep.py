@@ -364,3 +364,105 @@ async def test_sweep_rejects_blank_sweep_id() -> None:
             handler=tagged(lambda *a, **k: {"output": "x"}, ("OpenAI", "agent")),
             ai_config=AIConfig(key="support-agent", variation="baseline"),
         )
+
+
+@pytest.mark.asyncio
+async def test_sweep_rejects_sweep_id_that_slugifies_empty() -> None:
+    evals = init_evaluations(
+        project_key="proj",
+        api_key="token",
+        transport=SweepTransport(),
+    )
+    with pytest.raises(EvaluationsError, match="sweep_id must produce"):
+        await evals.sweep(
+            sweep_id="!!!",
+            candidates=[{"provider": "OpenAI", "model": "gpt-4o"}],
+            dataset=INLINE_ROWS,
+            handler=tagged(lambda *a, **k: {"output": "x"}, ("OpenAI", "agent")),
+            ai_config=AIConfig(key="support-agent", variation="baseline"),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        (
+            {"provider": "OpenAI", "model": "gpt-4o"},
+            {"provider": "openai", "model": "GPT-4O"},
+        ),
+        (
+            {"provider": "OpenAI", "model": "gpt:4o"},
+            {"provider": "OpenAI", "model": "gpt-4o"},
+        ),
+        (
+            {"provider": "OpenAI", "model": "gpt 4o"},
+            {"provider": "OpenAI", "model": "gpt-4o"},
+        ),
+    ],
+)
+async def test_sweep_rejects_colliding_run_keys(
+    left: dict[str, str],
+    right: dict[str, str],
+) -> None:
+    transport = SweepTransport()
+    evals = init_evaluations(
+        project_key="proj",
+        api_key="token",
+        transport=transport,
+    )
+    with pytest.raises(EvaluationsError, match="same run key"):
+        await evals.sweep(
+            sweep_id="k3f9a2",
+            candidates=[left, right],
+            dataset=INLINE_ROWS,
+            handler=tagged(lambda *a, **k: {"output": "x"}, ("OpenAI", "agent")),
+            ai_config=AIConfig(key="support-agent", variation="baseline"),
+        )
+    assert transport.requests == []
+
+
+@pytest.mark.asyncio
+async def test_sweep_isolates_candidate_that_cannot_slugify(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = SweepTransport()
+    evals = init_evaluations(project_key="proj", api_key="token", transport=transport)
+    run_calls: list[str] = []
+
+    async def fake_run(**kwargs: Any) -> Any:
+        run_calls.append(str(kwargs["key"]))
+        return MagicMock(passed=True)
+
+    monkeypatch.setattr(evals, "run", fake_run)
+
+    results = await evals.sweep(
+        sweep_id="k3f9a2",
+        candidates=[
+            {"provider": "OpenAI", "model": "gpt-4.1-mini"},
+            {"provider": "!!!", "model": "nope"},
+            {"provider": "Anthropic", "model": "claude-sonnet-4-5"},
+        ],
+        dataset=INLINE_ROWS,
+        handlers=[
+            tagged(lambda *a, **k: {"output": "x"}, ("OpenAI", "agent")),
+            tagged(lambda *a, **k: {"output": "x"}, ("Anthropic", "agent")),
+        ],
+        ai_config=AIConfig(key="support-agent", variation="baseline"),
+        criteria=[],
+        max_concurrency=2,
+    )
+
+    assert len(results) == 3
+    assert results[0].ok is True
+    assert results[0].key == make_run_key("k3f9a2", "OpenAI", "gpt-4.1-mini")
+    assert results[1].ok is False
+    assert results[1].key == ""
+    assert isinstance(results[1].error, EvaluationsError)
+    assert "cannot build run key" in str(results[1].error)
+    assert results[2].ok is True
+    assert results[2].key == make_run_key("k3f9a2", "Anthropic", "claude-sonnet-4-5")
+    assert sorted(run_calls) == [
+        make_run_key("k3f9a2", "Anthropic", "claude-sonnet-4-5"),
+        make_run_key("k3f9a2", "OpenAI", "gpt-4.1-mini"),
+    ]
