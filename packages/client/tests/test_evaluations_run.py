@@ -2548,6 +2548,43 @@ async def test_scorer_error_event_sends_only_a_top_level_error_message(
     assert [result["error"]["code"] for result in criterion_results] == [expected_code]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fn", "expected_reason"),
+    [
+        (lambda row, output: (0.0, "missing refund"), "missing refund"),
+        (lambda row, output: (1.0, None), None),
+        (lambda row, output: 1.0, None),
+    ],
+)
+async def test_scorer_reason_reaches_the_criterion_event(
+    monkeypatch: pytest.MonkeyPatch,
+    stub_sdk_client: MagicMock,
+    fn: Callable[[Any, Any], Any],
+    expected_reason: str | None,
+) -> None:
+    transport = judge_run_transport()
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: Any) -> dict[str, Any]:
+        return {"output": "generated"}
+
+    await evals.run(
+        key="support-qa",
+        dataset="golden",
+        handler=tagged(handler),
+        generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+        criteria=[Scorer(name="exact", fn=fn)],
+    )
+
+    events = [call.args[2] for call in stub_sdk_client.track.call_args_list]
+    scorer_event = next(event for event in events if event.get("kind") == "scorer")
+    assert scorer_event["status"] == "COMPLETE"
+    assert scorer_event.get("reason") == expected_reason
+
+
 def test_criterion_error_without_a_message_falls_back_to_unknown_error() -> None:
     client = MagicMock()
     runner = EvaluationsRunner(MagicMock())

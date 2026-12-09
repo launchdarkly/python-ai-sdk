@@ -1163,6 +1163,10 @@ class EvaluationsRunner:
             return self._criterion_error_result(
                 base, started_clock, "scorer_raised", f"scorer fn raised: {error}"
             )
+        reason: str | None = None
+        if isinstance(score_value, tuple) and len(score_value) == 2:
+            score_value, raw_reason = score_value
+            reason = raw_reason if isinstance(raw_reason, str) and raw_reason else None
         # A scorer must return a finite number from 0 to 1. numeric_score
         # rejects a bool, so a bool is an invalid score.
         score = numeric_score(score_value)
@@ -1184,7 +1188,7 @@ class EvaluationsRunner:
             **base,
             "status": "COMPLETE",
             "score": score,
-            "reason": None,
+            "reason": reason,
             "evaluated_at": completed.isoformat().replace("+00:00", "Z"),
             "latency_ms": round((time.perf_counter() - started_clock) * 1000),
         }
