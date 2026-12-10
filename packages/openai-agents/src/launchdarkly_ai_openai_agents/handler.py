@@ -243,6 +243,9 @@ def _build_agent_tools(
             params_json_schema=tool_cfg.get("parameters")
             or {"type": "object", "properties": {}},
             on_invoke_tool=_execute,
+            # Send the config's schema as given, matching native_graph and TypeScript (`strict: false`).
+            # Strict mode would make every property required and reject additionalProperties.
+            strict_json_schema=False,
         )
         result.append(t)
     return result

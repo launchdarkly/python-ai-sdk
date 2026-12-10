@@ -50,6 +50,7 @@ class FakeFunctionTool:
         self.description = kwargs.get("description")
         self.params_json_schema = kwargs.get("params_json_schema")
         self.on_invoke_tool = kwargs["on_invoke_tool"]
+        self.strict_json_schema = kwargs.get("strict_json_schema", True)
 
 
 class FakeStreamedResult:
@@ -321,8 +322,29 @@ class TestAgentToolsAndRun:
         assert [tool.name for tool in tools] == ["weather"]
         assert tools[0].description == "forecast"
         assert tools[0].params_json_schema == {"type": "object"}
+        assert tools[0].strict_json_schema is False
         await tools[0].on_invoke_tool(SimpleNamespace(), '{"city":"Austin"}')
         weather.assert_awaited_once_with({"city": "Austin"})
+
+    def test_tool_schema_with_additional_properties_is_accepted(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {"order_id": {"type": "string"}},
+            "additionalProperties": True,
+        }
+        config: dict[str, Any] = {
+            **CONFIG,
+            "tools": {
+                "lookup_order": {
+                    "description": "Look up an order",
+                    "parameters": schema,
+                }
+            },
+        }
+        tools = handler_mod._tools(config, {"lookup_order": AsyncMock()})
+        assert len(tools) == 1
+        assert tools[0].strict_json_schema is False
+        assert tools[0].params_json_schema == schema
 
     async def test_a_registered_tool_the_config_does_not_attach_is_not_given(
         self,

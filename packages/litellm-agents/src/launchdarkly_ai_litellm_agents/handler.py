@@ -289,6 +289,7 @@ def _tools(config_value: AiConfigRep, handlers: Mapping[str, Any]) -> list[Any]:
                 description=definition.get("description", "") or "",
                 params_json_schema=definition.get("parameters") or {},
                 on_invoke_tool=invoke,
+                strict_json_schema=False,
             )
         )
     return tools
