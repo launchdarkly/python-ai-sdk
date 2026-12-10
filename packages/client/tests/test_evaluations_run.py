@@ -6611,3 +6611,80 @@ async def test_run_does_not_raise_when_the_verdict_read_fails(
     assert any(
         "Could not read the verdict" in record.getMessage() for record in caplog.records
     )
+
+
+GITHUB_SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
+def set_github_actions_env(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> None:
+    env = {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_REPOSITORY": "launchdarkly/python-ai-sdk",
+        "GITHUB_SHA": GITHUB_SHA,
+        **overrides,
+    }
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+
+async def run_inline_with_github(transport: SequencedTransport) -> None:
+    async def handler(
+        config: dict[str, Any],
+        user_input: str | None,
+        tool_handlers: dict[str, Callable[..., Any]],
+        variables: dict[str, Any],
+    ) -> dict[str, Any]:
+        return {"output": "ok"}
+
+    await init_evaluations(
+        project_key="proj", api_key="token", transport=transport
+    ).run(
+        key="inline-eval",
+        dataset=[{"input": "hello"}],
+        handler=tagged(handler),
+        generation=INLINE_GENERATION,
+    )
+
+
+def github_run_transport() -> SequencedTransport:
+    return SequencedTransport(
+        [*INLINE_ENSURE, INLINE_RUN, response(200, {}), inline_summary(1)]
+    )
+
+
+class TestRunCreateBodyFromGitHubActions:
+    @pytest.mark.asyncio
+    async def test_sends_github_source_and_detected_fields(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        set_github_actions_env(monkeypatch)
+        transport = github_run_transport()
+
+        await run_inline_with_github(transport)
+
+        assert evaluation_run_post(transport) == {
+            "source": "github",
+            "repository": "launchdarkly/python-ai-sdk",
+            "commitSha": GITHUB_SHA,
+        }
+
+    @pytest.mark.asyncio
+    async def test_drops_invalid_detected_fields(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        set_github_actions_env(
+            monkeypatch, GITHUB_REPOSITORY="not a repo", GITHUB_SHA="XYZ"
+        )
+        transport = github_run_transport()
+
+        await run_inline_with_github(transport)
+
+        assert evaluation_run_post(transport) == {"source": "github"}
+
+    @pytest.mark.asyncio
+    async def test_an_api_run_outside_github_actions_is_unchanged(self) -> None:
+        transport = github_run_transport()
+
+        await run_inline_with_github(transport)
+
+        assert evaluation_run_post(transport) == {"source": "api"}

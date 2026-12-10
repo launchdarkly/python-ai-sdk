@@ -70,6 +70,7 @@ EvaluationsModule  [class]
   project_key: str  [property]
   run(*, key: str, dataset: str | Sequence[InlineDatasetRow], handler: EvalHandler | None = None, handlers: Sequence[EvalHandler] | None = None, generation: GenerationConfig | GenerationOverrides | None = None, ai_config: AIConfig | None = None, tools: Sequence[EvalTool] | None = None, criteria: list[Criterion] | None = None, concurrency: int = 10, poll_interval_seconds: float | None = None, poll_timeout_seconds: float | None = None) -> EvalRunResult  [async]
   sdk_key: str | None  [property]
+  sweep(*, sweep_id: str, candidates: Sequence[SweepCandidate], dataset: str | Sequence[InlineDatasetRow], ai_config: AIConfig, handler: EvalHandler | None = None, handlers: Sequence[EvalHandler] | None = None, tools: Sequence[EvalTool] | None = None, criteria: list[Criterion] | None = None, concurrency: int = 10, max_concurrency: int = 3, poll_interval_seconds: float | None = None, poll_timeout_seconds: float | None = None) -> list[SweepCandidateResult]  [async]
   tools: ToolsClient  [property]
   ui_base_uri: str  [property]
 EvalVerdict = Literal['pass', 'fail']  [type]
@@ -225,6 +226,7 @@ LDClientInterface(Protocol)  [class]
   track(event_name: str, context: Any, data: Any = None, metric_value: float | None = None, /) -> None
   variation(key: str, context: Any, default_value: Any, /) -> Any
 LDContext = dict[str, Any]
+make_run_key(sweep_id: str, provider: str, model: str) -> str
 make_track_data(node: GraphNode, graph_key: str, run_id: str) -> dict[str, Any]
 MANIFEST_FILENAME = '.launchdarkly-skills.json'
 MANIFEST_VERSION = 1
@@ -301,6 +303,7 @@ resolve_handlers(registry: Registry | None, local_handlers: list[ProviderHandler
 resolve_tools(registry: Registry | None, local_tools: Mapping[str, Callable[..., Any] | NativeTool] | None) -> Mapping[str, Callable[..., Any] | NativeTool] | None
 run_judge(task: JudgeTask, handlers: list[ProviderHandler]) -> JudgeRunResult | None  [async]
 run_judges(*, config: AiConfigRep, user_context: LDContext, handler: ProviderHandler, handlers: list[ProviderHandler] | None = None, user_input: str | None, llm_response: str, base_track_data: TrackData, tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None, graph_key: str | None = None, trajectory: str = '') -> dict[str, JudgeResult]  [async]
+run_sweep(evals: EvaluationsModule, *, sweep_id: str, candidates: Sequence[SweepCandidate], dataset: str | Sequence[InlineDatasetRow], ai_config: AIConfig, handler: EvalHandler | None = None, handlers: Sequence[EvalHandler] | None = None, tools: Sequence[EvalTool] | None = None, criteria: list[Criterion] | None = None, concurrency: int = 10, max_concurrency: int = 3, poll_interval_seconds: float | None = None, poll_timeout_seconds: float | None = None) -> list[SweepCandidateResult]  [async]
 RunSummary  [class, @dataclass]
   __init__(total_rows: int = 0, passed_rows: int = 0, failed_rows: int = 0, error_rows: int = 0, pending_rows: int = 0, criteria: list[CriterionSummary] = list())
   criteria: list[CriterionSummary] = field(default_factory=list)
@@ -411,6 +414,17 @@ StoreDiagnostics  [class, @dataclass]
 StreamChunkEvent = dict[str, Any]
 StreamDoneEvent = dict[str, Any]
 StreamEvent = dict[str, Any]
+SweepCandidate(TypedDict, total=False)  [class]
+  model: Required[str]
+  provider: Required[str]
+SweepCandidateResult  [class, @dataclass(frozen=True)]
+  __init__(provider: str, model: str, key: str, result: EvalRunResult | None = None, error: Exception | None = None)
+  error: Exception | None = None
+  key: str
+  model: str
+  ok: bool  [property]
+  provider: str
+  result: EvalRunResult | None = None
 text_message(role: str, content: str) -> SpanMessage
 to_ld_context(client: Any, context: dict[str, Any]) -> Any
 to_semconv_finish_reason(raw: str | None) -> str | None

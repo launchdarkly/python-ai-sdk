@@ -23,6 +23,7 @@ from .api import (
     urllib_transport,
 )
 from .criteria import Criterion, Judge
+from .model_selection import SweepCandidate, SweepCandidateResult, run_sweep
 from .runner import (
     EvalHandler,
     EvaluationsRunner,
@@ -586,6 +587,45 @@ class EvaluationsModule:
             run_id=evaluation_run.id,
             summary=summary,
             verdict=verdict,
+        )
+
+    async def sweep(
+        self,
+        *,
+        sweep_id: str,
+        candidates: Sequence[SweepCandidate],
+        dataset: str | Sequence[InlineDatasetRow],
+        ai_config: AIConfig,
+        handler: EvalHandler | None = None,
+        handlers: Sequence[EvalHandler] | None = None,
+        tools: Sequence[EvalTool] | None = None,
+        criteria: list[Criterion] | None = None,
+        concurrency: int = 10,
+        max_concurrency: int = 3,
+        poll_interval_seconds: float | None = None,
+        poll_timeout_seconds: float | None = None,
+    ) -> list[SweepCandidateResult]:
+        """Run one evaluation per candidate model in a model-selector sweep.
+
+        See :func:`run_sweep`. Each candidate uses
+        ``make_run_key(sweep_id, provider, model)`` and overrides the
+        variation's provider and model. Candidate failures are isolated;
+        ``max_concurrency`` bounds how many models run at once.
+        """
+        return await run_sweep(
+            self,
+            sweep_id=sweep_id,
+            candidates=candidates,
+            dataset=dataset,
+            ai_config=ai_config,
+            handler=handler,
+            handlers=handlers,
+            tools=tools,
+            criteria=criteria,
+            concurrency=concurrency,
+            max_concurrency=max_concurrency,
+            poll_interval_seconds=poll_interval_seconds,
+            poll_timeout_seconds=poll_timeout_seconds,
         )
 
     async def _poll_verdict(
