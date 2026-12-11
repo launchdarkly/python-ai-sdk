@@ -280,6 +280,9 @@ def _reset_sdk() -> Iterator[None]:
 @pytest.fixture
 def mock_ld_client() -> Iterator[MagicMock]:
     client = MagicMock()
+    client.variation_detail = (
+        None  # no variation_detail: config() reads variation() and runs no shadows
+    )
     client.track = MagicMock()
     client.flush = AsyncMock()
     client.close = AsyncMock()

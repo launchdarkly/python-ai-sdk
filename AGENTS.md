@@ -86,7 +86,7 @@ Every public module has a committed API report at `packages/<package>/api-report
 
 PRs are squash-merged with the PR title as the commit message, and release-please builds each package's changelog from those messages.
 
-- **A change to an experimental feature uses that feature's scope.** `feat`, `fix` and `perf` commits with that scope are listed under **Experimental** (`changelog-sections` in `release-please-config.json`). Shadow requests (scope `shadow-requests`) is experimental. Any other scope, such as `client`, `skills` or `evaluations`, lists the change as a core feature or fix. Agent Skills and Evaluations from Code are core, so `feat(skills):` and `feat(evaluations):` land under Features.
+- **A change to an experimental feature uses that feature's scope.** `feat`, `fix` and `perf` commits with that scope are listed under **Experimental** (`changelog-sections` in `release-please-config.json`). No feature is experimental at the moment. Any other scope, such as `client`, `skills`, `evaluations` or `shadow-requests`, lists the change as a core feature or fix. Agent Skills, Evaluations from Code and shadow requests are core, so `feat(skills):`, `feat(evaluations):` and `feat(shadow-requests):` land under Features.
 - **Use exactly one scope.** `feat(beta,client):` matches no Experimental row, so it lands under Features.
 - **A PR that changes both core and experimental behaviour** should be split. If it can't be, add a `BEGIN_COMMIT_OVERRIDE` block to its description with one conventional-commit line per change. An override also corrects a merged PR's title, as long as the release PR hasn't merged yet.
 - **A breaking experimental change** uses `!` while the package is 0.x: `feat(beta)!:` bumps the minor version, which is what an experimental break is allowed. After 1.0, `!` would force a major release. Use `feat(beta):` without `!` instead, and say the change is breaking in the title.
@@ -236,6 +236,7 @@ The value returned to callers of `config().invoke()`. A `dataclass` with the fol
 | `track_data` | `TrackData` | Tracking payload from this invocation (run ID, config key, etc.). Carried inside each `JudgeTask` so background judge results are attributed to the originating request. |
 | `judge_results` | `dict[str, JudgeResult]?` | Results from inline judge evaluations. Present when `skip_judges=False` (default) and judges ran. |
 | `judge_tasks` | `list[JudgeTask]?` | Pre-packaged judge tasks. Present (as a list) when `skip_judges=True`. Each task is a serialisable dataclass ready to pass to a background thread running `run_judge(task, handlers)`. `None` when `skip_judges=False`. |
+| `shadow_tasks` | `list[ShadowTask]?` | The sampled shadows. Present (as a list) when `skip_shadows=True`; run each with `run_shadow(task, handlers)`. `None` when `skip_shadows=False` (shadows run in the background). |
 
 #### `ProviderGraphResponse`
 
@@ -258,6 +259,8 @@ Arguments accepted by `config()`.
 | `tool_handlers` | `dict[str, Callable \| NativeTool]?` | Map of tool name → implementation function (or `NativeTool` sentinel). |
 | `registry` | `Registry?` | Registry to source handlers and tools from. Local `handler`/`tool_handlers` take precedence. |
 | `skip_judges` | `bool`? | When `True`, `invoke()` does not run judges inline. Instead it returns `judge_tasks: list[JudgeTask]` — pre-packaged tasks ready for background thread execution via `run_judge(task, handlers)`. Default: `False`. |
+| `skip_shadows` | `bool`? | When `True`, no shadow runs in the background. `invoke()` returns `shadow_tasks: list[ShadowTask]` and the final `stream()` event carries `shadow_tasks`, for `run_shadow(task, handlers)`. Default: `False`. |
+| `shadow_timeout_s` | `float`? | Per-shadow time limit in seconds. Must be finite and greater than 0. Default: `30.0`. |
 
 #### `TrackData`
 
@@ -390,7 +393,8 @@ Returns a `ConfigInstance` with:
 5. If `judgeConfiguration` is present:
    - **Default (`skip_judges=False`):** runs each configured judge inline at its `samplingRate`. Results are returned in `ProviderResponse.judge_results`.
    - **`skip_judges=True`:** builds serialisable `JudgeTask` objects for each judge (no AI calls). Returns them in `ProviderResponse.judge_tasks`. Pass each task to a background thread running `run_judge(task, handlers)`.
-6. Returns a `ProviderResponse` (always includes `response`, `usage`, and `track_data`).
+6. If the matched rule or fallthrough has `shadowConfiguration` entries and the context is in a shadow's sample, runs each sampled shadow in the background after the served call succeeds (same input, no tools, its own judges, `$ld:ai-shadow:*` events with `isShadow`), or with `skip_shadows=True` returns them in `ProviderResponse.shadow_tasks`. A shadow never affects or delays the served response.
+7. Returns a `ProviderResponse` (always includes `response`, `usage`, and `track_data`).
 
 ### `graph(key, **options)`
 

@@ -47,6 +47,9 @@ def _reset_exporter() -> Iterator[None]:
 @pytest.fixture
 def mock_ld_client() -> Iterator[MagicMock]:
     c = MagicMock()
+    c.variation_detail = (
+        None  # no variation_detail: config() reads variation() and runs no shadows
+    )
     c.track = MagicMock()
     c.flush = AsyncMock()
     c.close = AsyncMock()
