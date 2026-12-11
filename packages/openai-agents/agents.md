@@ -28,7 +28,9 @@ That means the LaunchDarkly flag variation must have `provider.name == "OpenAI"`
 |---|---|
 | `src/launchdarkly_ai_openai_agents/handler.py` | All implementation — tool wiring, agent construction, run invocation, telemetry |
 | `src/launchdarkly_ai_openai_agents/graph.py` | `openai_graph()` convenience wrapper around `graph()` |
-| `src/launchdarkly_ai_openai_agents/native_graph.py` | `to_openai_agents()` native graph adapter |
+| `src/launchdarkly_ai_openai_agents/native_graph.py` | `to_openai_agents()` native graph adapter, including the `agents` / `linked_variations` options |
+| `src/launchdarkly_ai_openai_agents/code_defined.py` | `resolve_openai_agent()` and `_ResolvedAgentHooks`, the copy's agent hooks |
+| `src/launchdarkly_ai_openai_agents/mapping.py` | `_variation_changes()`, the one mapping of a config onto a code `Agent`, and `_build_config_tools()` |
 | `src/launchdarkly_ai_openai_agents/utils.py` | Shared utility helpers (e.g. `await_coroutine_or_run`) |
 | `src/launchdarkly_ai_openai_agents/__init__.py` | Package exports |
 | `src/launchdarkly_ai_openai_agents/_version.py` | `PACKAGE_NAME` and `__version__`, sent with `$ld:ai:sdk:info` and `$ld:ai:sdk:usage` |
@@ -39,7 +41,10 @@ That means the LaunchDarkly flag variation must have `provider.name == "OpenAI"`
 
 ```python
 # Factory — returns a ProviderHandler with provides_for attached
-def create_openai_agents_handler() -> ProviderHandler: ...
+def create_openai_agents_handler(*, capture_content: bool | None = None, agent: Agent | None = None) -> ProviderHandler: ...
+
+# Code-defined agent — returns a tracked copy of the code's Agent, or the agent itself on a fallback row
+async def resolve_openai_agent(agent, *, key, context, linked_variation, tool_handlers=None, **shared_options) -> Agent: ...
 
 # Convenience wrapper — equivalent to config(key=config_key, handler=create_openai_agents_handler()).invoke(user_input, context)
 def openai_agents(config_key: str, user_input: str, context: dict, **kwargs) -> ProviderResponse: ...
@@ -130,6 +135,13 @@ Span attributes set after the run:
 On error: `span.record_exception(exc)`, status ERROR, span ended, error re-raised.
 
 ---
+
+### 6. Code-defined agents (`resolve_openai_agent`)
+
+- **Copy, never mutate.** A tracked row returns `agent.clone(**changes, hooks=_ResolvedAgentHooks(...))`. `_variation_changes` (in `mapping.py`) is the only mapping, also used by `create_openai_agents_handler(agent=...)` and the native graph's `agents` option.
+- **Hooks are agent-level** (`AgentHooksBase`), and each callback awaits the user's own `agent.hooks` first. Verified against `openai-agents` 0.18.1: the Runner calls `on_start`, `on_llm_start` / `on_llm_end`, `on_tool_start` / `on_tool_end`, `on_end`, and `on_handoff` on the **handing-off** agent's hooks (`source` is that agent).
+- **Run key.** Every hook context of one `Runner` run shares the run's `usage` object, so runs are keyed on its identity, and two concurrent runs of one copy never mix. A handoff away from the copy ends its run; coming back starts a new one.
+- **No failure hook.** A run that raises fires no agent hook, so the core's fallback ends it: `run_timeout_s`, `weakref.finalize` on the copy, or `shutdown()`.
 
 ## OTel Setup
 

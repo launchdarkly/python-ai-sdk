@@ -290,7 +290,14 @@ def _build_agent_and_prompt(
     tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
     variables: dict[str, Any],
     history: list[dict[str, Any]] | None = None,
+    code_agent: Any = None,
 ) -> tuple[Any, str | list[dict[str, Any]], str | None]:
+    """The agent and prompt for one run of *config*.
+
+    With *code_agent*, the agent is a copy of it with *config* applied by the same
+    mapping ``resolve_openai_agent`` uses, so the code's tools, guardrails and
+    output type are what runs. Without it, the agent is built from *config*.
+    """
     import importlib
 
     agents_mod = importlib.import_module("agents")
@@ -339,6 +346,13 @@ def _build_agent_and_prompt(
         )
         prompt = _to_openai_agent_items(turns)
 
+    if code_agent is not None:
+        return (
+            _apply_to_code_agent(code_agent, config, tool_handlers, variables),
+            prompt,
+            instructions,
+        )
+
     tools = _build_agent_tools(config.get("tools") or {}, tool_handlers)
 
     # `outputFormat` is not wired into `Agent(output_type=...)` here, matching this handler's
@@ -363,6 +377,33 @@ def _build_agent_and_prompt(
         **({"tools": tools} if tools else {}),
     )
     return agent, prompt, instructions
+
+
+def _apply_to_code_agent(
+    code_agent: Any,
+    config: AiConfigRep,
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
+    variables: dict[str, Any],
+) -> Any:
+    """A copy of *code_agent* with *config* applied. Raises ``ValueError`` when the
+    config's provider is not one this package can run."""
+    from launchdarkly_ai_server.code_defined import _CannotRun
+
+    from .mapping import _variation_changes
+
+    ld = variables.get("__ld") if isinstance(variables, dict) else None
+    try:
+        changes = _variation_changes(
+            code_agent,
+            config,
+            variables,
+            tool_handlers,
+            config_key=str((ld or {}).get("configKey") or ""),
+            variation_key=(ld or {}).get("variationKey"),
+        )
+    except _CannotRun as err:
+        raise ValueError(f"The config cannot run on the given agent: {err}") from err
+    return code_agent.clone(**changes)
 
 
 class _SpanningHooks(_RunHooksBase):
@@ -650,7 +691,7 @@ def _usage_from_error(error: BaseException) -> SpanUsage | None:
 
 
 def create_openai_agents_handler(
-    *, capture_content: bool | None = None
+    *, capture_content: bool | None = None, agent: Any = None
 ) -> ProviderHandler:
     """Creates a ``ProviderHandler`` for OpenAI via the openai-agents SDK.
 
@@ -659,16 +700,24 @@ def create_openai_agents_handler(
     which is on until ``configure`` turns it off. ``True`` or ``False`` overrides that default
     for this handler. Conversation content is PII. An explicit ``False`` emits only metadata,
     meaning models, token counts, timings and tool names.
+
+    Pass *agent*, an OpenAI Agents ``Agent`` the application keeps in code, to run each
+    call on a copy of it with the config applied, by the mapping
+    ``resolve_openai_agent`` uses: the config's instructions, model, model settings
+    and tool selection replace the agent's, and its tools' functions, guardrails,
+    handoffs and output type stay. This is how an offline evaluation runs a
+    code-defined agent. Without *agent*, the agent is built from the config.
     """
     report_usage("openai-agents.createOpenAIAgentsHandler", PACKAGE_NAME, __version__)
-    return _create_openai_agents_handler(capture_content=capture_content)
+    return _create_openai_agents_handler(capture_content=capture_content, agent=agent)
 
 
 def _create_openai_agents_handler(
-    *, capture_content: bool | None = None
+    *, capture_content: bool | None = None, agent: Any = None
 ) -> ProviderHandler:
     """Non-reporting :func:`create_openai_agents_handler`, used by this package's wrappers."""
     content_override = capture_content
+    code_agent = agent
 
     async def _call_impl(
         config: AiConfigRep,
@@ -694,12 +743,12 @@ def _create_openai_agents_handler(
         # `is_recording()` truthily, and the test suites are built on mock spans.
         open_root_span: Any = span
 
-        agent, prompt, instructions = _build_agent_and_prompt(
-            config, user_input, th, vs, history
-        )
         run_usage = create_run_usage()
         hooks = _SpanningHooks(config, parent, capture_content, run_usage)
         try:
+            agent, prompt, instructions = _build_agent_and_prompt(
+                config, user_input, th, vs, history, code_agent
+            )
             # Inside the guard, because serialising the prompt raises on anything that is not
             # JSON-serialisable and a raise out here would leave the root open: never ended, never
             # exported, and the run gone from AI Config Monitoring with the feature_flag event on it.
@@ -767,6 +816,7 @@ def _create_openai_agents_handler(
             variables or {},
             history,
             capture_content=effective_capture_content(content_override),
+            code_agent=code_agent,
         )
 
     return _create_handler(
@@ -796,6 +846,7 @@ async def _stream_gen(
     history: list[dict[str, Any]] | None = None,
     *,
     capture_content: bool = False,
+    code_agent: Any = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Streams the run, emitting the same span tree as the blocking path.
 
@@ -817,7 +868,7 @@ async def _stream_gen(
     parent = parent_context_of(span)
 
     agent, prompt, instructions = _build_agent_and_prompt(
-        config, user_input, tool_handlers, variables, history
+        config, user_input, tool_handlers, variables, history, code_agent
     )
     ended: set[int] = set()
     run_usage = create_run_usage()

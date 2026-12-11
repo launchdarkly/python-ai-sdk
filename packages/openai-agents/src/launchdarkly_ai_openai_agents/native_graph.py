@@ -5,8 +5,6 @@ tree and runs it via Runner.run, mirroring the TypeScript toOpenAIAgents.
 
 from __future__ import annotations
 
-import inspect
-import json
 import logging
 import re
 import time
@@ -22,14 +20,13 @@ from launchdarkly_ai_server import (
     NativeTool,
     compose_history,
     get_client,
-    is_function_tool,
     make_track_data,
     parse_template,
     report_usage,
     set_ld_span_attributes,
     to_ld_context,
-    tool_result_string,
 )
+from launchdarkly_ai_server.code_defined import _CannotRun, _log_once
 from launchdarkly_ai_server.utils import make_graph_track_data, model_parameters
 
 from ._version import PACKAGE_NAME, __version__
@@ -38,6 +35,7 @@ from .handler import (
     _parse_message_content,
     _to_openai_agent_items,
 )
+from .mapping import _build_config_tools, _variation_changes
 
 try:
     from opentelemetry import trace
@@ -69,50 +67,59 @@ def _build_node_tools(
     node: GraphNode,
     tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
 ) -> list[Any]:
-    import importlib
-
-    agents_mod = importlib.import_module("agents")
-    # Not `agents.tool`, which is a submodule. Same class as handler._build_agent_tools.
-    FunctionTool = agents_mod.FunctionTool
-
     if not node.config.get("tools"):
         return []
+    return _build_config_tools(node.config["tools"], tool_handlers)
 
-    result = []
-    for name, tool_cfg in node.config["tools"].items():
-        # Only a config tool with a function handler is offered: a missing handler or a
-        # NativeTool never reaches the model.
-        if not is_function_tool(tool_handlers.get(name), name):
-            continue
 
-        # on_invoke_tool receives (ToolContext, json_args_str); decode and dispatch.
-        async def _execute(_ctx: Any, args_str: str, _name: str = name) -> str:
-            handler = tool_handlers.get(_name)
-            if not handler or isinstance(handler, NativeTool):
-                raise ValueError(f'No handler registered for tool "{_name}"')
-            try:
-                args = json.loads(args_str) if args_str else {}
-            except (json.JSONDecodeError, ValueError):
-                args = {}
-            # Handlers may be sync or async. Same rule as handler._build_agent_tools
-            # and tracking.wrap_tool_handlers — awaiting a plain return raises.
-            result = handler(args)
-            if inspect.isawaitable(result):
-                result = await result
-            return tool_result_string(result)
+def _code_node_agent(
+    node: GraphNode,
+    code_agent: Any,
+    linked_variation: str,
+    variables: dict[str, Any],
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
+    handoffs: list[Any],
+) -> Any:
+    """A node's agent built from the code's agent.
 
-        t = FunctionTool(
-            name=name,
-            description=tool_cfg.get("description", "") or "",
-            params_json_schema=tool_cfg.get("parameters")
-            or {"type": "object", "properties": {}},
-            on_invoke_tool=_execute,
-            # Send the config's schema as given, like the TypeScript graph's `strict: false`.
-            # Strict mode would make every property required and reject additionalProperties.
-            strict_json_schema=False,
+    The code's content runs when the node's linked variation is served, and the
+    served variation's mapping otherwise. The graph flag owns the topology,
+    so the copy's handoffs are the graph's edges. A code ``Handoff`` object is dropped
+    with one warning."""
+    import importlib
+
+    Handoff = importlib.import_module("agents").Handoff
+    if any(isinstance(h, Handoff) for h in code_agent.handoffs or []):
+        _log_once(
+            logging.WARNING,
+            ("graph", node.key, "code_handoffs"),
+            "The code agent for graph node %r has custom handoffs; the graph's edges "
+            "replace them",
+            node.key,
         )
-        result.append(t)
-    return result
+    served = str((node.meta or {}).get("variationKey") or "")
+    changes: dict[str, Any] = {}
+    if served != linked_variation:
+        try:
+            changes = _variation_changes(
+                code_agent,
+                node.config,
+                variables,
+                tool_handlers,
+                config_key=node.key,
+                variation_key=served,
+            )
+        except _CannotRun as err:
+            _log_once(
+                logging.WARNING,
+                ("graph", node.key, "cannot_run", served),
+                "Variation %r of graph node %r cannot run on the code agent (%s); "
+                "the code's agent runs",
+                served,
+                node.key,
+                err,
+            )
+    return code_agent.clone(**changes, handoffs=handoffs)
 
 
 class OpenAINativeGraphOptions(TypedDict, total=False):
@@ -121,6 +128,14 @@ class OpenAINativeGraphOptions(TypedDict, total=False):
     tool_handlers: Mapping[str, Callable[..., Any] | NativeTool]
     context: LDContext
     """LaunchDarkly context used for tracking events. Required for LD telemetry."""
+    agents: Mapping[str, Any]
+    """Node key to the OpenAI Agents ``Agent`` the code defines for that node. A node
+    with a code agent runs the code's content when its linked variation is served, and
+    the served variation applied to a copy of the agent otherwise. A node without one is
+    built from its config."""
+    linked_variations: Mapping[str, str]
+    """Node key to the variation the node's code agent is linked to. Required for every
+    key in ``agents``."""
 
 
 def to_openai_agents(
@@ -143,6 +158,14 @@ def to_openai_agents(
     """
     report_usage("openai-agents.toOpenAIAgents", PACKAGE_NAME, __version__)
     _opts = opts or {}
+    code_agents: Mapping[str, Any] = _opts.get("agents") or {}
+    linked_variations: Mapping[str, str] = _opts.get("linked_variations") or {}
+    for node_key in code_agents:
+        linked = linked_variations.get(node_key)
+        if not isinstance(linked, str) or not linked.strip():
+            raise ValueError(
+                f'linked_variations needs a variation key for code agent "{node_key}"'
+            )
 
     async def invoke(
         input_text: str = "",
@@ -227,6 +250,20 @@ def to_openai_agents(
                         )
                         continue
                     child_handoffs.append(handoff_fn(child_agent))
+
+                code_agent = code_agents.get(node.key)
+                if code_agent is not None:
+                    agent = _code_node_agent(
+                        node,
+                        code_agent,
+                        linked_variations[node.key],
+                        vs,
+                        tool_handlers,
+                        child_handoffs,
+                    )
+                    agent_name_to_key[agent.name] = node.key
+                    agent_ctx[node.key] = agent
+                    return
 
                 instructions = _build_instructions(node, vs)
                 tools = _build_node_tools(node, tool_handlers)
