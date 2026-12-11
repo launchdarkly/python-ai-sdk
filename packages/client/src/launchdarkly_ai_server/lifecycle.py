@@ -834,6 +834,11 @@ def _parse_variation(config_key: str, raw: Any) -> dict[str, Any]:
         # tracking payloads never carry ``None`` values.
         **model_stamps_from_meta(ld_meta),
     }
+    # Who owns the variation: copied only when it is a JSON boolean, so a missing or
+    # malformed value reads as code-owned (see ``is_code_owned``).
+    managed_in_code = ld_meta.get("managedInCode")
+    if isinstance(managed_in_code, bool):
+        meta["managedInCode"] = managed_in_code
 
     # Strip _ldMeta for config parsing
     config_raw = (

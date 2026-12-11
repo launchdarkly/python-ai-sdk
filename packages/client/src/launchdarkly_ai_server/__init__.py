@@ -7,6 +7,7 @@ __version__ = "1.2.1"  # x-release-please-version
 
 from .client import ConfigInstance, config
 from .client import _config as _config
+from .code_defined import ResolvedPrompt, ResolvedSource, resolve_prompt
 from .content import (
     SpanMessage,
     SpanMessagePart,
@@ -291,6 +292,10 @@ __all__ = [  # noqa: RUF022
     # client
     "config",
     "ConfigInstance",
+    # code-defined prompts and agents
+    "resolve_prompt",
+    "ResolvedPrompt",
+    "ResolvedSource",
     # conversation
     "ConversationIdSpanProcessor",
     "conversation_id",

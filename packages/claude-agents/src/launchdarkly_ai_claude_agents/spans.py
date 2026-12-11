@@ -426,13 +426,14 @@ class InferenceSpans:
         capture_content: bool,
         catalog: ToolCatalog,
         opening: Opening,
+        start_ns: int | None = None,
     ) -> None:
         self._config = config
         self._parent = parent_context
         self._capture = capture_content
         self._catalog = catalog
         self._opening = opening
-        self._boundary = time.time_ns()
+        self._boundary = start_ns or time.time_ns()
         self._inferences: list[_Inference] = []
         self._by_request_id: dict[str, _Inference] = {}
         # One conversation per agent thread, keyed by parent_tool_use_id (None = main thread). A
@@ -455,19 +456,22 @@ class InferenceSpans:
             self._threads[parent_tool_use_id] = thread
         return thread
 
-    def record(self, message: Any) -> None:
-        """Feed every message of the run, in order."""
+    def record(self, message: Any, at_ns: int | None = None) -> None:
+        """Feed every message of the run, in order.
+
+        *at_ns* is when the message happened, for a caller replaying a run after the fact
+        (a session transcript); omitted, it is now."""
         if isinstance(message, AssistantMessage):
             # Not a model response, so no span, no turn in the conversation and no usage. It can
             # share the real response's id, which would otherwise append the error text to that
             # response's output.
             if not _is_synthetic(message):
-                self._absorb(message)
+                self._absorb(message, at_ns)
             return
         if isinstance(message, UserMessage):
             self._absorb_user_turn(message)
         if marks_local_work(message):
-            self._boundary = time.time_ns()
+            self._boundary = at_ns or time.time_ns()
 
     def _absorb_user_turn(self, message: UserMessage) -> None:
         """Adds a user turn (tool results, and any context the CLI injected) to the conversation."""
@@ -488,7 +492,7 @@ class InferenceSpans:
         for inference in pending:
             self._emit(inference)
 
-    def _absorb(self, message: AssistantMessage) -> None:
+    def _absorb(self, message: AssistantMessage, at_ns: int | None = None) -> None:
         request_id = message.message_id
         known = self._by_request_id.get(request_id) if request_id else None
         if known is not None:
@@ -498,7 +502,7 @@ class InferenceSpans:
                 known.finish_reason = to_semconv_finish_reason(message.stop_reason)
             return
 
-        now = time.time_ns()
+        now = at_ns or time.time_ns()
         parent_tool_use_id = message.parent_tool_use_id
         thread = self._thread_for(parent_tool_use_id)
         parts = to_span_parts(message.content)

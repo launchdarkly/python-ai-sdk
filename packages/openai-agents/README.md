@@ -98,6 +98,28 @@ async def main():
 asyncio.run(main())
 ```
 
+### Code-defined agents — `resolve_openai_agent()`
+
+Keep your `Agent` in code and run it with your own `Runner`. LaunchDarkly decides per request which variation runs, and tracks each run.
+
+```python
+from agents import Agent, Runner
+from launchdarkly_ai_openai_agents import resolve_openai_agent
+
+python_bot = Agent(name="python-bot", instructions=PYTHON_BOT_PROMPT, model="gpt-5-mini", tools=[search])
+agent = await resolve_openai_agent(python_bot, key="python-bot", context=user, linked_variation="code")
+result = await Runner.run(agent, question)
+```
+
+- **The linked variation, code-owned**, returns a copy (`agent.clone(hooks=...)`) with your content unchanged. When LaunchDarkly's copy of the prompt or model differs, your code still runs and the root span carries `launchdarkly.code.drift`.
+- **The linked variation, LaunchDarkly-owned** (`_ldMeta.managedInCode` is `false`, as after `ldcli sync prompts detach`), is mapped exactly like another variation, below. A missing or non-boolean `managedInCode` means code-owned.
+- **Another variation** returns a copy with its instructions, model and model settings (merged field by field, the variation winning). When the variation has `tools`, it selects your function tools by name and its descriptions replace theirs; a variation tool your agent lacks is built from `tool_handlers=`, or dropped with a warning. Name, handoffs, guardrails, output type, hosted tools and hooks stay yours. `max_turns` is a `Runner.run` argument, so it is not applied.
+- **Off, missing, unreachable, invalid, or a provider other than OpenAI** returns your own agent, untracked, logged once.
+
+Each run of the copy is one AI run with the handler's span tree. Your own `agent.hooks` still fire, first. The Agents SDK tells an agent's hooks about success, not failure, so a run that never ends successfully is ended as an error (`error.type = run_unfinished`) after `run_timeout_s` (600 by default), when the copy is released, or at `shutdown()`. Judges and sampled shadows run in the background after a successful run; this package's handler is used for OpenAI, and `handlers=` adds others.
+
+Graphs: `to_openai_agents(definition, {"agents": {"triage": triage_agent}, "linked_variations": {"triage": "code"}})` builds those nodes from your agents, with the graph's edges as their handoffs. Offline evaluations: `create_openai_agents_handler(agent=python_bot)` runs each row on a copy of your agent with the row's config applied by the same mapping.
+
 ## How It Works
 
 - Uses the system prompt and tools defined in your LaunchDarkly flag config.

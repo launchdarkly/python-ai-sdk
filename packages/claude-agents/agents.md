@@ -29,6 +29,7 @@ That means the LaunchDarkly flag variation must have `provider.name == "Anthropi
 | `src/launchdarkly_ai_claude_agents/handler.py` | All implementation — prompt building, MCP tool wiring, agentic loop, telemetry |
 | `src/launchdarkly_ai_claude_agents/graph.py` | `claude_graph()` convenience wrapper around `graph()` |
 | `src/launchdarkly_ai_claude_agents/native_graph.py` | `to_claude_agents()` native graph adapter |
+| `src/launchdarkly_ai_claude_agents/code_defined.py` | `resolve_claude_agent_options()`: the mapping onto `ClaudeAgentOptions`, the appended hook matchers, and the transcript reader |
 | `src/launchdarkly_ai_claude_agents/builtins.py` | Pre-constructed `NativeTool` sentinels for Claude built-in tools |
 | `src/launchdarkly_ai_claude_agents/skills.py` | `create_claude_agents_skills_handler()`, exported from the package root |
 | `src/launchdarkly_ai_claude_agents/__init__.py` | Package exports |
@@ -56,6 +57,9 @@ def claude_graph(key: str, *, cwd=None, setting_sources=None, **options): ...
 # Native graph adapter — builds a Claude code-agents graph from a resolved GraphDefinition.
 # opts: context, tool_handlers, and the host options cwd and setting_sources
 def to_claude_agents(def_promise: Awaitable[GraphDefinition], opts: ClaudeNativeGraphOptions | None = None) -> NativeGraphRunner: ...
+
+# Code-defined options — a tracked copy of the code's ClaudeAgentOptions, or the options themselves on a fallback row
+async def resolve_claude_agent_options(options, *, key, context, linked_variation, **shared_options) -> ClaudeAgentOptions: ...
 
 # NativeTool sentinels for Claude Code built-in capabilities
 ClaudeBash: NativeTool
@@ -184,6 +188,13 @@ For a variation with skills, `_prepare_skills`:
 The plugin's name comes from its directory's base name, so no manifest is written. The skill names are qualified because a bare name would also match a host plugin's skill. `claude-agent-sdk`'s `SdkPluginConfig` has no `skipMcpDiscovery` key, so unlike TypeScript the plugin entry carries only `type` and `path`. The directory holds no `.mcp.json`, so there is nothing to discover. `setting_sources` is never `None` here, because the core handler always sends it. With `skills` set and `setting_sources=None`, `claude-agent-sdk` sends `--setting-sources=user,project`. The tool hooks are installed whenever `Skill` is in `tools`, so a `Skill` call gets an `execute_tool Skill` span. The directory is removed with a synchronous `shutil.rmtree`, so a cancellation during teardown cannot interrupt it. There's no shared root, no watcher and no prune: every run writes exactly its own variation's references, which is also how detaching a skill takes effect.
 
 ---
+
+### 6. Code-defined options (`resolve_claude_agent_options`)
+
+- **Ownership** is decided in core: a linked variation with `managedInCode: false` arrives as `source == "variation"` and is mapped like any other.
+- **Hooks are appended**, after the user's own matchers for each event: `UserPromptSubmit` starts a run (keyed by `session_id` and `prompt_id`), the tool hooks bracket `execute_tool` spans, `Stop` is success.
+- **Usage comes from the transcript.** Measured against the bundled Claude Code 2.1.316: at `Stop`, `transcript_path` holds every turn but the last, which the CLI writes after the hook returns. `_stop` therefore returns at once and `_finish_from_transcript` re-reads the file in the background until an assistant entry matches `last_assistant_message` (up to `_TRANSCRIPT_SETTLE_S`), then emits one `chat` span per message id through `InferenceSpans` and counts each response's usage once. One response is several transcript lines repeating the same usage; `<synthetic>` and sidechain entries are skipped. The transcript format is not a documented contract, so its tests write the format the CLI writes.
+- **No failure hook.** A run that never reaches `Stop` is ended by the core's fallback.
 
 ## OTel Setup
 

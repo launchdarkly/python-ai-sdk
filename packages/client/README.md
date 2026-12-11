@@ -415,6 +415,42 @@ A shadow runs as a plain `invoke()`, even when the served call streamed, with no
 
 `launchdarkly_ai_server.experimental.shadow_requests` is deprecated. Its `shadow_config()` and `run_shadow()` delegate to `config()` and `run_shadow()`, warn with a `DeprecationWarning`, and stay until the next major release. Replace `shadow_config(...)` with `config(...)`, and `on_task=` with `skip_shadows=True` and `shadow_tasks`.
 
+### Code-defined prompts: `resolve_prompt`
+
+For a prompt you keep in code and send with your own provider SDK. The code's prompt, model, provider and parameters are the default, and LaunchDarkly decides per request. Run your call through `track`, which returns the provider's response unchanged.
+
+```python
+from launchdarkly_ai_server import resolve_prompt
+
+resolved = await resolve_prompt(
+    SYSTEM_PROMPT,                      # a string or a message list
+    key="summarizer",
+    context=user,
+    linked_variation="code",            # the variation this code is linked to
+    model="gpt-5-mini",
+    provider="OpenAI",
+    parameters={"temperature": 0.2},
+    handlers=[openai_handler],          # for the variation's judges and shadows
+)
+response = await resolved.track(
+    lambda: openai.chat.completions.create(
+        model=resolved.model,
+        messages=[{"role": "system", "content": resolved.prompt}, {"role": "user", "content": text}],
+        **resolved.parameters,
+    ),
+    input=text,
+)
+```
+
+- **`source`** is `linked` (your values, tracked under the linked variation, when a repository owns it), `variation` (another variation's, or a LaunchDarkly-owned linked variation's, prompt, model, provider and parameters, merged key by key over yours, and its template rendered with `variables` and `ldContext`) or `fallback` (your values, untracked: the config is off, missing, unreachable or invalid, logged once per condition).
+- **`track(call, *, input=None)`** runs `call` (sync or async, no arguments) as one AI run: duration, success or error, and tokens, with an `invoke_agent` root and one `chat` span. Usage and output text are read from OpenAI Chat Completions and Responses, Anthropic Messages, Bedrock Converse and LangChain `AIMessage` responses. An error `call` raises is tracked and raised unchanged. On `fallback`, `call` runs and nothing is recorded.
+- **Judges** run in the background after a successful `track`, through `handlers`. **Shadows** run after them, and need both `handlers` and `input`. `skip_judges=True` with `on_judge_task=` and `skip_shadows=True` with `on_shadow_task=` hand you the tasks instead.
+- **Ownership**: Ownership comes from the variation's `_ldMeta.managedInCode`, read on every evaluation: only an explicit `false` (for example after `ldcli sync prompts detach`) makes the linked variation LaunchDarkly-owned, and a missing or non-boolean value means code-owned. A LaunchDarkly-owned linked variation is logged at info once per version.
+- **Drift**: when a code-owned linked variation is served and its prompt or model differs from yours, your values still run, the root span carries `launchdarkly.code.drift = true`, and the SDK logs at info once per variation version.
+- Raises `ValueError` only for an empty `linked_variation`, a skip flag without its callback, or a bad timeout. Content capture follows `capture_content`, then `configure()`.
+
+The framework packages have object forms with the same rules: `resolve_openai_agent`, `resolve_claude_agent_options` and `resolve_langchain_prompt`.
+
 ### `graph(key, **options)`
 
 Runs a multi-agent workflow defined in a LaunchDarkly agent graph flag. The SDK uses a **model-driven router**: it starts at the root node, presents outgoing edges as handoff choices to the model, and follows whichever edge the model selects. The loop terminates when the model produces a final answer, a leaf is reached, a cycle is detected, or the step cap is hit.

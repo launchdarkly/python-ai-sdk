@@ -19,6 +19,7 @@ from .builtins import (
     ClaudeWebSearch,
     ClaudeWrite,
 )
+from .code_defined import resolve_claude_agent_options
 from .graph import claude_graph
 from .handler import (
     claude_agents,
@@ -43,6 +44,7 @@ __all__ = [
     "claude_graph",
     "create_claude_agents_handler",
     "create_claude_agents_skills_handler",
+    "resolve_claude_agent_options",
     "to_claude_agents",
 ]
 
