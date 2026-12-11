@@ -1,0 +1,610 @@
+"""``resolve_claude_agent_options``: code-defined Claude Agent SDK options, resolved
+against an AI Config.
+
+The application passes the ``ClaudeAgentOptions`` it already has and calls ``query()``
+or ``ClaudeSDKClient`` itself. The returned copy carries hook matchers, appended after
+the application's own for each event, that track each run:
+
+* ``UserPromptSubmit`` starts a run, one per prompt (keyed by session and prompt id).
+* ``PreToolUse`` / ``PostToolUse`` / ``PostToolUseFailure`` bracket each tool call, as
+  the handler's tool hooks do.
+* ``Stop`` is the success signal. Model turns and their usage are read from the session
+  transcript (``transcript_path``): one ``chat`` span and one usage per Anthropic
+  response, grouped by message id, skipping ``<synthetic>`` messages.
+
+Measured against the pinned Agent SDK (bundled Claude Code 2.1.316): when ``Stop`` fires,
+the transcript does not yet hold the run's final model turn, which the CLI writes after
+the hook returns. So the run is not ended inside the hook: a background task re-reads
+the transcript until the final turn (the ``last_assistant_message`` the hook reports) is
+there, for up to :data:`_TRANSCRIPT_SETTLE_S`, and then ends the run. A run that never
+reaches ``Stop`` is ended by the core's end-of-run fallback.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+import logging
+import os
+import time
+import weakref
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
+from typing import Any
+
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    HookMatcher,
+    UserMessage,
+)
+
+from launchdarkly_ai_server import (
+    AiConfigRep,
+    JudgeTask,
+    LDContext,
+    ProviderHandler,
+    ShadowTask,
+    add_cached_tokens_to_input,
+    report_usage,
+    set_tool_call_content_attributes,
+    text_message,
+    tool_result_string,
+)
+from launchdarkly_ai_server.code_defined import (
+    _cannot_run,
+    _CannotRun,
+    _check_drift,
+    _config_instructions,
+    _options,
+    _resolve,
+    _Run,
+    _sdk_failed,
+    _spawn,
+    _Tracker,
+    _tracker_for,
+)
+from launchdarkly_ai_server.utils import model_parameters
+
+from ._version import PACKAGE_NAME, __version__
+from .handler import _create_claude_agents_handler, _model_id, _options_parameters
+from .spans import (
+    MCP_TOOL_PREFIX,
+    PROVIDER,
+    TRACER_NAME,
+    InferenceSpans,
+    Opening,
+    ToolCatalog,
+    fail_span,
+    start_tool_span,
+    succeed_span,
+)
+
+logger = logging.getLogger("launchdarkly_ai_claude_agents.code_defined")
+
+#: How long after ``Stop`` the transcript is re-read for the run's final model turn.
+_TRANSCRIPT_SETTLE_S = 5.0
+#: How often it is re-read in that window.
+_TRANSCRIPT_POLL_S = 0.05
+
+_PROVIDERS = frozenset({"anthropic", "bedrock"})
+
+
+async def resolve_claude_agent_options(
+    options: ClaudeAgentOptions,
+    *,
+    key: str,
+    context: LDContext,
+    linked_variation: str,
+    variables: Mapping[str, Any] | None = None,
+    handlers: Sequence[ProviderHandler] | None = None,
+    skip_judges: bool = False,
+    on_judge_task: Callable[[JudgeTask], Any] | None = None,
+    skip_shadows: bool = False,
+    on_shadow_task: Callable[[ShadowTask], Any] | None = None,
+    shadow_timeout_s: float = 30.0,
+    capture_content: bool | None = None,
+    run_timeout_s: float = 600.0,
+) -> ClaudeAgentOptions:
+    """Resolves the code's Claude Agent SDK *options* against AI Config *key*.
+
+    The code's options are the default, and LaunchDarkly decides per request:
+
+    * **The linked variation** (its key equals *linked_variation*): a copy with the
+      code's content unchanged, tracked under that variation.
+    * **Another variation**: a copy with that variation's system prompt (rendered with
+      *variables* and ``ldContext``; a ``preset`` prompt keeps the preset and gets the
+      text as ``append``), model, run settings and ``allowed_tools`` selection.
+    * **Off, missing, unreachable, invalid, or a provider other than Anthropic or
+      Bedrock**: the code's own *options*, untracked.
+
+    Pass the returned options to ``query()`` or ``ClaudeSDKClient``. Each prompt is
+    tracked as one AI run, and the variation's judges, then its sampled shadows, run in
+    the background after a run succeeds. *handlers* add providers for judges and
+    shadows; this package's own handler is always available. With
+    ``skip_judges=True`` / ``skip_shadows=True`` each task goes to *on_judge_task* /
+    *on_shadow_task* instead.
+
+    The options passed in are never mutated. Never raises for a LaunchDarkly
+    condition; raises ``ValueError`` for an empty *linked_variation* or a skip flag
+    without its callback.
+    """
+    report_usage("claude-agents.resolveClaudeAgentOptions", PACKAGE_NAME, __version__)
+    opts = _options(
+        linked_variation=linked_variation,
+        variables=variables,
+        handlers=handlers,
+        skip_judges=skip_judges,
+        on_judge_task=on_judge_task,
+        skip_shadows=skip_shadows,
+        on_shadow_task=on_shadow_task,
+        shadow_timeout_s=shadow_timeout_s,
+        capture_content=capture_content,
+        run_timeout_s=run_timeout_s,
+    )
+    resolution = await _resolve(key, context, linked_variation, opts)
+    if not resolution.tracked:
+        return options
+    try:
+        if resolution.source == "linked":
+            resolution = _check_drift(
+                resolution, _code_prompt_text(options.system_prompt), options.model
+            )
+            changes: dict[str, Any] = {}
+        else:
+            changes = _variation_changes(
+                options,
+                resolution.config or {},
+                resolution.render_variables(),
+                config_key=key,
+                variation_key=resolution.variation_key,
+            )
+    except _CannotRun as err:
+        _cannot_run(resolution, str(err))
+        return options
+    except Exception as err:
+        _sdk_failed(resolution, err)
+        return options
+
+    try:
+        system_prompt = changes.get("system_prompt", options.system_prompt)
+        tracker = _tracker_for(
+            resolution,
+            tracer_name=TRACER_NAME,
+            provider=PROVIDER,
+            own_handler=_create_claude_agents_handler(
+                capture_content=capture_content,
+                cwd=options.cwd,
+                setting_sources=options.setting_sources,
+            ),
+            tools_available=[
+                _bare_tool_name(t)
+                for t in changes.get("allowed_tools", options.allowed_tools) or []
+            ],
+            system_prompt=_code_prompt_text(system_prompt),
+        )
+        hooks = _ResolvedClaudeHooks(tracker)
+        changes["hooks"] = hooks.merged_into(options.hooks)
+        copy = dataclasses.replace(options, **changes)
+        weakref.finalize(copy, tracker.release)
+        return copy
+    except Exception as err:
+        _sdk_failed(resolution, err)
+        return options
+
+
+def _code_prompt_text(system_prompt: Any) -> Any:
+    """The text of a system prompt for drift and span content: a string as is, a
+    preset's ``append``; ``None`` when there is no comparable text."""
+    if isinstance(system_prompt, str):
+        return system_prompt
+    if isinstance(system_prompt, Mapping):
+        append = system_prompt.get("append")
+        return append if isinstance(append, str) else None
+    return None
+
+
+def _variation_changes(
+    options: ClaudeAgentOptions,
+    config: AiConfigRep,
+    variables: dict[str, Any],
+    *,
+    config_key: str,
+    variation_key: str | None,
+) -> dict[str, Any]:
+    """The ``dataclasses.replace(options, **changes)`` arguments that apply *config*
+    . Raises :class:`_CannotRun` for a provider other than Anthropic or Bedrock."""
+    provider = (config.get("provider") or {}).get("name") or ""
+    if provider and str(provider).strip().lower() not in _PROVIDERS:
+        raise _CannotRun(f"provider {provider!r} is not Anthropic or Bedrock")
+
+    changes: dict[str, Any] = {}
+    text = _config_instructions(
+        config, variables, config_key=config_key, variation_key=variation_key
+    )
+    if text is not None:
+        code = options.system_prompt
+        if isinstance(code, Mapping) and code.get("type") == "preset":
+            changes["system_prompt"] = {**code, "append": text}
+        else:
+            changes["system_prompt"] = text
+
+    model = _model_id(config) if isinstance(config.get("model"), Mapping) else None
+    if model is not None:
+        changes["model"] = model
+
+    params = _options_parameters(config)
+    declared = model_parameters(config)
+    if "thinking" not in declared and "max_thinking_tokens" not in declared:
+        # The handler's default only applies when it owns the options; here the code's
+        # thinking setting stands unless the variation sets one.
+        params.pop("thinking", None)
+    if "env" in params:
+        params["env"] = {**(options.env or {}), **params["env"]}
+    changes.update(params)
+
+    config_tools = config.get("tools")
+    if isinstance(config_tools, Mapping):
+        keys = set(config_tools)
+        changes["allowed_tools"] = [
+            name
+            for name in options.allowed_tools or []
+            if name in keys or _bare_tool_name(name) in keys
+        ]
+    return changes
+
+
+def _bare_tool_name(name: str) -> str:
+    """A tool name without its ``mcp__<server>__`` prefix: the LaunchDarkly tool key
+    the tool-call event carries, and the name on its ``execute_tool`` span."""
+    if name.startswith(MCP_TOOL_PREFIX):
+        return name[len(MCP_TOOL_PREFIX) :]
+    if name.startswith("mcp__"):
+        parts = name.split("__", 2)
+        if len(parts) == 3:
+            return parts[2]
+    return name
+
+
+class _RunState:
+    def __init__(
+        self, run: _Run, session_id: str, prompt: str | None, offset: int
+    ) -> None:
+        self.run = run
+        self.session_id = session_id
+        self.prompt = prompt
+        self.offset = offset
+        self.start_ns = time.time_ns()
+
+
+def _hook_key(input_data: Mapping[str, Any]) -> tuple[str, str]:
+    return (
+        str(input_data.get("session_id") or ""),
+        str(input_data.get("prompt_id") or ""),
+    )
+
+
+def _file_size(path: Any) -> int:
+    try:
+        return os.path.getsize(path) if isinstance(path, str) and path else 0
+    except OSError:
+        return 0
+
+
+class _ResolvedClaudeHooks:
+    """The hook matchers the copy carries. Every hook returns ``{}`` and never raises:
+    a tracking failure is logged and never reaches Claude Code."""
+
+    def __init__(self, tracker: _Tracker) -> None:
+        self._tracker = tracker
+        self._runs: dict[tuple[str, str], _RunState] = {}
+        #: Message ids already counted, per session, so a later prompt in the same
+        #: session never counts an earlier one's turns.
+        self._consumed: dict[str, set[str]] = {}
+
+    def merged_into(self, user_hooks: Any) -> dict[Any, list[Any]]:
+        """The user's hooks with this tracker's matcher appended to each event's list."""
+        merged: dict[str, list[Any]] = {
+            event: list(matchers) for event, matchers in (user_hooks or {}).items()
+        }
+        for event, hook in (
+            ("UserPromptSubmit", self._user_prompt_submit),
+            ("PreToolUse", self._pre_tool_use),
+            ("PostToolUse", self._post_tool_use),
+            ("PostToolUseFailure", self._post_tool_use_failure),
+            ("Stop", self._stop),
+        ):
+            merged.setdefault(event, []).append(HookMatcher(hooks=[hook]))  # type: ignore[list-item]
+        return merged
+
+    def _state(self, input_data: Mapping[str, Any]) -> _RunState | None:
+        state = self._runs.get(_hook_key(input_data))
+        if state is not None and state.run.ended:
+            self._runs.pop(_hook_key(input_data), None)
+            return None
+        return state
+
+    async def _user_prompt_submit(
+        self, input_data: Any, tool_use_id: str | None, context: Any
+    ) -> dict[str, Any]:
+        try:
+            key = _hook_key(input_data)
+            if key in self._runs and not self._runs[key].run.ended:
+                return {}
+            run = self._tracker.start_run()
+            if run is None:
+                return {}
+            prompt = input_data.get("prompt")
+            prompt = prompt if isinstance(prompt, str) else None
+            self._runs[key] = _RunState(
+                run, key[0], prompt, _file_size(input_data.get("transcript_path"))
+            )
+            run.set_input(prompt)
+        except Exception:
+            logger.warning(
+                "Code-defined tracking failed in UserPromptSubmit", exc_info=True
+            )
+        return {}
+
+    async def _pre_tool_use(
+        self, input_data: Any, tool_use_id: str | None, context: Any
+    ) -> dict[str, Any]:
+        try:
+            state = self._state(input_data)
+            if state is None:
+                return {}
+            run = state.run
+            name = _bare_tool_name(str(input_data.get("tool_name") or ""))
+            use_id = str(input_data.get("tool_use_id") or tool_use_id or "")
+            span = start_tool_span(name, use_id, run.parent)
+            run.open_child(f"tool:{use_id}", span)
+            run.tool_called(use_id, name, input_data.get("tool_input"))
+            set_tool_call_content_attributes(
+                span, run.capture, arguments=input_data.get("tool_input")
+            )
+        except Exception:
+            logger.warning("Code-defined tracking failed in PreToolUse", exc_info=True)
+        return {}
+
+    def _finish_tool(
+        self, input_data: Any, tool_use_id: str | None, error: str | None
+    ) -> None:
+        state = self._state(input_data)
+        if state is None:
+            return
+        run = state.run
+        use_id = str(input_data.get("tool_use_id") or tool_use_id or "")
+        result = input_data.get("tool_response")
+        run.tool_finished(
+            use_id,
+            result=None if error is not None else tool_result_string(result),
+            error=error,
+        )
+        span = run.close_child(f"tool:{use_id}")
+        if span is None:
+            return
+        if error is not None:
+            fail_span(span, RuntimeError(error))
+            return
+        try:
+            set_tool_call_content_attributes(span, run.capture, result=result)
+            succeed_span(span)
+        except Exception as exc:
+            fail_span(span, exc)
+            raise
+
+    async def _post_tool_use(
+        self, input_data: Any, tool_use_id: str | None, context: Any
+    ) -> dict[str, Any]:
+        try:
+            self._finish_tool(input_data, tool_use_id, None)
+        except Exception:
+            logger.warning("Code-defined tracking failed in PostToolUse", exc_info=True)
+        return {}
+
+    async def _post_tool_use_failure(
+        self, input_data: Any, tool_use_id: str | None, context: Any
+    ) -> dict[str, Any]:
+        try:
+            self._finish_tool(
+                input_data,
+                tool_use_id,
+                str(input_data.get("error") or "tool call failed"),
+            )
+        except Exception:
+            logger.warning(
+                "Code-defined tracking failed in PostToolUseFailure", exc_info=True
+            )
+        return {}
+
+    async def _stop(
+        self, input_data: Any, tool_use_id: str | None, context: Any
+    ) -> dict[str, Any]:
+        try:
+            state = self._runs.pop(_hook_key(input_data), None)
+            if state is None or state.run.ended:
+                return {}
+            state.run.signal()
+            last = input_data.get("last_assistant_message")
+            # Not awaited: the final turn reaches the transcript only after this hook
+            # returns, and the hook must not delay Claude Code.
+            _spawn(
+                self._finish_from_transcript(
+                    state,
+                    input_data.get("transcript_path"),
+                    last if isinstance(last, str) else None,
+                )
+            )
+        except Exception:
+            logger.warning("Code-defined tracking failed in Stop", exc_info=True)
+        return {}
+
+    async def _finish_from_transcript(
+        self, state: _RunState, path: Any, last_message: str | None
+    ) -> None:
+        run = state.run
+        try:
+            consumed = self._consumed.setdefault(state.session_id, set())
+            entries = await _settled_entries(path, state.offset, last_message, consumed)
+            if run.ended:
+                return
+            self._emit_turns(state, entries, consumed)
+            output = last_message if last_message is not None else _final_text(entries)
+            run.succeed(output, judge_output=output is not None)
+        except Exception:
+            logger.warning("Could not read the run's transcript", exc_info=True)
+            run.succeed(last_message, judge_output=last_message is not None)
+
+    def _emit_turns(
+        self, state: _RunState, entries: list[dict[str, Any]], consumed: set[str]
+    ) -> None:
+        run = state.run
+        config = self._tracker.resolution.config or {}
+        inference = InferenceSpans(
+            config,
+            run.parent,
+            run.capture,
+            ToolCatalog(config.get("tools"), {}),
+            Opening(
+                system_instructions=self._tracker.system_prompt,
+                messages=[text_message("user", state.prompt)] if state.prompt else [],
+            ),
+            start_ns=state.start_ns,
+        )
+        counted: set[str] = set()
+        for entry in entries:
+            message = entry.get("message")
+            if not isinstance(message, Mapping) or entry.get("isSidechain"):
+                continue
+            at_ns = _timestamp_ns(entry.get("timestamp"))
+            if entry.get("type") == "user" and isinstance(message.get("content"), list):
+                inference.record(
+                    UserMessage(content=message["content"], parent_tool_use_id=None),
+                    at_ns,
+                )
+                continue
+            if entry.get("type") != "assistant":
+                continue
+            message_id = message.get("id")
+            if message.get("model") == "<synthetic>" or message_id in consumed:
+                continue
+            usage = (
+                message.get("usage") if isinstance(message.get("usage"), dict) else {}
+            )
+            inference.record(
+                AssistantMessage(
+                    content=list(message.get("content") or []),
+                    model=str(message.get("model") or ""),
+                    parent_tool_use_id=None,
+                    usage=usage,
+                    message_id=message_id if isinstance(message_id, str) else None,
+                    stop_reason=message.get("stop_reason"),
+                    session_id=state.session_id or None,
+                ),
+                at_ns,
+            )
+            if isinstance(message_id, str) and message_id not in counted:
+                counted.add(message_id)
+                # One Anthropic response is several transcript entries that repeat
+                # the same usage: count it once.
+                run.add_usage(add_cached_tokens_to_input(usage or {}))
+        consumed.update(counted)
+        inference.finish()
+
+
+async def _settled_entries(
+    path: Any, offset: int, last_message: str | None, consumed: set[str]
+) -> list[dict[str, Any]]:
+    """The transcript entries after *offset*, once the run's final turn is written."""
+    deadline = time.monotonic() + _TRANSCRIPT_SETTLE_S
+    while True:
+        entries = _read_entries(path, offset)
+        if _has_final_turn(entries, last_message, consumed):
+            return entries
+        if time.monotonic() >= deadline:
+            logger.debug(
+                "The transcript did not show the run's final turn within %ss; "
+                "tracking the turns it holds",
+                _TRANSCRIPT_SETTLE_S,
+            )
+            return entries
+        await asyncio.sleep(_TRANSCRIPT_POLL_S)
+
+
+def _read_entries(path: Any, offset: int) -> list[dict[str, Any]]:
+    if not isinstance(path, str) or not path:
+        return []
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(offset)
+            data = handle.read()
+    except OSError:
+        return []
+    entries: list[dict[str, Any]] = []
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue  # a partially written last line
+        if isinstance(entry, dict):
+            entries.append(entry)
+    return entries
+
+
+def _entry_text(entry: Mapping[str, Any]) -> str:
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, Mapping) else None
+    if isinstance(content, str):
+        return content
+    return "".join(
+        str(block.get("text") or "")
+        for block in content or []
+        if isinstance(block, Mapping) and block.get("type") == "text"
+    )
+
+
+def _assistants(
+    entries: list[dict[str, Any]], consumed: set[str]
+) -> list[dict[str, Any]]:
+    out = []
+    for entry in entries:
+        message = entry.get("message")
+        if (
+            entry.get("type") == "assistant"
+            and not entry.get("isSidechain")
+            and isinstance(message, Mapping)
+            and message.get("model") != "<synthetic>"
+            and message.get("id") not in consumed
+        ):
+            out.append(entry)
+    return out
+
+
+def _has_final_turn(
+    entries: list[dict[str, Any]], last_message: str | None, consumed: set[str]
+) -> bool:
+    assistants = _assistants(entries, consumed)
+    if not assistants:
+        return False
+    if last_message is None:
+        return True
+    wanted = last_message.strip()
+    return any(_entry_text(e).strip() == wanted for e in assistants)
+
+
+def _final_text(entries: list[dict[str, Any]]) -> str | None:
+    for entry in reversed(_assistants(entries, set())):
+        text = _entry_text(entry)
+        if text:
+            return text
+    return None
+
+
+def _timestamp_ns(value: Any) -> int | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return int(datetime.fromisoformat(value).timestamp() * 1_000_000_000)
+    except ValueError:
+        return None

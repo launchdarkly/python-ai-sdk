@@ -158,6 +158,26 @@ async def main():
 asyncio.run(main())
 ```
 
+## Code-defined agents — `resolve_claude_agent_options()`
+
+Keep your `ClaudeAgentOptions` in code and call `query()` or `ClaudeSDKClient` yourself. LaunchDarkly decides per request which variation runs, and tracks each prompt as one run.
+
+```python
+from claude_agent_sdk import ClaudeAgentOptions, query
+from launchdarkly_ai_claude_agents import resolve_claude_agent_options
+
+code = ClaudeAgentOptions(system_prompt=PROMPT, model="claude-haiku-4-5", allowed_tools=["mcp__tools__search"])
+options = await resolve_claude_agent_options(code, key="support-agent", context=user, linked_variation="code")
+async for message in query(prompt=question, options=options):
+    ...
+```
+
+- **The linked variation** returns a copy with your content unchanged.
+- **Another variation** returns a copy with its system prompt (a `preset` prompt keeps the preset and gets the text as `append`), model, run settings, and `allowed_tools` filtered to the variation's tools.
+- **Off, missing, unreachable, invalid, or a provider other than Anthropic or Bedrock** returns your own options, untracked.
+
+The copy's `hooks` are yours with the SDK's matchers appended to each event. A run starts at `UserPromptSubmit` and succeeds at `Stop`. Model turns and usage are read from the session transcript, one `chat` span per Anthropic response. Claude Code writes a run's last turn to the transcript after `Stop`, so the SDK ends the run in the background once that turn is there, for up to 5 seconds. A run that never reaches `Stop` is ended as an error after `run_timeout_s`, when the options copy is released, or at `shutdown()`. Each shadow starts its own Claude Code process, so it costs what a run costs.
+
 ## Agent Skills
 
 `create_claude_agents_handler()` doesn't give the model a variation's skills. `create_claude_agents_skills_handler()` does. It takes the same options, plus `skills_temp_dir`.

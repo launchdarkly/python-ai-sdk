@@ -1,0 +1,737 @@
+"""Tests for ``resolve_claude_agent_options`` (code-defined agents).
+
+The hooks are called the way Claude Code calls them, with the hook inputs the pinned
+Agent SDK delivers, against a session transcript written to disk in the CLI's format:
+one JSON line per content block, so one response is several lines sharing a message id.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import gc
+import json
+import logging
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from claude_agent_sdk import ClaudeAgentOptions, HookMatcher
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
+
+import launchdarkly_ai_server.lifecycle as lifecycle_module
+from launchdarkly_ai_claude_agents import code_defined as module
+from launchdarkly_ai_claude_agents import resolve_claude_agent_options
+from launchdarkly_ai_server import ProviderHandler, shutdown
+from launchdarkly_ai_server import code_defined as core
+from launchdarkly_ai_server.sdk_usage import reset_sdk_usage
+
+CONTEXT = {"kind": "user", "key": "u1"}
+KEY = "claude-agent"
+FALLTHROUGH = {"kind": "FALLTHROUGH"}
+CODE_PROMPT = "You are the code's assistant."
+BOOKKEEPING = {"$ld:ai:sdk:usage", "$ld:ai:sdk:info"}
+
+
+def _variation(
+    key: str = "code",
+    *,
+    instructions: str = CODE_PROMPT,
+    model: str = "claude-haiku-4-5",
+    provider: str = "Anthropic",
+    enabled: bool = True,
+    **extra: Any,
+) -> dict[str, Any]:
+    return {
+        "_ldMeta": {
+            "enabled": enabled,
+            "variationKey": key,
+            "version": 2,
+            "mode": "agent",
+        },
+        "model": {"name": model, "parameters": extra.pop("parameters", {})},
+        "provider": {"name": provider},
+        "instructions": instructions,
+        **extra,
+    }
+
+
+def _client(
+    value: Any, reason: Any = FALLTHROUGH, variations: dict[str, Any] | None = None
+) -> MagicMock:
+    client = MagicMock()
+    client.track = MagicMock()
+    client.flush = AsyncMock()
+    client.close = AsyncMock()
+    client.variation_detail = AsyncMock(
+        return_value=SimpleNamespace(value=value, reason=reason)
+    )
+
+    async def _variation_of(key: str, *args: Any) -> Any:
+        return (variations or {}).get(key)
+
+    client.variation = AsyncMock(side_effect=_variation_of)
+    lifecycle_module._set_client_for_testing(client)
+    return client
+
+
+def _events(client: MagicMock) -> list[tuple[str, dict[str, Any], Any]]:
+    return [
+        (c[0][0], c[0][2], c[0][3])
+        for c in client.track.call_args_list
+        if c[0][0] not in BOOKKEEPING
+    ]
+
+
+def _names(client: MagicMock) -> list[str]:
+    return [n for n, _, _ in _events(client)]
+
+
+@pytest.fixture(autouse=True)
+def _reset() -> Iterator[None]:
+    lifecycle_module._reset_for_testing()
+    reset_sdk_usage()
+    yield
+    lifecycle_module._reset_for_testing()
+
+
+@pytest.fixture
+def exporter(monkeypatch: pytest.MonkeyPatch) -> InMemorySpanExporter:
+    spans = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(spans))
+    monkeypatch.setattr("opentelemetry.trace.get_tracer", provider.get_tracer)
+    return spans
+
+
+def _by_name(spans: tuple[ReadableSpan, ...], prefix: str) -> list[ReadableSpan]:
+    return [s for s in spans if s.name.startswith(prefix)]
+
+
+async def _settle() -> None:
+    await core._wait_for_background_for_testing()
+
+
+def _code_options(**overrides: Any) -> ClaudeAgentOptions:
+    args: dict[str, Any] = {
+        "system_prompt": CODE_PROMPT,
+        "model": "claude-haiku-4-5",
+        "allowed_tools": ["mcp__tools__add", "mcp__tools__lookup", "Read"],
+        "max_turns": 5,
+    }
+    args.update(overrides)
+    return ClaudeAgentOptions(**args)
+
+
+async def _resolve(options: ClaudeAgentOptions | None = None, **kwargs: Any) -> Any:
+    kwargs.setdefault("key", KEY)
+    kwargs.setdefault("context", CONTEXT)
+    kwargs.setdefault("linked_variation", "code")
+    return await resolve_claude_agent_options(options or _code_options(), **kwargs)
+
+
+def _snapshot(options: ClaudeAgentOptions) -> dict[str, Any]:
+    snapshot: dict[str, Any] = {}
+    for f in dataclasses.fields(options):
+        value = getattr(options, f.name)
+        snapshot[f.name] = id(value)
+        if isinstance(value, list):
+            snapshot[f.name + "[]"] = [id(v) for v in value]
+        if isinstance(value, dict):
+            snapshot[f.name + "{}"] = {
+                k: [id(m) for m in v] if isinstance(v, list) else id(v)
+                for k, v in value.items()
+            }
+    return snapshot
+
+
+# ─── A session transcript and the hooks Claude Code calls ───────────────────
+
+
+class Session:
+    """Writes a transcript as Claude Code does and calls the copy's hooks."""
+
+    def __init__(
+        self, options: ClaudeAgentOptions, tmp_path: Path, session: str = "s1"
+    ) -> None:
+        self.options = options
+        self.session = session
+        self.path = tmp_path / f"{session}.jsonl"
+        self.path.write_text("")
+        self.prompt_id = ""
+
+    def _ours(self, event: str) -> Any:
+        return self.options.hooks[event][-1].hooks[0]
+
+    def _input(self, event: str, **fields: Any) -> dict[str, Any]:
+        return {
+            "hook_event_name": event,
+            "session_id": self.session,
+            "prompt_id": self.prompt_id,
+            "transcript_path": str(self.path),
+            "cwd": "/tmp",
+            **fields,
+        }
+
+    def write(self, *entries: dict[str, Any]) -> None:
+        with self.path.open("a") as handle:
+            for entry in entries:
+                handle.write(json.dumps(entry) + "\n")
+
+    async def prompt(self, text: str, prompt_id: str = "p1") -> None:
+        self.prompt_id = prompt_id
+        self.write(_user(text))
+        await self._ours("UserPromptSubmit")(
+            self._input("UserPromptSubmit", prompt=text), None, {}
+        )
+
+    async def tool(
+        self,
+        name: str,
+        use_id: str,
+        args: Any,
+        result: Any,
+        *,
+        error: str | None = None,
+    ) -> None:
+        await self._ours("PreToolUse")(
+            self._input(
+                "PreToolUse", tool_name=name, tool_use_id=use_id, tool_input=args
+            ),
+            use_id,
+            {},
+        )
+        if error is None:
+            await self._ours("PostToolUse")(
+                self._input(
+                    "PostToolUse",
+                    tool_name=name,
+                    tool_use_id=use_id,
+                    tool_input=args,
+                    tool_response=result,
+                ),
+                use_id,
+                {},
+            )
+        else:
+            await self._ours("PostToolUseFailure")(
+                self._input(
+                    "PostToolUseFailure",
+                    tool_name=name,
+                    tool_use_id=use_id,
+                    error=error,
+                ),
+                use_id,
+                {},
+            )
+
+    async def stop(self, last: str) -> Any:
+        return await self._ours("Stop")(
+            self._input("Stop", stop_hook_active=False, last_assistant_message=last),
+            None,
+            {},
+        )
+
+
+def _user(content: Any) -> dict[str, Any]:
+    return {
+        "type": "user",
+        "timestamp": "2026-12-10T10:00:00.000Z",
+        "message": {"role": "user", "content": content},
+    }
+
+
+def _assistant(
+    message_id: str,
+    block: dict[str, Any],
+    *,
+    output_tokens: int = 5,
+    model: str = "claude-haiku-4-5-20251001",
+    ts: str = "2026-12-10T10:00:01.000Z",
+) -> dict[str, Any]:
+    return {
+        "type": "assistant",
+        "timestamp": ts,
+        "message": {
+            "id": message_id,
+            "model": model,
+            "role": "assistant",
+            "content": [block],
+            "stop_reason": None,
+            "usage": {
+                "input_tokens": 3,
+                "cache_read_input_tokens": 100,
+                "cache_creation_input_tokens": 7,
+                "output_tokens": output_tokens,
+            },
+        },
+    }
+
+
+def _text(text: str) -> dict[str, Any]:
+    return {"type": "text", "text": text}
+
+
+def _tool_use(use_id: str, name: str, args: Any) -> dict[str, Any]:
+    return {"type": "tool_use", "id": use_id, "name": name, "input": args}
+
+
+async def _one_tool_run(session: Session) -> None:
+    """A run of two responses: the first is two transcript lines (text, tool use)
+    sharing one id, then a tool result, then the answer."""
+    await session.prompt("what is 2+3?")
+    session.write(
+        _assistant("msg_1", _text("Let me add.")),
+        _assistant("msg_1", _tool_use("tu1", "mcp__tools__add", {"a": 2, "b": 3})),
+    )
+    await session.tool("mcp__tools__add", "tu1", {"a": 2, "b": 3}, "5")
+    session.write(
+        _user([{"type": "tool_result", "tool_use_id": "tu1", "content": "5"}]),
+        {
+            "type": "assistant",
+            "message": {
+                "id": "x",
+                "model": "<synthetic>",
+                "content": [],
+                "usage": {"input_tokens": 0, "output_tokens": 0},
+            },
+        },
+        _assistant("msg_2", _text("5"), output_tokens=2, ts="2026-12-10T10:00:02.000Z"),
+    )
+    await session.stop("5")
+
+
+# ─── rows ──────────────────────────────────────────────────────────────
+
+
+class TestRows:
+    async def test_linked_variation_keeps_the_codes_content_and_appends_hooks(
+        self,
+    ) -> None:
+        _client(_variation("code", instructions="older copy"))
+        user_matcher = HookMatcher(hooks=[AsyncMock(return_value={})])
+        options = _code_options(hooks={"Stop": [user_matcher]})
+        before = _snapshot(options)
+        result = await _resolve(options)
+        assert result is not options
+        for name in ("system_prompt", "model", "allowed_tools", "max_turns", "cwd"):
+            assert getattr(result, name) is getattr(options, name), name
+        assert result.hooks["Stop"][0] is user_matcher
+        assert len(result.hooks["Stop"]) == 2
+        assert set(result.hooks) >= {
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+            "Stop",
+        }
+        assert _snapshot(options) == before
+        assert options.hooks == {"Stop": [user_matcher]}
+
+    async def test_another_variation_is_mapped(self) -> None:
+        _client(
+            _variation(
+                "b",
+                instructions="Served for {{ldContext.key}}.",
+                model="claude-sonnet-4-5",
+                parameters={"max_turns": 9, "max_tokens": 200},
+                tools={"add": {"name": "add", "type": "function", "parameters": {}}},
+            )
+        )
+        options = _code_options(env={"KEEP": "1"}, thinking={"type": "adaptive"})
+        before = _snapshot(options)
+        result = await _resolve(options)
+        assert result.system_prompt == "Served for u1."
+        assert result.model == "claude-sonnet-4-5"
+        assert result.max_turns == 9
+        assert result.env == {"KEEP": "1", "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "200"}
+        assert result.thinking is options.thinking
+        assert result.allowed_tools == ["mcp__tools__add"]
+        assert _snapshot(options) == before
+
+    async def test_a_preset_prompt_keeps_the_preset_and_appends_the_text(self) -> None:
+        _client(_variation("b", instructions="Extra."))
+        preset = {"type": "preset", "preset": "claude_code"}
+        result = await _resolve(_code_options(system_prompt=preset))
+        assert result.system_prompt == {
+            "type": "preset",
+            "preset": "claude_code",
+            "append": "Extra.",
+        }
+        assert preset == {"type": "preset", "preset": "claude_code"}
+
+    async def test_bedrock_is_runnable(self) -> None:
+        _client(_variation("b", provider="Bedrock", model="anthropic.claude-haiku"))
+        result = await _resolve()
+        assert result.model == "anthropic.claude-haiku"
+
+    @pytest.mark.parametrize(
+        ("value", "reason", "level"),
+        [
+            (_variation(enabled=False), FALLTHROUGH, logging.INFO),
+            (None, {"kind": "OFF"}, logging.INFO),
+            (None, FALLTHROUGH, logging.WARNING),
+            ({"_ldMeta": {"enabled": True}, "model": 3}, FALLTHROUGH, logging.WARNING),
+            (_variation("b", provider="OpenAI"), FALLTHROUGH, logging.WARNING),
+        ],
+    )
+    async def test_fallback_rows_return_the_users_object(
+        self, value: Any, reason: Any, level: int, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = _client(value, reason)
+        options = _code_options()
+        before = _snapshot(options)
+        with caplog.at_level(logging.DEBUG):
+            assert await _resolve(options) is options
+            assert await _resolve(options) is options
+        records = [r for r in caplog.records if r.name.startswith("launchdarkly_ai")]
+        assert [r.levelno for r in records] == [level]
+        assert _snapshot(options) == before
+        assert _names(client) == []
+
+    async def test_unreachable_returns_the_users_object(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("LD_SDK_KEY", raising=False)
+        options = _code_options()
+        assert await _resolve(options) is options
+
+    async def test_sdk_failure_returns_the_users_object(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _client(_variation("b"))
+        monkeypatch.setattr(
+            module, "_variation_changes", MagicMock(side_effect=RuntimeError("bug"))
+        )
+        options = _code_options()
+        with caplog.at_level(logging.ERROR):
+            assert await _resolve(options) is options
+        assert any(r.levelno == logging.ERROR for r in caplog.records)
+
+    async def test_empty_linked_variation_raises(self) -> None:
+        _client(_variation())
+        with pytest.raises(ValueError):
+            await _resolve(linked_variation=" ")
+
+
+# ─── tracking ──────────────────────────────────────────────────────────
+
+
+class TestTracking:
+    async def test_one_tool_run(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation("code", instructions="drift"))
+        session = Session(await _resolve(), tmp_path)
+        await _one_tool_run(session)
+        await _settle()
+
+        spans = exporter.get_finished_spans()
+        (root,) = _by_name(spans, "invoke_agent")
+        chats = _by_name(spans, "chat ")
+        (tool,) = _by_name(spans, "execute_tool")
+        assert len(chats) == 2
+        assert tool.name == "execute_tool add"
+        for child in [*chats, tool]:
+            assert (
+                child.parent is not None
+                and child.parent.span_id == root.context.span_id
+            )
+        assert root.status.status_code == StatusCode.OK
+        assert root.attributes["launchdarkly.code.drift"] is True
+        assert (
+            chats[0].attributes["gen_ai.response.model"] == "claude-haiku-4-5-20251001"
+        )
+
+        events = _events(client)
+        assert {d["runId"] for _, d, _ in events} == {
+            root.attributes["launchdarkly.run.id"]
+        }
+        tokens = {n: v for n, _, v in events if n.startswith("$ld:ai:tokens")}
+        # Two responses, each 3 + 100 cache read + 7 cache write in, counted once each.
+        assert tokens == {
+            "$ld:ai:tokens:input": 220,
+            "$ld:ai:tokens:output": 7,
+            "$ld:ai:tokens:total": 227,
+        }
+        assert _names(client).count("$ld:ai:generation:success") == 1
+        assert [d["toolKey"] for n, d, _ in events if n == "$ld:ai:tool_call"] == [
+            "add"
+        ]
+
+    async def test_final_turn_written_after_stop_is_waited_for(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        """Measured on Claude Code 2.1.316: at ``Stop`` the transcript lacks the final turn."""
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await session.prompt("hi")
+        session.write(_assistant("msg_1", _tool_use("tu1", "Read", {})))
+        await session.stop("done")
+        assert "$ld:ai:generation:success" not in _names(client)
+        await asyncio.sleep(0.12)
+        session.write(_assistant("msg_2", _text("done"), output_tokens=9))
+        await _settle()
+        assert len(_by_name(exporter.get_finished_spans(), "chat ")) == 2
+        output = [v for n, _, v in _events(client) if n == "$ld:ai:tokens:output"]
+        assert output == [14]
+
+    async def test_two_prompts_in_one_session_are_two_runs(
+        self, tmp_path: Path
+    ) -> None:
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await session.prompt("one", "p1")
+        session.write(_assistant("msg_1", _text("a")))
+        await session.stop("a")
+        await _settle()
+        await session.prompt("two", "p2")
+        session.write(_assistant("msg_2", _text("b"), output_tokens=1))
+        await session.stop("b")
+        await _settle()
+        successes = [
+            d for n, d, _ in _events(client) if n == "$ld:ai:generation:success"
+        ]
+        assert len(successes) == 2 and successes[0]["runId"] != successes[1]["runId"]
+        assert [v for n, _, v in _events(client) if n == "$ld:ai:tokens:output"] == [
+            5,
+            1,
+        ]
+
+    async def test_concurrent_sessions_do_not_mix(self, tmp_path: Path) -> None:
+        client = _client(_variation())
+        options = await _resolve()
+        one, two = Session(options, tmp_path, "s1"), Session(options, tmp_path, "s2")
+        await one.prompt("a")
+        await two.prompt("b")
+        two.write(_assistant("m2", _text("B"), output_tokens=2))
+        one.write(_assistant("m1", _text("A"), output_tokens=1))
+        await two.stop("B")
+        await one.stop("A")
+        await _settle()
+        by_run: dict[str, list[Any]] = {}
+        for name, data, value in _events(client):
+            if name == "$ld:ai:tokens:output":
+                by_run.setdefault(data["runId"], []).append(value)
+        assert sorted(by_run.values()) == [[1], [2]]
+
+    async def test_user_hooks_stay_first(self, tmp_path: Path) -> None:
+        _client(_variation())
+        calls: list[str] = []
+
+        async def mine(*args: Any) -> dict[str, Any]:
+            calls.append("user")
+            return {}
+
+        options = await _resolve(
+            _code_options(hooks={"Stop": [HookMatcher(hooks=[mine])]})
+        )
+        assert options.hooks["Stop"][0].hooks == [mine]
+
+    async def test_a_failed_tool_fails_its_span(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await session.prompt("hi")
+        await session.tool("Bash", "tu9", {"cmd": "x"}, None, error="denied")
+        session.write(_assistant("m", _text("ok")))
+        await session.stop("ok")
+        await _settle()
+        (tool,) = _by_name(exporter.get_finished_spans(), "execute_tool")
+        assert tool.status.status_code == StatusCode.ERROR
+
+    async def test_tracking_that_throws_never_reaches_claude_code(
+        self, tmp_path: Path
+    ) -> None:
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        client.track.side_effect = RuntimeError("broken")
+        await session.prompt("hi")
+        await session.tool("Read", "t", {}, "r")
+        session.write(_assistant("m", _text("ok")))
+        assert await session.stop("ok") == {}
+        await _settle()
+
+
+class TestEndOfRunFallback:
+    def _assert_one_error(
+        self, client: MagicMock, exporter: InMemorySpanExporter
+    ) -> None:
+        names = _names(client)
+        assert names.count("$ld:ai:generation:error") == 1
+        assert "$ld:ai:generation:success" not in names
+        spans = exporter.get_finished_spans()
+        (root,) = _by_name(spans, "invoke_agent")
+        assert root.attributes["error.type"] == "run_unfinished"
+        (tool,) = _by_name(spans, "execute_tool")
+        assert tool.attributes["error.type"] == "run_unfinished"
+
+    async def _started(self, tmp_path: Path, **kwargs: Any) -> tuple[MagicMock, Any]:
+        client = _client(_variation())
+        options = await _resolve(**kwargs)
+        session = Session(options, tmp_path)
+        await session.prompt("hi")
+        await session._ours("PreToolUse")(
+            session._input(
+                "PreToolUse", tool_name="Read", tool_use_id="t", tool_input={}
+            ),
+            "t",
+            {},
+        )
+        return client, options
+
+    async def test_timeout(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        client, _ = await self._started(tmp_path, run_timeout_s=0.05)
+        await asyncio.sleep(0.1)
+        self._assert_one_error(client, exporter)
+        await shutdown()
+        assert _names(client).count("$ld:ai:generation:error") == 1
+
+    async def test_release(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        client, options = await self._started(tmp_path)
+        del options
+        gc.collect()
+        self._assert_one_error(client, exporter)
+
+    async def test_shutdown(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        client, _ = await self._started(tmp_path)
+        await shutdown()
+        self._assert_one_error(client, exporter)
+
+
+class TestContentCapture:
+    @pytest.mark.parametrize("capture", [True, False])
+    async def test_capture(
+        self, capture: bool, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        _client(_variation())
+        session = Session(await _resolve(capture_content=capture), tmp_path)
+        await _one_tool_run(session)
+        await _settle()
+        spans = exporter.get_finished_spans()
+        (root,) = _by_name(spans, "invoke_agent")
+        chat = _by_name(spans, "chat ")[0]
+        assert ("gen_ai.input.messages" in (root.attributes or {})) is capture
+        assert ("gen_ai.output.messages" in (chat.attributes or {})) is capture
+        assert root.attributes["gen_ai.usage.input_tokens"] == 220
+
+
+# ─── judges, shadows ─────────────────────────────────────────────
+
+
+JUDGE = {
+    "_ldMeta": {"enabled": True, "variationKey": "j", "version": 1, "mode": "judge"},
+    "model": {"name": "judge-model"},
+    "provider": {"name": "JudgeProvider"},
+    "messages": [{"role": "system", "content": "Grade {{message_history}}"}],
+    "evaluationMetricKey": "$ld:ai:judge:quality",
+}
+
+
+def _recording(
+    provider: str, mode: str, output: str, calls: list[Any]
+) -> ProviderHandler:
+    async def fn(config: Any, user_input: Any, *args: Any) -> dict[str, Any]:
+        calls.append(user_input)
+        return {"output": output, "usage": {}}
+
+    return ProviderHandler(fn=fn, provides_for=(provider, mode))
+
+
+class TestJudgesAndShadows:
+    async def test_judges_score_the_run_in_the_background(self, tmp_path: Path) -> None:
+        value = _variation(
+            judgeConfiguration={"judges": [{"key": "judge", "samplingRate": 1}]}
+        )
+        client = _client(value, variations={"judge": JUDGE})
+        calls: list[Any] = []
+        handler = _recording(
+            "JudgeProvider",
+            "messages",
+            json.dumps({"score": 1, "reasoning": "r"}),
+            calls,
+        )
+        session = Session(await _resolve(handlers=[handler]), tmp_path)
+        await _one_tool_run(session)
+        assert calls == []
+        await _settle()
+        assert calls == ["5"]
+        success = next(
+            d for n, d, _ in _events(client) if n == "$ld:ai:generation:success"
+        )
+        score = next(d for n, d, _ in _events(client) if n == "$ld:ai:judge:quality")
+        assert score["runId"] == success["runId"]
+
+    async def test_a_sampled_shadow_runs_after_the_run(self, tmp_path: Path) -> None:
+        value = _variation()
+        value["shadowConfiguration"] = {
+            "shadows": {
+                "fallthrough": [
+                    {
+                        "id": "s",
+                        "variationKey": "b",
+                        "samplingRate": 1,
+                        "endsAt": int(time.time() * 1000) + 60_000,
+                    }
+                ]
+            },
+            "variations": {"b": _variation("b", provider="ShadowProvider")},
+        }
+        client = _client(value)
+        calls: list[Any] = []
+        session = Session(
+            await _resolve(
+                handlers=[_recording("ShadowProvider", "agent", "s", calls)]
+            ),
+            tmp_path,
+        )
+        await _one_tool_run(session)
+        await _settle()
+        assert calls == ["what is 2+3?"]
+        assert "$ld:ai-shadow:generation:success" in _names(client)
+
+    async def test_no_shadow_or_judge_for_an_unfinished_run(
+        self, tmp_path: Path
+    ) -> None:
+        value = _variation(
+            judgeConfiguration={"judges": [{"key": "judge", "samplingRate": 1}]}
+        )
+        _client(value, variations={"judge": JUDGE})
+        calls: list[Any] = []
+        handler = _recording("JudgeProvider", "messages", "{}", calls)
+        session = Session(
+            await _resolve(handlers=[handler], run_timeout_s=0.02), tmp_path
+        )
+        await session.prompt("hi")
+        await asyncio.sleep(0.05)
+        await _settle()
+        assert calls == []
+
+
+class TestUsage:
+    async def test_reports_once(self, tmp_path: Path) -> None:
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await _resolve()
+        await _one_tool_run(session)
+        await _settle()
+        helpers = [
+            c[0][2].get("helper")
+            for c in client.track.call_args_list
+            if c[0][0] == "$ld:ai:sdk:usage"
+        ]
+        assert helpers == ["claude-agents.resolveClaudeAgentOptions"]
