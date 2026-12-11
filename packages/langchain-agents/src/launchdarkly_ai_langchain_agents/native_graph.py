@@ -37,6 +37,7 @@ from launchdarkly_ai_server.utils import make_graph_track_data
 from ._version import PACKAGE_NAME, __version__
 from .handler import _make_default_chat_model
 from .messages import to_lang_chain_messages
+from .tool_names import nova_tool_aliases
 
 try:
     from opentelemetry import trace
@@ -87,7 +88,10 @@ _TOOL_TYPES = frozenset({"tool", "ToolMessageChunk"})
 
 
 def _to_neutral_history(
-    messages: list[Any], ai_message: Any, human_message: Any
+    messages: list[Any],
+    ai_message: Any,
+    human_message: Any,
+    tool_keys: Mapping[str, str] | None = None,
 ) -> list[Any]:
     """Rewrite the history a node finds when it is entered as provider-neutral
     text, so a target on another provider never sees the previous node's tool
@@ -95,6 +99,7 @@ def _to_neutral_history(
     out: list[Any] = []
     calls: list[dict[str, Any]] = []
     results: list[Any] = []
+    keys = tool_keys or {}
 
     def _flush() -> None:
         if not results:
@@ -104,7 +109,9 @@ def _to_neutral_history(
         for r in sorted(results, key=lambda r: order.get(r.tool_call_id, len(calls))):
             i = order.get(r.tool_call_id)
             name = calls[i]["name"] if i is not None else getattr(r, "name", "") or ""
-            lines.append(f"[Tool result] {name}: {_content_text(r.content)}")
+            lines.append(
+                f"[Tool result] {keys.get(r.tool_call_id, name)}: {_content_text(r.content)}"
+            )
         out.append(human_message("\n".join(lines)))
         results.clear()
 
@@ -121,7 +128,7 @@ def _to_neutral_history(
         lines = [text] if text else []
         lines += [
             "[Tool call] {} {}".format(
-                c["name"],
+                keys.get(c.get("id", ""), c["name"]),
                 json.dumps(
                     c.get("args") or {}, separators=(",", ":"), ensure_ascii=False
                 ),
@@ -152,6 +159,7 @@ def _build_system_prompt(node: GraphNode, variables: dict[str, Any]) -> str | No
 def _build_node_tools(
     node: GraphNode,
     tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
+    aliases: Mapping[str, str] | None = None,
 ) -> list[Any]:
     import importlib
 
@@ -181,7 +189,7 @@ def _build_node_tools(
             return tool_result_string(result)
 
         t = tool_fn(
-            name,
+            aliases.get(name, name) if aliases else name,
             _handler,
             description=tool_cfg.get("description", ""),
             args_schema=schema,
@@ -303,6 +311,7 @@ def to_lang_graph(
                     },
                 )
             path: list[str] = []
+            tool_keys_by_call_id: dict[str, str] = {}
             total_usage = {"input": 0, "output": 0, "total": 0}
             edges_from = def_obj.edges_from
 
@@ -330,7 +339,16 @@ def to_lang_graph(
                 else:
                     chat_model = _make_default_chat_model(node.config)
 
-                regular_tools = _build_node_tools(node, tool_handlers)
+                handoff_keys = {
+                    f"transfer_to_{_sanitize_name(edge.target_key)}"
+                    for edge in outgoing
+                }
+                handoff_aliases = nova_tool_aliases(node.config, names=handoff_keys)
+                handoff_names = {handoff_aliases.get(key, key) for key in handoff_keys}
+                aliases = nova_tool_aliases(node.config, handoff_names)
+                tool_keys = {alias: key for key, alias in aliases.items()}
+                tool_keys.update({alias: key for key, alias in handoff_aliases.items()})
+                regular_tools = _build_node_tools(node, tool_handlers, aliases)
 
                 # Handoff tools (return Command to route)
                 lc_tools = importlib.import_module("langchain_core.tools")
@@ -351,12 +369,15 @@ def to_lang_graph(
                 handoff_tools = []
                 for edge in outgoing:
                     target_key = _sanitize_name(edge.target_key)
+                    handoff_key = f"transfer_to_{target_key}"
+                    handoff_name = handoff_aliases.get(handoff_key, handoff_key)
 
                     async def _handoff_exec(
                         tool_call_id: Annotated[str, InjectedToolCallId],
                         _target: str = target_key,
                         _target_raw: str = edge.target_key,
                         _node: GraphNode = node,
+                        _handoff_name: str = handoff_name,
                     ) -> Any:
                         # Only the first hand-off in a model message routes, as in graph().
                         if tool_call_id != routing["first"]:
@@ -376,14 +397,14 @@ def to_lang_graph(
                                     ToolMessage(
                                         content=f"Handed off to {_target_raw}.",
                                         tool_call_id=tool_call_id,
-                                        name=f"transfer_to_{_target}",
+                                        name=_handoff_name,
                                     )
                                 ]
                             },
                         )
 
                     ht = tool_fn(
-                        f"transfer_to_{_sanitize_name(edge.target_key)}",
+                        handoff_name,
                         _handoff_exec,
                         description=f"Transfer control to the {edge.target_key} agent",
                         args_schema=_HandoffArgs,
@@ -421,7 +442,10 @@ def to_lang_graph(
                         routing["start"] = len(state_messages)
                     conv_messages = [
                         *_to_neutral_history(
-                            state_messages[: routing["start"]], AIMessage, HumanMessage
+                            state_messages[: routing["start"]],
+                            AIMessage,
+                            HumanMessage,
+                            tool_keys_by_call_id,
                         ),
                         *state_messages[routing["start"] :],
                     ]
@@ -438,19 +462,24 @@ def to_lang_graph(
                     )
 
                     result_msg = await bound.ainvoke(full_messages)
+                    tool_calls = getattr(result_msg, "tool_calls", None) or []
+                    for call in tool_calls:
+                        call_id, call_name = call.get("id"), call.get("name")
+                        if call_id:
+                            if call_name in tool_keys:
+                                tool_keys_by_call_id[call_id] = tool_keys[call_name]
+                            else:
+                                tool_keys_by_call_id.pop(call_id, None)
                     routing["first"] = next(
                         (
                             tc.get("id")
-                            for tc in getattr(result_msg, "tool_calls", None) or []
-                            if tc.get("name", "").startswith("transfer_to_")
+                            for tc in tool_calls
+                            if tc.get("name") in handoff_names
                         ),
                         None,
                     )
                     routing["handed_off"] = False
-                    routing["call_ids"] = {
-                        tc.get("id")
-                        for tc in getattr(result_msg, "tool_calls", None) or []
-                    }
+                    routing["call_ids"] = {tc.get("id") for tc in tool_calls}
                     usage = _extract_usage(result_msg)
                     total_usage["input"] += usage["input"]
                     total_usage["output"] += usage["output"]

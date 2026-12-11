@@ -18,11 +18,13 @@ keyed by the callback ``run_id`` so concurrent tool calls do not collide.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from launchdarkly_ai_server import (
     AiConfigRep,
     RunUsage,
+    SpanMessage,
     SpanUsage,
     ToolDefinitionInput,
     create_run_usage,
@@ -286,6 +288,18 @@ def to_tool_definitions(config_tools: dict[str, Any]) -> list[ToolDefinitionInpu
 # ─── The callback bridge ──────────────────────────────────────────────────────
 
 
+def span_messages(
+    messages: list[Any], tool_keys: Mapping[str, str]
+) -> tuple[str | None, list[SpanMessage]]:
+    system, turns = lang_chain_span_messages(messages)
+    if tool_keys:
+        for turn in turns:
+            for part in turn.parts:
+                if part.type == "tool_call" and part.name is not None:
+                    part.name = tool_keys.get(part.name, part.name)
+    return system, turns
+
+
 class SpanCallbackHandler(AsyncCallbackHandler):
     """Maps LangChain's async callback lifecycle onto the ``chat`` / ``execute_tool`` spans.
 
@@ -300,11 +314,13 @@ class SpanCallbackHandler(AsyncCallbackHandler):
         capture_content: bool,
         tool_definitions: list[ToolDefinitionInput],
         run_usage: RunUsage,
+        tool_keys: Mapping[str, str] | None = None,
     ) -> None:
         self._config = config
         self._parent_context = parent_context
         self._capture_content = capture_content
         self._tool_definitions = tool_definitions
+        self._tool_keys = tool_keys or {}
         self.run_usage = run_usage
         self.model_spans: dict[str, Any] = {}
         self.tool_spans: dict[str, Any] = {}
@@ -327,7 +343,7 @@ class SpanCallbackHandler(AsyncCallbackHandler):
                 for group in messages:
                     if isinstance(group, list):
                         flat.extend(group)
-            system_instructions, turn_messages = lang_chain_span_messages(flat)
+            system_instructions, turn_messages = span_messages(flat, self._tool_keys)
             set_input_content_attributes(
                 span,
                 self._capture_content,
@@ -373,7 +389,7 @@ class SpanCallbackHandler(AsyncCallbackHandler):
                 set_output_content_attributes(
                     span,
                     self._capture_content,
-                    lang_chain_span_messages(generated_messages(response))[1],
+                    span_messages(generated_messages(response), self._tool_keys)[1],
                 )
             finish_model_span(
                 span, self._config, turn_usage_raw, lang_chain_finish_reasons(response)
@@ -403,7 +419,9 @@ class SpanCallbackHandler(AsyncCallbackHandler):
     ) -> None:
         tool_name = name or (serialized or {}).get("name") or "tool"
         span = start_tool_span(
-            tool_name, tool_call_id or str(run_id), self._parent_context
+            self._tool_keys.get(tool_name, tool_name),
+            tool_call_id or str(run_id),
+            self._parent_context,
         )
         # Tracked before the content write, not after. Serialising the arguments can raise, and a
         # span created but never inserted is unreachable by every cleanup path there is.
@@ -516,6 +534,7 @@ def build_span_callbacks(
     parent_context: Any,
     capture_content: bool = False,
     tool_definitions: list[ToolDefinitionInput] | None = None,
+    tool_keys: Mapping[str, str] | None = None,
 ) -> SpanCallbacks:
     """Builds a LangChain callback handler that maps the agent's LLM and tool lifecycle onto OTel
     spans: one ``chat`` child span per model turn, one ``execute_tool`` child span per tool call.
@@ -529,6 +548,11 @@ def build_span_callbacks(
         return SpanCallbacks([], create_run_usage())
     run_usage = create_run_usage()
     handler = SpanCallbackHandler(
-        config, parent_context, capture_content, tool_definitions or [], run_usage
+        config,
+        parent_context,
+        capture_content,
+        tool_definitions or [],
+        run_usage,
+        tool_keys,
     )
     return SpanCallbacks([handler], run_usage, handler)

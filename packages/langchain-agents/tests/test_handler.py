@@ -869,6 +869,59 @@ class TestSpanTree:
         assert tools[0].attributes["gen_ai.tool.call.id"] == "call_1"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_nova_alias_dispatches_and_records_the_library_key(
+        self, stream: bool
+    ) -> None:
+        class NovaModel(_FakeToolModel):
+            def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+                assert {tool.name for tool in tools} == {"get_slots", "get_slots_2"}
+                return self
+
+        config = _make_config(
+            provider={"name": "Bedrock"},
+            model={"name": "us.amazon.nova-pro-v1:0"},
+            tools=dict.fromkeys(
+                ("get-slots", "get_slots"), TOOL_CONFIG["tools"]["search"]
+            ),
+        )
+        llm = NovaModel(
+            replies=[
+                _ai_message(
+                    tool_calls=[
+                        {"name": "get_slots_2", "args": {"q": "x"}, "id": "call_1"}
+                    ]
+                ),
+                _ai_message("done"),
+            ]
+        )
+        hyphenated, unchanged = AsyncMock(return_value="slots"), AsyncMock()
+        handlers = {"get-slots": hyphenated, "get_slots": unchanged}
+        handler = create_langchain_agents_handler(llm, capture_content=True)
+        ctx, rec = _recording()
+        with ctx:
+            if stream:
+                events = [
+                    event async for event in await handler.stream(config, "q", handlers)
+                ]
+                assert [
+                    event["toolCallName"]
+                    for event in events
+                    if event["type"] == "TOOL_CALL_START"
+                ] == ["get-slots"]
+            else:
+                assert (await handler(config, "q", handlers))["output"] == "done"
+
+        hyphenated.assert_awaited_once_with({"q": "x"})
+        unchanged.assert_not_called()
+        assert (
+            rec.named("execute_tool ")[0].attributes["gen_ai.tool.name"] == "get-slots"
+        )
+        chat_output = rec.named("chat ")[0].attributes["gen_ai.output.messages"]
+        assert '"get-slots"' in chat_output
+        assert '"get_slots_2"' not in chat_output
+
+    @pytest.mark.asyncio
     async def test_tool_spans_are_siblings_of_chat_not_children(self) -> None:
         ctx, rec = _recording()
         llm = _FakeToolModel(
