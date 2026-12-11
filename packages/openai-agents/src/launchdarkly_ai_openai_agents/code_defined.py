@@ -91,8 +91,11 @@ async def resolve_openai_agent(
 
     The code's agent is the default, and LaunchDarkly decides per request:
 
-    * **The linked variation** (its key equals *linked_variation*): a copy with the
-      code's content unchanged, tracked under that variation.
+    * **The linked variation, code-owned** (its key equals *linked_variation* and its
+      ``_ldMeta.managedInCode`` is not ``false``): a copy with the code's content
+      unchanged, tracked under that variation.
+    * **The linked variation, LaunchDarkly-owned** (``managedInCode: false``, as after
+      ``ldcli sync prompts detach``): mapped exactly like another variation.
     * **Another variation**: a copy with that variation's instructions (rendered with
       *variables* and ``ldContext``), model, model settings and tool selection.
     * **Off, missing, unreachable, invalid, or a variation the agent cannot run**: the

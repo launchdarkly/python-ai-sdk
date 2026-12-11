@@ -450,11 +450,12 @@ agent = await resolve_openai_agent(python_bot, key="python-bot", context=user, l
 result = await Runner.run(agent, question)
 ```
 
-`linked_variation` is the key of the variation your code is linked to, for example with `ldcli sync prompts link`.
+`linked_variation` is the key of the variation your code is linked to, for example with `ldcli sync prompts link`. Ownership comes from the variation's `_ldMeta.managedInCode`, read on every evaluation: only an explicit `false` (for example after `ldcli sync prompts detach`) makes the linked variation LaunchDarkly-owned, and a missing or non-boolean value means code-owned. So detaching hands the prompt to LaunchDarkly with no app change, and its edits reach production without a deploy.
 
 | Served | You get back | Tracked |
 | --- | --- | --- |
-| The linked variation | A copy with your code's content, unchanged | Yes, under the linked variation. When LaunchDarkly's copy differs, the root span carries `launchdarkly.code.drift` |
+| The linked variation, code-owned | A copy with your code's content, unchanged | Yes, under the linked variation. When LaunchDarkly's copy differs, the root span carries `launchdarkly.code.drift` |
+| The linked variation, LaunchDarkly-owned (detached) | A copy with LaunchDarkly's content, mapped as for another variation | Yes, under the linked variation |
 | Another variation (an experiment arm, a guarded-rollout candidate) | A copy with that variation's prompt, model and parameters | Yes, under that variation |
 | Off, missing, unreachable, invalid, or a variation your object cannot run | Your own object | No. Logged once |
 

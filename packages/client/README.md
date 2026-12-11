@@ -442,10 +442,11 @@ response = await resolved.track(
 )
 ```
 
-- **`source`** is `linked` (your values, tracked under the linked variation), `variation` (another variation's prompt, model, provider and parameters, merged key by key over yours, and its template rendered with `variables` and `ldContext`) or `fallback` (your values, untracked: the config is off, missing, unreachable or invalid, logged once per condition).
+- **`source`** is `linked` (your values, tracked under the linked variation, when a repository owns it), `variation` (another variation's, or a LaunchDarkly-owned linked variation's, prompt, model, provider and parameters, merged key by key over yours, and its template rendered with `variables` and `ldContext`) or `fallback` (your values, untracked: the config is off, missing, unreachable or invalid, logged once per condition).
 - **`track(call, *, input=None)`** runs `call` (sync or async, no arguments) as one AI run: duration, success or error, and tokens, with an `invoke_agent` root and one `chat` span. Usage and output text are read from OpenAI Chat Completions and Responses, Anthropic Messages, Bedrock Converse and LangChain `AIMessage` responses. An error `call` raises is tracked and raised unchanged. On `fallback`, `call` runs and nothing is recorded.
 - **Judges** run in the background after a successful `track`, through `handlers`. **Shadows** run after them, and need both `handlers` and `input`. `skip_judges=True` with `on_judge_task=` and `skip_shadows=True` with `on_shadow_task=` hand you the tasks instead.
-- **Drift**: when the linked variation is served and its prompt or model differs from yours, your values still run, the root span carries `launchdarkly.code.drift = true`, and the SDK logs at info once per variation version.
+- **Ownership**: Ownership comes from the variation's `_ldMeta.managedInCode`, read on every evaluation: only an explicit `false` (for example after `ldcli sync prompts detach`) makes the linked variation LaunchDarkly-owned, and a missing or non-boolean value means code-owned. A LaunchDarkly-owned linked variation is logged at info once per version.
+- **Drift**: when a code-owned linked variation is served and its prompt or model differs from yours, your values still run, the root span carries `launchdarkly.code.drift = true`, and the SDK logs at info once per variation version.
 - Raises `ValueError` only for an empty `linked_variation`, a skip flag without its callback, or a bad timeout. Content capture follows `capture_content`, then `configure()`.
 
 The framework packages have object forms with the same rules: `resolve_openai_agent`, `resolve_claude_agent_options` and `resolve_langchain_prompt`.

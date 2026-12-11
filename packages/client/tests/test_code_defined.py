@@ -577,3 +577,50 @@ class TestUsageAndShutdown:
         )
         with pytest.raises(dataclasses.FrozenInstanceError):
             result.prompt = "x"  # type: ignore[misc]
+
+
+class TestOwnership:
+    async def test_detached_linked_variation_returns_launchdarklys_content(
+        self, caplog: pytest.LogCaptureFixture, exporter: InMemorySpanExporter
+    ) -> None:
+        value = _variation(
+            "code",
+            instructions="LD {{ldContext.key}}",
+            model="claude-x",
+            provider="Anthropic",
+        )
+        value["_ldMeta"]["managedInCode"] = False
+        client = _client(value)
+        with caplog.at_level(logging.INFO):
+            result = await _resolve()
+        assert result.source == "variation" and result.variation_key == "code"
+        assert (result.prompt, result.model, result.provider) == (
+            "LD u1",
+            "claude-x",
+            "Anthropic",
+        )
+        assert any("owned by LaunchDarkly" in r.message for r in caplog.records)
+        await result.track(_chat_completion)
+        (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        assert "launchdarkly.code.drift" not in (root.attributes or {})
+        assert {d["variationKey"] for _, d, _ in _events(client)} == {"code"}
+
+    @pytest.mark.parametrize("managed_in_code", [True, "missing", "false", 0, None])
+    async def test_code_owned_linked_variation_returns_the_codes_values(
+        self, managed_in_code: Any
+    ) -> None:
+        value = _variation("code", instructions="LD copy")
+        if managed_in_code != "missing":
+            value["_ldMeta"]["managedInCode"] = managed_in_code
+        _client(value)
+        result = await _resolve()
+        assert result.source == "linked" and result.prompt is CODE_PROMPT
+
+    async def test_another_variation_marked_code_owned_is_another_variation(
+        self,
+    ) -> None:
+        value = _variation("b", instructions="B")
+        value["_ldMeta"]["managedInCode"] = True
+        _client(value)
+        result = await _resolve()
+        assert (result.source, result.prompt) == ("variation", "B")

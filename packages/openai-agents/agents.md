@@ -138,6 +138,7 @@ On error: `span.record_exception(exc)`, status ERROR, span ended, error re-raise
 
 ### 6. Code-defined agents (`resolve_openai_agent`)
 
+- **Ownership** is decided in core: a linked variation whose `_ldMeta.managedInCode` is `false` arrives as `source == "variation"` and is mapped. The native graph's `agents` option applies the same rule per node with `_is_code_owned(node.meta)`.
 - **Copy, never mutate.** A tracked row returns `agent.clone(**changes, hooks=_ResolvedAgentHooks(...))`. `_variation_changes` (in `mapping.py`) is the only mapping, also used by `create_openai_agents_handler(agent=...)` and the native graph's `agents` option.
 - **Hooks are agent-level** (`AgentHooksBase`), and each callback awaits the user's own `agent.hooks` first. Verified against `openai-agents` 0.18.1: the Runner calls `on_start`, `on_llm_start` / `on_llm_end`, `on_tool_start` / `on_tool_end`, `on_end`, and `on_handoff` on the **handing-off** agent's hooks (`source` is that agent).
 - **Run key.** Every hook context of one `Runner` run shares the run's `usage` object, so runs are keyed on its identity, and two concurrent runs of one copy never mix. A handoff away from the copy ends its run; coming back starts a new one.

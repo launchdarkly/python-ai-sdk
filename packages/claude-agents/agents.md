@@ -191,6 +191,7 @@ The plugin's name comes from its directory's base name, so no manifest is writte
 
 ### 6. Code-defined options (`resolve_claude_agent_options`)
 
+- **Ownership** is decided in core: a linked variation with `managedInCode: false` arrives as `source == "variation"` and is mapped like any other.
 - **Hooks are appended**, after the user's own matchers for each event: `UserPromptSubmit` starts a run (keyed by `session_id` and `prompt_id`), the tool hooks bracket `execute_tool` spans, `Stop` is success.
 - **Usage comes from the transcript.** Measured against the bundled Claude Code 2.1.316: at `Stop`, `transcript_path` holds every turn but the last, which the CLI writes after the hook returns. `_stop` therefore returns at once and `_finish_from_transcript` re-reads the file in the background until an assistant entry matches `last_assistant_message` (up to `_TRANSCRIPT_SETTLE_S`), then emits one `chat` span per message id through `InferenceSpans` and counts each response's usage once. One response is several transcript lines repeating the same usage; `<synthetic>` and sidechain entries are skipped. The transcript format is not a documented contract, so its tests write the format the CLI writes.
 - **No failure hook.** A run that never reaches `Stop` is ended by the core's fallback.

@@ -5,8 +5,12 @@ An application that keeps its prompt or agent in code passes that definition thr
 one ``resolve`` call. LaunchDarkly evaluates the AI Config for the context and
 decides, per request, what runs:
 
-* **The linked variation** (its key equals ``linked_variation``): the code's own
-  content, unchanged, tracked under that variation.
+* **The linked variation, code-owned** (its key equals ``linked_variation`` and
+  ``_ldMeta.managedInCode`` is not ``false``): the code's own content, unchanged,
+  tracked under that variation.
+* **The linked variation, LaunchDarkly-owned** (``managedInCode: false``, for example
+  after ``ldcli sync prompts detach``): LaunchDarkly's content on a mapped copy,
+  exactly as for another variation.
 * **Another variation**: a copy of the code's definition with that variation's
   prompt, model and parameters, tracked under the served variation.
 * **Off, missing, unreachable or invalid**: the code's own object, with no events.
@@ -349,9 +353,22 @@ async def _resolve(
 
     meta: VariationMeta = variation["meta"]
     served_key = str(meta.get("variationKey") or "")
+    source: ResolvedSource = "variation"
+    if served_key == linked_variation:
+        if _is_code_owned(meta):
+            source = "linked"
+        else:
+            _log_once(
+                logging.INFO,
+                (config_key, "detached", served_key, meta.get("version")),
+                "Linked variation %r of AI Config %r is owned by LaunchDarkly "
+                "(managedInCode is false); running LaunchDarkly's content",
+                served_key,
+                config_key,
+            )
     return dataclasses.replace(
         base,
-        source="linked" if served_key == linked_variation else "variation",
+        source=source,
         config=variation["config"],
         meta=meta,
         value=variation.get("value"),
@@ -361,6 +378,13 @@ async def _resolve(
             shadow_configuration=shadow_configuration,
         ),
     )
+
+
+def _is_code_owned(meta: VariationMeta | None) -> bool:
+    """Whether a repository owns the variation. Only an explicit ``managedInCode: false``
+    hands it to LaunchDarkly: a missing field, from an older server or cache, reads as
+    code-owned, which keeps running the deployed code."""
+    return not (isinstance(meta, dict) and meta.get("managedInCode") is False)
 
 
 def _unreachable(base: _Resolution, why: str) -> _Resolution:
@@ -1307,8 +1331,10 @@ async def resolve_prompt(
     The code's *prompt* (a string or a message list), *model*, *provider* and
     *parameters* are the default, and LaunchDarkly decides per request:
 
-    * When the linked variation is served (its key equals *linked_variation*), the
-      code's values are returned unchanged, tracked under that variation.
+    * When the linked variation is served (its key equals *linked_variation*) and a
+      repository owns it, the code's values are returned unchanged, tracked under that
+      variation. When LaunchDarkly owns it (``_ldMeta.managedInCode`` is ``false``),
+      its content is returned as for another variation, ``source="variation"``.
     * When another variation is served, its prompt (rendered with *variables* and
       ``ldContext``), model, provider and parameters are returned, tracked under it.
       Its parameters are merged key by key over the code's.

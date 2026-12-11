@@ -26,7 +26,7 @@ from launchdarkly_ai_server import (
     set_ld_span_attributes,
     to_ld_context,
 )
-from launchdarkly_ai_server.code_defined import _CannotRun, _log_once
+from launchdarkly_ai_server.code_defined import _CannotRun, _is_code_owned, _log_once
 from launchdarkly_ai_server.utils import make_graph_track_data, model_parameters
 
 from ._version import PACKAGE_NAME, __version__
@@ -82,8 +82,9 @@ def _code_node_agent(
 ) -> Any:
     """A node's agent built from the code's agent.
 
-    The code's content runs when the node's linked variation is served, and the
-    served variation's mapping otherwise. The graph flag owns the topology,
+    The code's content runs when the node's linked variation is served and a
+    repository owns it, and the served variation's mapping otherwise, including a
+    linked variation LaunchDarkly owns (``managedInCode: false``). The graph flag owns the topology,
     so the copy's handoffs are the graph's edges. A code ``Handoff`` object is dropped
     with one warning."""
     import importlib
@@ -99,7 +100,7 @@ def _code_node_agent(
         )
     served = str((node.meta or {}).get("variationKey") or "")
     changes: dict[str, Any] = {}
-    if served != linked_variation:
+    if served != linked_variation or not _is_code_owned(node.meta):
         try:
             changes = _variation_changes(
                 code_agent,
@@ -130,8 +131,8 @@ class OpenAINativeGraphOptions(TypedDict, total=False):
     """LaunchDarkly context used for tracking events. Required for LD telemetry."""
     agents: Mapping[str, Any]
     """Node key to the OpenAI Agents ``Agent`` the code defines for that node. A node
-    with a code agent runs the code's content when its linked variation is served, and
-    the served variation applied to a copy of the agent otherwise. A node without one is
+    with a code agent runs the code's content when its linked variation is served and
+    code-owned, and the served variation applied to a copy of the agent otherwise. A node without one is
     built from its config."""
     linked_variations: Mapping[str, str]
     """Node key to the variation the node's code agent is linked to. Required for every

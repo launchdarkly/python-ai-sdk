@@ -111,8 +111,11 @@ async def resolve_claude_agent_options(
 
     The code's options are the default, and LaunchDarkly decides per request:
 
-    * **The linked variation** (its key equals *linked_variation*): a copy with the
-      code's content unchanged, tracked under that variation.
+    * **The linked variation, code-owned** (its key equals *linked_variation* and its
+      ``_ldMeta.managedInCode`` is not ``false``): a copy with the code's content
+      unchanged, tracked under that variation.
+    * **The linked variation, LaunchDarkly-owned** (``managedInCode: false``): mapped
+      exactly like another variation.
     * **Another variation**: a copy with that variation's system prompt (rendered with
       *variables* and ``ldContext``; a ``preset`` prompt keeps the preset and gets the
       text as ``append``), model, run settings and ``allowed_tools`` selection.

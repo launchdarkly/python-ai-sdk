@@ -154,7 +154,7 @@ agent = create_agent(resolved.model, tools, system_prompt=resolved.prompt)
 result = await agent.ainvoke({"messages": [("user", question)]}, config={"callbacks": resolved.callbacks})
 ```
 
-`LangChainResolvedPrompt` has `prompt`, `model`, `callbacks`, `source` and `variation_key`. On the linked variation you get your prompt and model back. On another variation you get its prompt and a chat model built from its provider, model and parameters, as the handler builds one; a provider with no installed integration means your values run instead. The variation's tools are not applied, because you bind your own. Each root run that gets the callbacks is one AI run, and a failure is tracked exactly. On `fallback`, `callbacks` is empty.
+`LangChainResolvedPrompt` has `prompt`, `model`, `callbacks`, `source` and `variation_key`. On the linked variation you get your prompt and model back, unless LaunchDarkly owns it (`_ldMeta.managedInCode` is `false`, as after `ldcli sync prompts detach`), in which case it is treated as another variation. On another variation you get its prompt and a chat model built from its provider, model and parameters, as the handler builds one; a provider with no installed integration means your values run instead. The variation's tools are not applied, because you bind your own. Each root run that gets the callbacks is one AI run, and a failure is tracked exactly. On `fallback`, `callbacks` is empty.
 
 ## How It Works
 

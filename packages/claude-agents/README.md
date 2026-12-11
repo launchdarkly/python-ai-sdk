@@ -172,7 +172,8 @@ async for message in query(prompt=question, options=options):
     ...
 ```
 
-- **The linked variation** returns a copy with your content unchanged.
+- **The linked variation, code-owned**, returns a copy with your content unchanged.
+- **The linked variation, LaunchDarkly-owned** (`_ldMeta.managedInCode` is `false`, as after `ldcli sync prompts detach`), is mapped exactly like another variation. A missing or non-boolean value means code-owned.
 - **Another variation** returns a copy with its system prompt (a `preset` prompt keeps the preset and gets the text as `append`), model, run settings, and `allowed_tools` filtered to the variation's tools.
 - **Off, missing, unreachable, invalid, or a provider other than Anthropic or Bedrock** returns your own options, untracked.
 

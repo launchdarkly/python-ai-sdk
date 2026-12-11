@@ -112,8 +112,11 @@ async def resolve_langchain_prompt(
     """Resolves the code's LangChain system *prompt* (a string or a message list) and
     chat *model* against AI Config *key*.
 
-    * **The linked variation** (its key equals *linked_variation*): the code's prompt
-      and model, unchanged, tracked under that variation.
+    * **The linked variation, code-owned** (its key equals *linked_variation* and its
+      ``_ldMeta.managedInCode`` is not ``false``): the code's prompt and model,
+      unchanged, tracked under that variation.
+    * **The linked variation, LaunchDarkly-owned** (``managedInCode: false``): built
+      exactly like another variation.
     * **Another variation**: its prompt (rendered with *variables* and ``ldContext``)
       and a chat model built from its provider, model and parameters, as the LangChain
       handler builds one. A provider no installed integration can build means the code's

@@ -735,3 +735,47 @@ class TestUsage:
             if c[0][0] == "$ld:ai:sdk:usage"
         ]
         assert helpers == ["claude-agents.resolveClaudeAgentOptions"]
+
+
+class TestOwnership:
+    async def test_detached_linked_variation_maps_launchdarklys_content(
+        self, tmp_path: Path
+    ) -> None:
+        value = _variation(
+            "code", instructions="LD content.", model="claude-sonnet-4-5"
+        )
+        value["_ldMeta"]["managedInCode"] = False
+        client = _client(value)
+        options = _code_options()
+        before = _snapshot(options)
+        result = await _resolve(options)
+        assert (
+            result.system_prompt == "LD content."
+            and result.model == "claude-sonnet-4-5"
+        )
+        assert _snapshot(options) == before
+        session = Session(result, tmp_path)
+        await session.prompt("hi")
+        session.write(_assistant("m", _text("ok")))
+        await session.stop("ok")
+        await _settle()
+        assert {d["variationKey"] for _, d, _ in _events(client)} == {"code"}
+
+    @pytest.mark.parametrize("managed_in_code", [True, "missing", "false", 0, None])
+    async def test_code_owned_linked_variation_keeps_the_codes_content(
+        self, managed_in_code: Any
+    ) -> None:
+        value = _variation("code", instructions="LD content.")
+        if managed_in_code != "missing":
+            value["_ldMeta"]["managedInCode"] = managed_in_code
+        _client(value)
+        options = _code_options()
+        assert (await _resolve(options)).system_prompt is options.system_prompt
+
+    async def test_detached_with_an_unreachable_provider_falls_back(self) -> None:
+        value = _variation("code", provider="OpenAI")
+        value["_ldMeta"]["managedInCode"] = False
+        client = _client(value)
+        options = _code_options()
+        assert await _resolve(options) is options
+        assert _names(client) == []

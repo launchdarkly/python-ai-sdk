@@ -1192,3 +1192,140 @@ def test_resolve_hooks_subclass_agent_hooks() -> None:
 
     assert issubclass(module._ResolvedAgentHooks, AgentHooksBase)
     assert isinstance(add, FunctionTool)
+
+
+# ─── ownership: _ldMeta.managedInCode ────────────────────────────────────────
+
+
+def _owned(value: dict[str, Any], managed_in_code: Any) -> dict[str, Any]:
+    value["_ldMeta"]["managedInCode"] = managed_in_code
+    return value
+
+
+class TestOwnership:
+    async def test_detached_linked_variation_runs_launchdarklys_content(
+        self, exporter: InMemorySpanExporter, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = _client(
+            _owned(
+                _variation(
+                    "code", instructions="LD for {{ldContext.key}}.", model="gpt-ld"
+                ),
+                False,
+            )
+        )
+        agent = _code_agent()
+        before = _snapshot(agent)
+        provider = ScriptedProvider()
+        with caplog.at_level(logging.INFO):
+            result = await _resolve(agent)
+            await _resolve(agent)
+        assert result is not agent
+        assert result.instructions == "LD for u1."
+        assert result.model == "gpt-ld"
+        assert _snapshot(agent) == before
+        assert (
+            len([r for r in caplog.records if "owned by LaunchDarkly" in r.message])
+            == 1
+        )
+        assert not [r for r in caplog.records if "differs" in r.message]
+        await Runner.run(result, "hi", run_config=_run_config(provider))
+        await _settle()
+        assert provider.calls[0]["system"] == "LD for u1."
+        (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        assert "launchdarkly.code.drift" not in (root.attributes or {})
+        assert root.attributes["launchdarkly.variation.key"] == "code"
+        events = _events(client)
+        assert {(d["variationKey"], d["version"]) for _, d, _ in events} == {
+            ("code", 3)
+        }
+        assert "$ld:ai:generation:success" in _names(client)
+
+    @pytest.mark.parametrize(
+        "managed_in_code", [True, "missing", "false", 0, None, "true"]
+    )
+    async def test_code_owned_linked_variation_runs_the_codes_content(
+        self, managed_in_code: Any, exporter: InMemorySpanExporter
+    ) -> None:
+        value = _variation("code", instructions="LaunchDarkly's copy.")
+        if managed_in_code != "missing":
+            _owned(value, managed_in_code)
+        _client(value)
+        agent = _code_agent()
+        result = await _resolve(agent)
+        assert result.instructions is agent.instructions
+        await Runner.run(result, "hi", run_config=_run_config(ScriptedProvider()))
+        (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        assert root.attributes["launchdarkly.code.drift"] is True
+
+    async def test_detached_linked_variation_the_agent_cannot_run_falls_back(
+        self, caplog: pytest.LogCaptureFixture, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_owned(_variation("code", provider="Anthropic"), False))
+        agent = _code_agent()
+        with caplog.at_level(logging.WARNING):
+            assert await _resolve(agent) is agent
+        assert any("cannot run" in r.message for r in caplog.records)
+        await Runner.run(agent, "hi", run_config=_run_config(ScriptedProvider()))
+        await _settle()
+        assert _names(client) == []
+        assert exporter.get_finished_spans() == ()
+
+    async def test_another_variation_marked_code_owned_is_still_another_variation(
+        self,
+    ) -> None:
+        _client(_owned(_variation("other", instructions="Other."), True))
+        assert (await _resolve()).instructions == "Other."
+
+    async def test_ownership_is_read_on_every_evaluation(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        agent = _code_agent()
+        _client(_owned(_variation("code", instructions="LD."), True))
+        first = await _resolve(agent)
+        _client(_owned(_variation("code", instructions="LD."), False))
+        with caplog.at_level(logging.INFO):
+            second = await _resolve(agent)
+            await _resolve(agent)
+        assert first.instructions == CODE_PROMPT
+        assert second.instructions == "LD."
+        assert (
+            len([r for r in caplog.records if "owned by LaunchDarkly" in r.message])
+            == 1
+        )
+
+    async def test_detached_graph_node_maps_launchdarklys_content(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        definition = _graph("code")
+        definition.root.meta["managedInCode"] = False
+        captured: dict[str, Any] = {}
+
+        async def fake_run(agent: Any, prompt: Any, **kwargs: Any) -> Any:
+            captured["agent"] = agent
+            return SimpleNamespace(final_output="ok", raw_responses=[])
+
+        monkeypatch.setattr(Runner, "run", fake_run)
+        await to_openai_agents(
+            _ready(definition),
+            {"agents": {"root": _code_agent()}, "linked_variations": {"root": "code"}},
+        ).invoke("hi")
+        assert captured["agent"].instructions == "Served root."
+
+
+class TestParser:
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [(True, True), (False, False), ("false", None), (0, None), (None, None)],
+    )
+    def test_only_a_boolean_is_kept(self, raw: Any, expected: Any) -> None:
+        from launchdarkly_ai_server.lifecycle import _parse_variation
+
+        parsed = _parse_variation(KEY, _owned(_variation(), raw))
+        assert parsed["meta"].get("managedInCode") == expected
+        assert ("managedInCode" in parsed["meta"]) is (expected is not None)
+
+    def test_absent_is_not_set(self) -> None:
+        from launchdarkly_ai_server.lifecycle import _parse_variation
+
+        assert "managedInCode" not in _parse_variation(KEY, _variation())["meta"]

@@ -152,7 +152,7 @@ Key implementation detail: `WorkflowState` is a `TypedDict` with an `Annotated[l
 
 ### 8. Code-defined prompts (`resolve_langchain_prompt`)
 
-- **Returns pieces, not an agent**, because a compiled agent's system prompt is fixed at `create_agent`. A served non-linked variation's model is built with `_make_default_chat_model` (OpenAI, Anthropic, Bedrock) or `init_chat_model`; a build failure is the "cannot run" fallback.
+- **Returns pieces, not an agent**, because a compiled agent's system prompt is fixed at `create_agent`. A served non-linked variation's model, or a LaunchDarkly-owned linked one's (`managedInCode: false`, decided in core), is built with `_make_default_chat_model` (OpenAI, Anthropic, Bedrock) or `init_chat_model`; a build failure is the "cannot run" fallback.
 - **Callbacks.** `_ResolvedCallbackHandler` starts a run at each root chain start (`parent_run_id is None`), or at a bare chat model call with no parent, and maps every child event to its root. Each run gets its own `SpanCallbackHandler` from `spans.py`, sharing the run's usage accumulator, so the spans are the handler's. The root chain's end and error are exact, so no fallback is needed.
 
 ## OTel Setup

@@ -111,7 +111,8 @@ agent = await resolve_openai_agent(python_bot, key="python-bot", context=user, l
 result = await Runner.run(agent, question)
 ```
 
-- **The linked variation** returns a copy (`agent.clone(hooks=...)`) with your content unchanged. When LaunchDarkly's copy of the prompt or model differs, your code still runs and the root span carries `launchdarkly.code.drift`.
+- **The linked variation, code-owned**, returns a copy (`agent.clone(hooks=...)`) with your content unchanged. When LaunchDarkly's copy of the prompt or model differs, your code still runs and the root span carries `launchdarkly.code.drift`.
+- **The linked variation, LaunchDarkly-owned** (`_ldMeta.managedInCode` is `false`, as after `ldcli sync prompts detach`), is mapped exactly like another variation, below. A missing or non-boolean `managedInCode` means code-owned.
 - **Another variation** returns a copy with its instructions, model and model settings (merged field by field, the variation winning). When the variation has `tools`, it selects your function tools by name and its descriptions replace theirs; a variation tool your agent lacks is built from `tool_handlers=`, or dropped with a warning. Name, handoffs, guardrails, output type, hosted tools and hooks stay yours. `max_turns` is a `Runner.run` argument, so it is not applied.
 - **Off, missing, unreachable, invalid, or a provider other than OpenAI** returns your own agent, untracked, logged once.
 

@@ -484,3 +484,53 @@ def test_result_is_frozen() -> None:
     result = LangChainResolvedPrompt(prompt="p", model=None)
     with pytest.raises(dataclasses.FrozenInstanceError):
         result.prompt = "x"  # type: ignore[misc]
+
+
+class TestOwnership:
+    async def test_detached_linked_variation_builds_launchdarklys_content(self) -> None:
+        value = _variation(
+            "code", instructions="LD {{ldContext.key}}", model="gpt-4o-mini"
+        )
+        value["_ldMeta"]["managedInCode"] = False
+        client = _client(value)
+        model = FakeModel()
+        result = await _resolve(model=model)
+        assert (result.source, result.variation_key, result.prompt) == (
+            "variation",
+            "code",
+            "LD u1",
+        )
+        assert result.model is not model and result.model.model_name == "gpt-4o-mini"
+        assert result.callbacks
+        result = dataclasses.replace(result, model=FakeModel())
+        await _run(result, "hi")
+        await _settle()
+        assert {d["variationKey"] for _, d, _ in _events(client)} == {"code"}
+
+    @pytest.mark.parametrize("managed_in_code", [True, "missing", "false", 0, None])
+    async def test_code_owned_linked_variation_keeps_the_codes_values(
+        self, managed_in_code: Any
+    ) -> None:
+        value = _variation("code", instructions="LD copy")
+        if managed_in_code != "missing":
+            value["_ldMeta"]["managedInCode"] = managed_in_code
+        _client(value)
+        model = FakeModel()
+        result = await _resolve(model=model)
+        assert (
+            result.source == "linked"
+            and result.prompt is CODE_PROMPT
+            and result.model is model
+        )
+
+    async def test_detached_with_an_unbuildable_provider_falls_back(self) -> None:
+        value = _variation("code", provider="NoSuchProvider")
+        value["_ldMeta"]["managedInCode"] = False
+        _client(value)
+        model = FakeModel()
+        result = await _resolve(model=model)
+        assert (
+            result.source == "fallback"
+            and result.model is model
+            and result.callbacks == []
+        )
