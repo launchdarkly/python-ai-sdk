@@ -435,6 +435,40 @@ Available Claude built-ins (from `launchdarkly-ai-claude-agents`):
 | `ClaudeTodoWrite` | `TodoWrite` |
 | `ClaudeNotebookEdit` | `NotebookEdit` |
 
+#### 3g. Code-defined prompts and agents (`resolve_*`)
+
+To get runtime control over a prompt or agent you keep in code, pass it through your framework's `resolve` call, for example `resolve_openai_agent` (one line). Without that call, synced prompts get offline evaluations and visibility only.
+
+The in-code definition is the default, and LaunchDarkly decides per request, as a flag's default works. You keep running your framework yourself.
+
+```python
+from agents import Agent, Runner
+from launchdarkly_ai_openai_agents import resolve_openai_agent
+
+python_bot = Agent(name="python-bot", instructions=PYTHON_BOT_PROMPT, model="gpt-5-mini")  # unchanged
+agent = await resolve_openai_agent(python_bot, key="python-bot", context=user, linked_variation="code")
+result = await Runner.run(agent, question)
+```
+
+`linked_variation` is the key of the variation your code is linked to, for example with `ldcli sync prompts link`.
+
+| Served | You get back | Tracked |
+| --- | --- | --- |
+| The linked variation | A copy with your code's content, unchanged | Yes, under the linked variation. When LaunchDarkly's copy differs, the root span carries `launchdarkly.code.drift` |
+| Another variation (an experiment arm, a guarded-rollout candidate) | A copy with that variation's prompt, model and parameters | Yes, under that variation |
+| Off, missing, unreachable, invalid, or a variation your object cannot run | Your own object | No. Logged once |
+
+Each run is one AI run, with the same events and spans as a handler run. The variation's judges, then its sampled shadows, run in the background after a run succeeds; pass `skip_judges=True` with `on_judge_task=`, or `skip_shadows=True` with `on_shadow_task=`, to run them yourself. A turned-off config runs your code, so there is no kill switch: check `inspect_config()` yourself if you need one. Your object is never mutated.
+
+| Framework | Call | Package |
+| --- | --- | --- |
+| OpenAI Agents | `resolve_openai_agent(agent, ...) -> Agent` | `launchdarkly-ai-openai-agents` |
+| Claude Agent SDK | `resolve_claude_agent_options(options, ...) -> ClaudeAgentOptions` | `launchdarkly-ai-claude-agents` |
+| LangChain | `resolve_langchain_prompt(prompt, model=..., ...) -> LangChainResolvedPrompt` | `launchdarkly-ai-langchain-agents` |
+| Any provider SDK | `resolve_prompt(prompt, ...) -> ResolvedPrompt`, then `await resolved.track(call)` | `launchdarkly-ai-server` |
+
+`to_openai_agents(..., {"agents": {...}, "linked_variations": {...}})` runs code-defined agents as graph nodes, and `create_openai_agents_handler(agent=...)` runs an offline evaluation on your agent.
+
 ## Managing configuration
 
 Handlers and tools can be registered once and reused across every call in your application. The `Registry` class is the vehicle for this — it holds a list of `ProviderHandler` instances and a dict of tool implementations.
