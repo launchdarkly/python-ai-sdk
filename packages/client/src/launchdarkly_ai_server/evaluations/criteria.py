@@ -7,7 +7,8 @@ from typing import Any, Literal
 
 from .types import DatasetRow
 
-type ScorerFn = Callable[[DatasetRow, Any], float | Awaitable[float]]
+type ScorerResult = float | tuple[float, str | None]
+type ScorerFn = Callable[[DatasetRow, Any], ScorerResult | Awaitable[ScorerResult]]
 
 type SuccessDirection = Literal["higher_is_better", "lower_is_better"]
 
@@ -71,9 +72,11 @@ class Scorer:
     ``fn`` may be sync or async and receives ``(row, output)``, where ``row``
     is the :class:`~launchdarkly_ai_server.evaluations.types.DatasetRow` the
     output was generated from and ``output`` is the generated output. It must
-    return a finite number from 0 to 1. A scorer that answers a yes/no
-    question returns ``1.0`` or ``0.0``. A ``bool``, a non-finite number, or
-    a number out of range gives an ``invalid_score`` result.
+    return a finite number from 0 to 1, or a ``(score, reason)`` pair whose
+    reason is a string explaining the score (or ``None``). The reason is
+    recorded on the criterion event. A scorer that answers a yes/no question
+    returns ``1.0`` or ``0.0``. A ``bool``, a non-finite number, or a number
+    out of range gives an ``invalid_score`` result.
 
     ``threshold`` defaults to 1.0: a row passes only on a perfect score, which
     is what a scorer answering a yes/no question wants. Pass a lower threshold
