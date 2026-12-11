@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-litellm-agents-1.0.3...launchdarkly-ai-litellm-agents-1.1.0) (2026-12-11)
+
+
+### Features
+
+* **langchain:** route Gemini configs to ChatGoogleGenerativeAI ([#320](https://github.com/launchdarkly/python-ai-sdk/issues/320)) ([6a10959](https://github.com/launchdarkly/python-ai-sdk/commit/6a109593b91a7f806f31382605d5352de96808da))
+
 ## [1.0.3](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-litellm-agents-1.0.2...launchdarkly-ai-litellm-agents-1.0.3) (2026-12-07)
 
 
