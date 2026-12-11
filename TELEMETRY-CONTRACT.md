@@ -686,7 +686,12 @@ Its config key is the graph key. The graph-level events (`$ld:ai:graph:invocatio
 `invocation_failure`, `duration:total` and `total_tokens`) use the same track data, so their
 `configKey` is the graph key too, whichever runner produced them. Node-level events keep the node's
 own config key. They also carry the node's own `runId`, minted each time the run enters the node, so
-each node's model call is counted as its own run. The graph-level events, including
+each node's model call is counted as its own run: `$ld:ai:generation:*`, `$ld:ai:duration:total`,
+`$ld:ai:tokens:*`, and the `$ld:ai:tool_call` events of tools the node called during that entry. A
+node's own tool loop is part of the same entry, so it keeps the entry's `runId`. In the Agents SDK
+adapters (`openai-agents`, `litellm-agents`), a handoff target's entry starts at the handoff or its
+start hook, whichever fires first, and ends at `on_agent_end` or at a handoff out, so entering the
+node again mints a new `runId` even without a second start hook. The graph-level events, including
 `$ld:ai:graph:node` and the handoff events, and the `launchdarkly.graph` span carry the graph's
 `runId`.
 

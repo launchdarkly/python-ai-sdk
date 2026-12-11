@@ -119,7 +119,7 @@ async def _run_query(
     tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
     ld_context: Any,
     graph_key: str,
-    run_id: str,
+    node_run_id: str,
     child_subagent_tools: list[Any],
     history: list[dict[str, Any]] | None = None,
     host_options: dict[str, Any] | None = None,
@@ -132,7 +132,7 @@ async def _run_query(
     query_fn = sdk.query
     create_server = sdk.create_sdk_mcp_server
 
-    track_data = make_track_data(node, graph_key, run_id)
+    track_data = make_track_data(node, graph_key, node_run_id)
     wrapped = _wrap_native_tools(tool_handlers, ld_context, track_data)
 
     prompt, system_prompt = _build_prompt(node.config, input_text, variables)

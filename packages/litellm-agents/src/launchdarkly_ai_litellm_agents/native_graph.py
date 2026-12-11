@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import logging
 import re
 import time
 import types
@@ -46,6 +47,8 @@ try:
     _HAS_OTEL = True
 except ImportError:
     _HAS_OTEL = False
+
+logger = logging.getLogger(__name__)
 
 
 def _name(value: str) -> str:
@@ -113,9 +116,14 @@ def to_litellm_agents(
         agent_name_to_key: dict[str, str] = {}
         path: list[str] = []
         # Each entry into a node is its own model call, so it is tracked under
-        # its own run id, minted in on_agent_start. Graph-level events keep the
-        # graph's run id.
-        node_run_ids: dict[str, str] = {}
+        # its own run id. The id is minted when the run enters the node: at the
+        # start of the run for the root, else at the handoff or the start hook,
+        # whichever fires first (a handoff target can start without its own
+        # start hook); a start hook after the handoff is the same entry. The
+        # entry ends at on_agent_end or at a handoff out, which clear the id, so
+        # a later entry gets a new one. Graph-level events keep the graph's run
+        # id.
+        node_run_ids: dict[str, str] = {graph.root.key: str(uuid.uuid4())}
         raw_ld_context = options.get("context")
         ld_context = (
             to_ld_context(get_client(), raw_ld_context)
@@ -238,12 +246,18 @@ def to_litellm_agents(
                     self, context: Any, agent: Any, output: Any
                 ) -> None:
                     node_key = agent_name_to_key.get(agent.name)
-                    if node_key and ld_context:
+                    if not node_key:
+                        return
+                    node_run_id = node_run_ids.pop(node_key, None)
+                    if node_run_id is None:
+                        logger.warning(
+                            'Node "%s" ended without being entered; not tracking it',
+                            node_key,
+                        )
+                        return
+                    if ld_context:
                         node = graph.get_node(node_key)
                         if node:
-                            node_run_id = node_run_ids.get(node_key) or str(
-                                uuid.uuid4()
-                            )
                             get_client().track(
                                 "$ld:ai:generation:success",
                                 ld_context,
@@ -254,8 +268,15 @@ def to_litellm_agents(
                 async def on_handoff(
                     self, context: Any, from_agent: Any, to_agent: Any
                 ) -> None:
+                    to_key = agent_name_to_key.get(to_agent.name)
+                    if to_key:
+                        # A handoff always enters its target anew.
+                        node_run_ids[to_key] = str(uuid.uuid4())
                     _enter(to_agent.name)
                     from_key = agent_name_to_key.get(from_agent.name)
+                    if from_key and from_key != to_key:
+                        # Handing off ends the source's entry.
+                        node_run_ids.pop(from_key, None)
                     if from_key and ld_context:
                         from_node = graph.get_node(from_key)
                         if from_node:
@@ -269,7 +290,9 @@ def to_litellm_agents(
                 async def on_agent_start(self, context: Any, agent: Any) -> None:
                     node_key = agent_name_to_key.get(agent.name)
                     if node_key:
-                        node_run_ids[node_key] = str(uuid.uuid4())
+                        # Keeps the id the handoff (or the run's start) minted
+                        # for this entry.
+                        node_run_ids.setdefault(node_key, str(uuid.uuid4()))
                     _enter(agent.name)
 
             # Only the root node's `max_turns` applies. The whole graph is one `Runner.run`, and

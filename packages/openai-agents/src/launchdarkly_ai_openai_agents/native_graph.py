@@ -200,9 +200,14 @@ def to_openai_agents(
             agent_name_to_key: dict[str, str] = {}
             agent_ctx: dict[str, Any] = {}
             # Each entry into a node is its own model call, so it is tracked
-            # under its own run id, minted in on_agent_start. Graph-level
-            # events keep the graph's run id.
-            node_run_ids: dict[str, str] = {}
+            # under its own run id. The id is minted when the run enters the
+            # node: at the start of the run for the root, else at the handoff
+            # or the start hook, whichever fires first (a handoff target can
+            # start without its own start hook); a start hook after the handoff
+            # is the same entry. The entry ends at on_agent_end or at a handoff
+            # out, which clear the id, so a later entry gets a new one.
+            # Graph-level events keep the graph's run id.
+            node_run_ids: dict[str, str] = {root.key: str(uuid.uuid4())}
             edges_from = def_obj.edges_from
 
             # Post-order traversal (leaves first) using the edges_from function
@@ -268,12 +273,18 @@ def to_openai_agents(
                     self, context: Any, agent: Any, output: Any
                 ) -> None:
                     node_key = agent_name_to_key.get(agent.name)
-                    if node_key and ld_context:
+                    if not node_key:
+                        return
+                    node_run_id = node_run_ids.pop(node_key, None)
+                    if node_run_id is None:
+                        logger.warning(
+                            'Node "%s" ended without being entered; not tracking it',
+                            node_key,
+                        )
+                        return
+                    if ld_context:
                         node = def_obj.get_node(node_key)
                         if node:
-                            node_run_id = node_run_ids.get(node_key) or str(
-                                uuid.uuid4()
-                            )
                             td = make_track_data(node, def_obj.key, node_run_id)
                             get_client().track(
                                 "$ld:ai:generation:success", ld_context, td, 1
@@ -282,7 +293,14 @@ def to_openai_agents(
                 async def on_handoff(
                     self, context: Any, from_agent: Any, to_agent: Any
                 ) -> None:
+                    to_key = agent_name_to_key.get(to_agent.name)
+                    if to_key:
+                        # A handoff always enters its target anew.
+                        node_run_ids[to_key] = str(uuid.uuid4())
                     from_key = agent_name_to_key.get(from_agent.name)
+                    if from_key and from_key != to_key:
+                        # Handing off ends the source's entry.
+                        node_run_ids.pop(from_key, None)
                     if from_key and ld_context:
                         from_node = def_obj.get_node(from_key)
                         if from_node:
@@ -295,7 +313,9 @@ def to_openai_agents(
                     node_key = agent_name_to_key.get(agent.name)
                     if not node_key:
                         return
-                    node_run_ids[node_key] = str(uuid.uuid4())
+                    # Keeps the id the handoff (or the run's start) minted for
+                    # this entry.
+                    node_run_ids.setdefault(node_key, str(uuid.uuid4()))
                     if node_key in path:
                         return
                     index = len(path)

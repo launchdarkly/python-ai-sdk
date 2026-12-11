@@ -7,6 +7,7 @@ history, usage, telemetry, and cleanup without gateway credentials or I/O.
 from __future__ import annotations
 
 import asyncio
+import itertools
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -139,9 +140,9 @@ def _assert_each_node_has_its_own_run_id(
     graph_run_id: Any,
     graph_key: str,
     node_keys: set[str],
-) -> None:
+) -> set[str]:
     """Each node's events carry that node's own ``runId`` and the graph key, and every
-    graph-level event carries the graph's ``runId``."""
+    graph-level event carries the graph's ``runId``. Returns the node run ids."""
     assert graph_run_id
     graph_events = [d for e, d in track_calls if e.startswith("$ld:ai:graph:")]
     assert graph_events
@@ -159,6 +160,27 @@ def _assert_each_node_has_its_own_run_id(
     node_run_ids = set().union(*run_ids_by_node.values())
     assert len(node_run_ids) == len(node_keys)
     assert graph_run_id not in node_run_ids
+    return node_run_ids
+
+
+def _assert_two_runs_use_their_own_run_ids(
+    runs: list[tuple[list[tuple[str, Any]], Any]],
+    graph_key: str,
+    node_keys: set[str],
+) -> None:
+    """Two invocations of the same runner: each run tracks every node under its own
+    ``runId``, and across both runs the node and graph run ids are all distinct."""
+    assert len(runs) == 2
+    node_run_ids: set[str] = set()
+    graph_run_ids: set[str] = set()
+    for track_calls, graph_run_id in runs:
+        node_run_ids |= _assert_each_node_has_its_own_run_id(
+            track_calls, graph_run_id, graph_key, node_keys
+        )
+        graph_run_ids.add(graph_run_id)
+    assert len(node_run_ids) == 2 * len(node_keys)
+    assert len(graph_run_ids) == 2
+    assert not node_run_ids & graph_run_ids
 
 
 @pytest.fixture
@@ -435,25 +457,41 @@ class TestTelemetryAndCleanup:
     async def test_each_node_is_tracked_under_its_own_run_id(
         self, ai_runtime: MagicMock
     ) -> None:
+        """Root and leaf each get their own run id; graph events keep the graph's.
+        Invoking the same runner twice uses four node run ids and two graph run ids."""
         ai_runtime._follow_handoff = True
         client = MagicMock()
         span = MagicMock()
         tracer = MagicMock()
         tracer.start_span.return_value = span
+        calls_per_run: list[int] = []
         with (
             patch.object(native_graph_mod, "get_client", return_value=client),
             patch.object(native_graph_mod.trace, "get_tracer", return_value=tracer),
         ):
-            await to_vercel_agents(
-                _definition(_graph()), {"context": {"kind": "user", "key": "u"}}
-            ).invoke("hello")
+            # A task, unlike a bare coroutine, can be awaited on each call.
+            runner = to_vercel_agents(
+                asyncio.ensure_future(_definition(_graph())),
+                {"context": {"kind": "user", "key": "u"}},
+            )
+            for _ in range(2):
+                # The fixture's first agent of each run is the one that hands off.
+                ai_runtime._created.clear()
+                await runner.invoke("hello")
+                calls_per_run.append(client.track.call_count)
 
-        span_attrs = {c.args[0]: c.args[1] for c in span.set_attribute.call_args_list}
+        graph_run_ids = [
+            c.args[1]
+            for c in span.set_attribute.call_args_list
+            if c.args[0] == "launchdarkly.run.id"
+        ]
         track_calls = [(c.args[0], c.args[2]) for c in client.track.call_args_list]
-        assert "$ld:ai:graph:handoff_success" in [e for e, _ in track_calls]
-        _assert_each_node_has_its_own_run_id(
-            track_calls,
-            span_attrs.get("launchdarkly.run.id"),
+        bounds = [0, *calls_per_run]
+        runs = [track_calls[a:b] for a, b in itertools.pairwise(bounds)]
+        for run_calls in runs:
+            assert "$ld:ai:graph:handoff_success" in [e for e, _ in run_calls]
+        _assert_two_runs_use_their_own_run_ids(
+            list(zip(runs, graph_run_ids, strict=True)),
             "vercel-graph",
             {"root", "leaf"},
         )

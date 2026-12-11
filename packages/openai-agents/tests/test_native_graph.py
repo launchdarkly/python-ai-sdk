@@ -5,6 +5,7 @@ Tests for the native graph adapter (to_openai_agents) and OpenAI-specific specs.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -233,9 +234,9 @@ def _assert_each_node_has_its_own_run_id(
     graph_run_id: Any,
     graph_key: str,
     node_keys: set[str],
-) -> None:
+) -> set[str]:
     """Each node's events carry that node's own ``runId`` and the graph key, and every
-    graph-level event carries the graph's ``runId``."""
+    graph-level event carries the graph's ``runId``. Returns the node run ids."""
     assert graph_run_id
     graph_events = [d for e, d in track_calls if e.startswith("$ld:ai:graph:")]
     assert graph_events
@@ -253,6 +254,27 @@ def _assert_each_node_has_its_own_run_id(
     node_run_ids = set().union(*run_ids_by_node.values())
     assert len(node_run_ids) == len(node_keys)
     assert graph_run_id not in node_run_ids
+    return node_run_ids
+
+
+def _assert_two_runs_use_their_own_run_ids(
+    runs: list[tuple[list[tuple[str, Any]], Any]],
+    graph_key: str,
+    node_keys: set[str],
+) -> None:
+    """Two invocations of the same runner: each run tracks every node under its own
+    ``runId``, and across both runs the node and graph run ids are all distinct."""
+    assert len(runs) == 2
+    node_run_ids: set[str] = set()
+    graph_run_ids: set[str] = set()
+    for track_calls, graph_run_id in runs:
+        node_run_ids |= _assert_each_node_has_its_own_run_id(
+            track_calls, graph_run_id, graph_key, node_keys
+        )
+        graph_run_ids.add(graph_run_id)
+    assert len(node_run_ids) == 2 * len(node_keys)
+    assert len(graph_run_ids) == 2
+    assert not node_run_ids & graph_run_ids
 
 
 class TestToOpenAIAgentsTopology:
@@ -859,7 +881,8 @@ class TestToOpenAIAgentsOpenAISpecific:
 
     @pytest.mark.asyncio
     async def test_each_node_is_tracked_under_its_own_run_id(self) -> None:
-        """Root and handoff target each get their own run id; graph events keep the graph's."""
+        """Root and handoff target each get their own run id; graph events keep the graph's.
+        Invoking the same runner twice uses four node run ids and two graph run ids."""
         fake_trace, exporter, _ = _recording_trace()
         track_calls: list[tuple[str, Any]] = []
         mock_ld_client = MagicMock()
@@ -910,6 +933,87 @@ class TestToOpenAIAgentsOpenAISpecific:
                     with patch.object(
                         _openai_ng, "get_client", return_value=mock_ld_client
                     ):
+                        runner = to_openai_agents(
+                            asyncio.ensure_future(_make_def_promise(graph_def)),
+                            opts={"context": {"kind": "user", "key": "u1"}},
+                        )
+                        await runner.invoke("hi")
+                        first_run_calls = len(track_calls)
+                        await runner.invoke("hi again")
+
+        spans = [
+            s for s in exporter.get_finished_spans() if s.name == "launchdarkly.graph"
+        ]
+        assert "$ld:ai:graph:handoff_success" in [e for e, _ in track_calls]
+        _assert_two_runs_use_their_own_run_ids(
+            [
+                (
+                    calls,
+                    (span.attributes or {}).get("launchdarkly.run.id"),
+                )
+                for calls, span in zip(
+                    [track_calls[:first_run_calls], track_calls[first_run_calls:]],
+                    spans,
+                    strict=True,
+                )
+            ],
+            "test-graph",
+            {"root", "leaf"},
+        )
+
+    @staticmethod
+    async def _run_root_leaf_graph(
+        fire_hooks: Callable[[Any, Any, Any], Awaitable[None]],
+    ) -> tuple[list[tuple[str, Any]], Any]:
+        """Runs a root -> leaf graph whose run fires ``fire_hooks(hooks, root, leaf)``.
+        Returns the tracked events and the graph span's run id."""
+        fake_trace, exporter, _ = _recording_trace()
+        track_calls: list[tuple[str, Any]] = []
+        mock_ld_client = MagicMock()
+        mock_ld_client.track = MagicMock(
+            side_effect=lambda evt, ctx, data, val: track_calls.append((evt, data))
+        )
+        graph_def = _make_graph_def(
+            nodes={
+                "root": {
+                    "key": "root",
+                    "config": {"model": {"name": "gpt-4o"}, "instructions": "root"},
+                    "meta": {},
+                    "edges": [{"source_key": "root", "target_key": "leaf"}],
+                    "is_terminal": False,
+                },
+                "leaf": {
+                    "key": "leaf",
+                    "config": {"model": {"name": "gpt-4o"}, "instructions": "leaf"},
+                    "meta": {},
+                    "edges": [],
+                    "is_terminal": True,
+                },
+            },
+            edges=[{"source_key": "root", "target_key": "leaf"}],
+        )
+        run_result = _make_run_result("done")
+        agents_mock = _make_agents_mock(run_result)
+
+        async def _run(agent: Any, text: str, hooks: Any = None) -> Any:
+            root_agent = MagicMock()
+            root_agent.name = "root"
+            leaf_agent = MagicMock()
+            leaf_agent.name = "leaf"
+            await fire_hooks(hooks, root_agent, leaf_agent)
+            return run_result
+
+        agents_mock.Runner.run = _run
+
+        with patch(
+            "importlib.import_module",
+            side_effect=lambda n: agents_mock if n == "agents" else __import__(n),
+        ):
+            with patch.object(_openai_ng, "trace", fake_trace):
+                with patch.object(_openai_ng, "_HAS_OTEL", True):
+                    with patch.object(
+                        _openai_ng, "get_client", return_value=mock_ld_client
+                    ):
                         await to_openai_agents(
                             _make_def_promise(graph_def),
                             opts={"context": {"kind": "user", "key": "u1"}},
@@ -918,13 +1022,70 @@ class TestToOpenAIAgentsOpenAISpecific:
         (span,) = [
             s for s in exporter.get_finished_spans() if s.name == "launchdarkly.graph"
         ]
-        assert "$ld:ai:graph:handoff_success" in [e for e, _ in track_calls]
-        _assert_each_node_has_its_own_run_id(
-            track_calls,
-            (span.attributes or {}).get("launchdarkly.run.id"),
-            "test-graph",
-            {"root", "leaf"},
-        )
+        return track_calls, (span.attributes or {}).get("launchdarkly.run.id")
+
+    @pytest.mark.asyncio
+    async def test_handoff_target_without_a_start_hook_gets_its_own_run_id(
+        self,
+    ) -> None:
+        """The handoff mints the target's run id, so the target is tracked under its
+        own run even when the Agents SDK starts it without a start hook."""
+
+        async def fire(hooks: Any, root: Any, leaf: Any) -> None:
+            await hooks.on_handoff(None, root, leaf)
+            await hooks.on_agent_end(None, leaf, "done")
+
+        track_calls, graph_run_id = await self._run_root_leaf_graph(fire)
+
+        (generation,) = [d for e, d in track_calls if e == "$ld:ai:generation:success"]
+        assert generation["configKey"] == "leaf"
+        assert generation["runId"]
+        assert generation["runId"] != graph_run_id
+
+    @staticmethod
+    def _assert_three_entries_three_run_ids(
+        track_calls: list[tuple[str, Any]], graph_run_id: Any
+    ) -> None:
+        generations = [d for e, d in track_calls if e == "$ld:ai:generation:success"]
+        assert [d["configKey"] for d in generations] == ["root", "leaf", "root"]
+        run_ids = {d["runId"] for d in generations}
+        assert len(run_ids) == 3
+        assert graph_run_id not in run_ids
+
+    @pytest.mark.asyncio
+    async def test_a_node_entered_twice_gets_a_run_id_per_entry(self) -> None:
+        """root -> leaf -> root: each entry ends and the next one mints a new id, so
+        the three entries carry three run ids."""
+
+        async def fire(hooks: Any, root: Any, leaf: Any) -> None:
+            await hooks.on_agent_start(None, root)
+            await hooks.on_agent_end(None, root, "handing off")
+            await hooks.on_handoff(None, root, leaf)
+            await hooks.on_agent_start(None, leaf)
+            await hooks.on_agent_end(None, leaf, "handing back")
+            await hooks.on_handoff(None, leaf, root)
+            await hooks.on_agent_start(None, root)
+            await hooks.on_agent_end(None, root, "done")
+
+        self._assert_three_entries_three_run_ids(*await self._run_root_leaf_graph(fire))
+
+    @pytest.mark.asyncio
+    async def test_a_reentry_without_a_second_start_hook_gets_a_new_run_id(
+        self,
+    ) -> None:
+        """The handoff back to root mints the re-entry's id, so it is fresh even when
+        no second start hook fires for root."""
+
+        async def fire(hooks: Any, root: Any, leaf: Any) -> None:
+            await hooks.on_agent_start(None, root)
+            await hooks.on_agent_end(None, root, "handing off")
+            await hooks.on_handoff(None, root, leaf)
+            await hooks.on_agent_start(None, leaf)
+            await hooks.on_agent_end(None, leaf, "handing back")
+            await hooks.on_handoff(None, leaf, root)
+            await hooks.on_agent_end(None, root, "done")
+
+        self._assert_three_entries_three_run_ids(*await self._run_root_leaf_graph(fire))
 
     @pytest.mark.asyncio
     async def test_invocation_failure_is_keyed_to_the_graph(self) -> None:
