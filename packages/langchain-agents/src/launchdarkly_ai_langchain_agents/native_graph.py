@@ -91,7 +91,7 @@ def _to_neutral_history(
 ) -> list[Any]:
     """Rewrite the history a node finds when it is entered as provider-neutral
     text, so a target on another provider never sees the previous node's tool
-    or reasoning blocks (spec §2.x.3). Human and system messages pass through."""
+    or reasoning blocks. Human and system messages pass through."""
     out: list[Any] = []
     calls: list[dict[str, Any]] = []
     results: list[Any] = []
@@ -309,7 +309,7 @@ def to_lang_graph(
             # WorkflowState must reference add_messages from module-level scope.
             # With `from __future__ import annotations`, LangGraph resolves annotations
             # via get_type_hints() in the *module* global namespace — a local variable
-            # would cause NameError at StateGraph(WorkflowState) time (AIC-2948).
+            # would cause NameError at StateGraph(WorkflowState) time.
             class WorkflowState(TypedDict):
                 messages: Annotated[list[Any], add_messages]
 
