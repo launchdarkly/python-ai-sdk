@@ -1,0 +1,579 @@
+"""Tests for the core prompt form, ``resolve_prompt`` (code-defined prompts)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import time
+from collections.abc import Iterator
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
+
+import launchdarkly_ai_server.lifecycle as lifecycle_module
+from launchdarkly_ai_server import (
+    ProviderHandler,
+    ResolvedPrompt,
+    SDKOptions,
+    configure,
+    resolve_prompt,
+    shutdown,
+)
+from launchdarkly_ai_server import code_defined as core
+from launchdarkly_ai_server.sdk_usage import reset_sdk_usage
+
+CONTEXT = {"kind": "user", "key": "u1"}
+KEY = "prompt-config"
+FALLTHROUGH = {"kind": "FALLTHROUGH"}
+CODE_PROMPT = "You are the code's prompt."
+BOOKKEEPING = {"$ld:ai:sdk:usage", "$ld:ai:sdk:info"}
+
+
+def _variation(
+    key: str = "code",
+    *,
+    instructions: str | None = CODE_PROMPT,
+    model: str = "gpt-4o",
+    provider: str = "OpenAI",
+    enabled: bool = True,
+    **extra: Any,
+) -> dict[str, Any]:
+    value: dict[str, Any] = {
+        "_ldMeta": {
+            "enabled": enabled,
+            "variationKey": key,
+            "version": 5,
+            "mode": "completion",
+        },
+        "model": {"name": model, "parameters": extra.pop("parameters", {})},
+        "provider": {"name": provider},
+        **extra,
+    }
+    if instructions is not None:
+        value["instructions"] = instructions
+    return value
+
+
+def _client(
+    value: Any, reason: Any = FALLTHROUGH, variations: dict[str, Any] | None = None
+) -> MagicMock:
+    client = MagicMock()
+    client.track = MagicMock()
+    client.flush = AsyncMock()
+    client.close = AsyncMock()
+    client.variation_detail = AsyncMock(
+        return_value=SimpleNamespace(value=value, reason=reason)
+    )
+
+    async def _variation_of(key: str, *args: Any) -> Any:
+        return (variations or {}).get(key)
+
+    client.variation = AsyncMock(side_effect=_variation_of)
+    lifecycle_module._set_client_for_testing(client)
+    return client
+
+
+def _events(client: MagicMock) -> list[tuple[str, dict[str, Any], Any]]:
+    return [
+        (c[0][0], c[0][2], c[0][3])
+        for c in client.track.call_args_list
+        if c[0][0] not in BOOKKEEPING
+    ]
+
+
+def _names(client: MagicMock) -> list[str]:
+    return [n for n, _, _ in _events(client)]
+
+
+@pytest.fixture(autouse=True)
+def _reset() -> Iterator[None]:
+    lifecycle_module._reset_for_testing()
+    reset_sdk_usage()
+    yield
+    lifecycle_module._reset_for_testing()
+
+
+@pytest.fixture
+def exporter(monkeypatch: pytest.MonkeyPatch) -> InMemorySpanExporter:
+    spans = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(spans))
+    monkeypatch.setattr("opentelemetry.trace.get_tracer", provider.get_tracer)
+    return spans
+
+
+def _by_name(spans: tuple[ReadableSpan, ...], prefix: str) -> list[ReadableSpan]:
+    return [s for s in spans if s.name.startswith(prefix)]
+
+
+async def _settle() -> None:
+    await core._wait_for_background_for_testing()
+
+
+async def _resolve(prompt: Any = CODE_PROMPT, **kwargs: Any) -> ResolvedPrompt:
+    kwargs.setdefault("key", KEY)
+    kwargs.setdefault("context", CONTEXT)
+    kwargs.setdefault("linked_variation", "code")
+    kwargs.setdefault("model", "gpt-4o")
+    kwargs.setdefault("provider", "OpenAI")
+    return await resolve_prompt(prompt, **kwargs)
+
+
+def _chat_completion(text: str = "hello") -> Any:
+    return SimpleNamespace(
+        model="gpt-4o-2024",
+        choices=[SimpleNamespace(message=SimpleNamespace(content=text))],
+        usage=SimpleNamespace(prompt_tokens=11, completion_tokens=4),
+    )
+
+
+class TestRows:
+    async def test_linked_returns_the_codes_values(self) -> None:
+        _client(_variation("code", instructions="older"))
+        params = {"temperature": 0.5}
+        result = await _resolve(parameters=params)
+        assert result.source == "linked" and result.variation_key == "code"
+        assert result.prompt is CODE_PROMPT
+        assert result.model == "gpt-4o" and result.provider == "OpenAI"
+        assert result.parameters == params
+
+    async def test_another_variation_is_returned_with_parameters_merged(self) -> None:
+        _client(
+            _variation(
+                "b",
+                instructions="Hi {{ldContext.key}} {{tone}}",
+                model="claude-x",
+                provider="Anthropic",
+                parameters={"temperature": 0.1},
+            )
+        )
+        result = await _resolve(
+            parameters={"temperature": 0.9, "top_p": 1}, variables={"tone": "!"}
+        )
+        assert result.source == "variation"
+        assert result.prompt == "Hi u1 !"
+        assert (result.model, result.provider) == ("claude-x", "Anthropic")
+        assert result.parameters == {"temperature": 0.1, "top_p": 1}
+
+    async def test_message_lists_convert_both_ways(self) -> None:
+        _client(_variation("b", instructions="Served."))
+        prompt = [
+            {"role": "system", "content": "code"},
+            {"role": "user", "content": "q"},
+        ]
+        before = copy.deepcopy(prompt)
+        result = await _resolve(prompt)
+        assert result.prompt == [{"role": "system", "content": "Served."}]
+        assert prompt == before
+
+        value = _variation("b", instructions=None)
+        value["messages"] = [
+            {"role": "system", "content": "A"},
+            {"role": "user", "content": "dropped"},
+            {"role": "system", "content": "B"},
+        ]
+        _client(value)
+        assert (await _resolve("code")).prompt == "A\nB"
+
+    @pytest.mark.parametrize(
+        ("value", "reason", "level"),
+        [
+            (_variation(enabled=False), FALLTHROUGH, logging.INFO),
+            (None, {"kind": "OFF"}, logging.INFO),
+            (None, FALLTHROUGH, logging.WARNING),
+            ({"_ldMeta": {"enabled": True}, "model": 1}, FALLTHROUGH, logging.WARNING),
+        ],
+    )
+    async def test_fallback_rows(
+        self, value: Any, reason: Any, level: int, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = _client(value, reason)
+        with caplog.at_level(logging.DEBUG):
+            result = await _resolve()
+            await _resolve()
+        assert result.source == "fallback" and result.prompt is CODE_PROMPT
+        assert [
+            r.levelno for r in caplog.records if r.name.startswith("launchdarkly")
+        ] == [level]
+        response = _chat_completion()
+        assert await result.track(lambda: response) is response
+        await _settle()
+        assert _names(client) == []
+
+    async def test_unreachable(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.delenv("LD_SDK_KEY", raising=False)
+        with caplog.at_level(logging.WARNING):
+            assert (await _resolve()).source == "fallback"
+        assert any("unreachable" in r.message for r in caplog.records)
+
+    async def test_sdk_failure(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _client(_variation("b"))
+        monkeypatch.setattr(
+            core, "_served_instructions", MagicMock(side_effect=RuntimeError("bug"))
+        )
+        with caplog.at_level(logging.ERROR):
+            assert (await _resolve()).source == "fallback"
+        assert any(r.levelno == logging.ERROR for r in caplog.records)
+
+    async def test_programming_errors_raise(self) -> None:
+        _client(_variation())
+        with pytest.raises(ValueError):
+            await _resolve(linked_variation="")
+        with pytest.raises(ValueError):
+            await _resolve(skip_judges=True)
+        with pytest.raises(ValueError):
+            await _resolve(skip_shadows=True)
+        with pytest.raises(ValueError):
+            await _resolve(run_timeout_s=0)
+
+
+class TestDrift:
+    async def test_drift_only_when_different(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        for served, expected in ((CODE_PROMPT + "\n", False), ("other", True)):
+            exporter.clear()
+            _client(_variation("code", instructions=served))
+            result = await _resolve()
+            assert result.prompt is CODE_PROMPT
+            await result.track(_chat_completion)
+            (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+            assert (
+                bool((root.attributes or {}).get("launchdarkly.code.drift")) is expected
+            )
+
+
+class TestTrack:
+    @pytest.mark.parametrize(
+        ("response", "text", "usage"),
+        [
+            (_chat_completion("cc"), "cc", (11, 4)),
+            (
+                SimpleNamespace(
+                    output_text="resp",
+                    output=[],
+                    usage=SimpleNamespace(input_tokens=7, output_tokens=2),
+                ),
+                "resp",
+                (7, 2),
+            ),
+            (
+                SimpleNamespace(
+                    type="message",
+                    content=[SimpleNamespace(type="text", text="claude")],
+                    usage=SimpleNamespace(
+                        input_tokens=3,
+                        output_tokens=6,
+                        cache_read_input_tokens=10,
+                        cache_creation_input_tokens=1,
+                    ),
+                ),
+                "claude",
+                (14, 6),
+            ),
+            (
+                {
+                    "output": {"message": {"content": [{"text": "bedrock"}]}},
+                    "usage": {
+                        "inputTokens": 5,
+                        "outputTokens": 1,
+                        "cacheReadInputTokens": 2,
+                    },
+                },
+                "bedrock",
+                (7, 1),
+            ),
+        ],
+    )
+    async def test_known_shapes(
+        self,
+        response: Any,
+        text: str,
+        usage: tuple[int, int],
+        exporter: InMemorySpanExporter,
+    ) -> None:
+        client = _client(_variation())
+        result = await _resolve()
+        assert await result.track(lambda: response, input="q") is response
+        await _settle()
+        tokens = {n: v for n, _, v in _events(client) if n.startswith("$ld:ai:tokens")}
+        assert tokens["$ld:ai:tokens:input"] == usage[0]
+        assert tokens["$ld:ai:tokens:output"] == usage[1]
+        spans = exporter.get_finished_spans()
+        (root,) = _by_name(spans, "invoke_agent")
+        (chat,) = _by_name(spans, "chat ")
+        assert chat.parent is not None and chat.parent.span_id == root.context.span_id
+        assert text in root.attributes["gen_ai.output.messages"]
+        assert {d["runId"] for _, d, _ in _events(client)} == {
+            root.attributes["launchdarkly.run.id"]
+        }
+
+    async def test_langchain_message(self) -> None:
+        from langchain_core.messages import AIMessage
+
+        client = _client(_variation())
+        message = AIMessage(
+            content="lc",
+            usage_metadata={"input_tokens": 2, "output_tokens": 1, "total_tokens": 3},
+        )
+        await (await _resolve()).track(lambda: message)
+        assert ("$ld:ai:tokens:total", 3) in [(n, v) for n, _, v in _events(client)]
+
+    async def test_async_call(self) -> None:
+        client = _client(_variation())
+
+        async def call() -> Any:
+            return _chat_completion()
+
+        await (await _resolve()).track(call)
+        assert "$ld:ai:generation:success" in _names(client)
+
+    async def test_a_raising_call_is_tracked_exactly_and_raised(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+
+        def call() -> Any:
+            raise ConnectionError("provider down")
+
+        with pytest.raises(ConnectionError, match="provider down"):
+            await (await _resolve()).track(call)
+        assert _names(client).count("$ld:ai:generation:error") == 1
+        (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        assert root.status.status_code == StatusCode.ERROR
+
+    async def test_each_track_is_its_own_run(self) -> None:
+        client = _client(_variation())
+        result = await _resolve()
+        await result.track(_chat_completion)
+        await result.track(_chat_completion)
+        runs = {
+            d["runId"]
+            for n, d, _ in _events(client)
+            if n == "$ld:ai:generation:success"
+        }
+        assert len(runs) == 2
+
+    async def test_tracking_that_throws_never_changes_the_result(self) -> None:
+        client = _client(_variation())
+        result = await _resolve()
+        client.track.side_effect = RuntimeError("broken")
+        response = _chat_completion()
+        assert await result.track(lambda: response) is response
+
+    async def test_unknown_shape_captures_nothing_and_skips_judges(self) -> None:
+        client = _client(
+            _variation(
+                judgeConfiguration={"judges": [{"key": "judge", "samplingRate": 1}]}
+            ),
+            variations={"judge": JUDGE},
+        )
+        calls: list[Any] = []
+        result = await _resolve(
+            handlers=[_recording("JudgeProvider", "messages", "{}", calls)]
+        )
+        await result.track(lambda: object())
+        await _settle()
+        assert calls == []
+        assert "$ld:ai:generation:success" in _names(client)
+
+
+class TestContentCapture:
+    @pytest.mark.parametrize(
+        ("capture", "default", "expected"),
+        [
+            (True, False, True),
+            (False, True, False),
+            (None, True, True),
+            (None, False, False),
+        ],
+    )
+    async def test_capture(
+        self,
+        capture: bool | None,
+        default: bool,
+        expected: bool,
+        exporter: InMemorySpanExporter,
+    ) -> None:
+        configure(options=SDKOptions(capture_content=default))
+        _client(_variation())
+        await (await _resolve(capture_content=capture)).track(
+            _chat_completion, input="q"
+        )
+        (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        attrs = root.attributes or {}
+        assert ("gen_ai.input.messages" in attrs) is expected
+        assert ("gen_ai.output.messages" in attrs) is expected
+        flag = next(e for e in root.events if e.name == "feature_flag")
+        assert (
+            flag.attributes["feature_flag.result.value"] != json.dumps("code")
+        ) is expected
+        assert attrs["gen_ai.usage.input_tokens"] == 11
+
+
+JUDGE = {
+    "_ldMeta": {"enabled": True, "variationKey": "j", "version": 1, "mode": "judge"},
+    "model": {"name": "judge-model"},
+    "provider": {"name": "JudgeProvider"},
+    "messages": [{"role": "system", "content": "Grade {{message_history}}"}],
+    "evaluationMetricKey": "$ld:ai:judge:quality",
+}
+
+
+def _recording(
+    provider: str, mode: str, output: str, calls: list[Any]
+) -> ProviderHandler:
+    async def fn(config: Any, user_input: Any, *args: Any) -> dict[str, Any]:
+        calls.append(user_input)
+        return {"output": output, "usage": {}}
+
+    return ProviderHandler(fn=fn, provides_for=(provider, mode))
+
+
+def _shadowed() -> dict[str, Any]:
+    value = _variation()
+    value["shadowConfiguration"] = {
+        "shadows": {
+            "fallthrough": [
+                {
+                    "id": "s",
+                    "variationKey": "b",
+                    "samplingRate": 1,
+                    "endsAt": int(time.time() * 1000) + 60_000,
+                }
+            ]
+        },
+        "variations": {"b": _variation("b", provider="ShadowProvider")},
+    }
+    return value
+
+
+class TestJudgesAndShadows:
+    async def test_judges_need_handlers(self) -> None:
+        client = _client(
+            _variation(
+                judgeConfiguration={"judges": [{"key": "judge", "samplingRate": 1}]}
+            ),
+            variations={"judge": JUDGE},
+        )
+        await (await _resolve()).track(_chat_completion, input="q")
+        await _settle()
+        assert "$ld:ai:judge:quality" not in _names(client)
+
+        calls: list[Any] = []
+        handler = _recording(
+            "JudgeProvider",
+            "messages",
+            json.dumps({"score": 0.5, "reasoning": "r"}),
+            calls,
+        )
+        await (await _resolve(handlers=[handler])).track(_chat_completion, input="q")
+        assert calls == []
+        await _settle()
+        assert calls == ["hello"]
+        assert ("$ld:ai:judge:quality", 0.5) in [(n, v) for n, _, v in _events(client)]
+
+    async def test_deferred_judges(self) -> None:
+        _client(
+            _variation(
+                judgeConfiguration={"judges": [{"key": "judge", "samplingRate": 1}]}
+            ),
+            variations={"judge": JUDGE},
+        )
+        tasks: list[Any] = []
+        await (await _resolve(skip_judges=True, on_judge_task=tasks.append)).track(
+            _chat_completion
+        )
+        await _settle()
+        assert len(tasks) == 1 and tasks[0].actual_output == "hello"
+
+    async def test_shadows_need_handlers_and_input(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = _client(_shadowed())
+        calls: list[Any] = []
+        handler = _recording("ShadowProvider", "messages", "s", calls)
+        with caplog.at_level(logging.DEBUG):
+            await (await _resolve()).track(_chat_completion, input="q")
+            await (await _resolve(handlers=[handler])).track(_chat_completion)
+            await _settle()
+        assert calls == []
+        assert len([r for r in caplog.records if "Shadows" in r.message]) == 1
+        await (await _resolve(handlers=[handler])).track(_chat_completion, input="q")
+        await _settle()
+        assert calls == ["q"]
+        assert "$ld:ai-shadow:generation:success" in _names(client)
+
+    async def test_skip_shadows_hands_back_a_task(self) -> None:
+        _client(_shadowed())
+        tasks: list[Any] = []
+        handler = _recording("ShadowProvider", "messages", "s", [])
+        result = await _resolve(
+            handlers=[handler], skip_shadows=True, on_shadow_task=tasks.append
+        )
+        await result.track(_chat_completion, input="q")
+        await _settle()
+        assert len(tasks) == 1
+
+    async def test_a_failed_call_runs_no_judge_or_shadow(self) -> None:
+        value = _shadowed()
+        value["judgeConfiguration"] = {"judges": [{"key": "judge", "samplingRate": 1}]}
+        _client(value, variations={"judge": JUDGE})
+        calls: list[Any] = []
+        handlers = [
+            _recording("JudgeProvider", "messages", "{}", calls),
+            _recording("ShadowProvider", "messages", "s", calls),
+        ]
+
+        def call() -> Any:
+            raise RuntimeError("down")
+
+        with pytest.raises(RuntimeError):
+            await (await _resolve(handlers=handlers)).track(call, input="q")
+        await _settle()
+        assert calls == []
+
+
+class TestUsageAndShutdown:
+    async def test_usage_reported_once_and_track_reports_nothing(self) -> None:
+        client = _client(_variation())
+        result = await _resolve()
+        await _resolve()
+        await result.track(_chat_completion)
+        helpers = [
+            c[0][2].get("helper")
+            for c in client.track.call_args_list
+            if c[0][0] == "$ld:ai:sdk:usage"
+        ]
+        assert helpers == ["client.resolvePrompt"]
+
+    async def test_shutdown_forgets_logged_conditions(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _client(None)
+        with caplog.at_level(logging.WARNING):
+            await _resolve()
+            await shutdown()
+            _client(None)
+            await _resolve()
+        assert len([r for r in caplog.records if "no variation" in r.message]) == 2
+
+    def test_resolved_prompt_is_frozen(self) -> None:
+        import dataclasses
+
+        result = ResolvedPrompt(
+            prompt="p", model=None, provider=None, parameters={}, source="fallback"
+        )
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            result.prompt = "x"  # type: ignore[misc]

@@ -299,7 +299,18 @@ Registry  [class]
 report_usage(helper: str, package_name: str | None = None, package_version: str | None = None) -> None
 resolve_graph(key: str, *, context: LDContext, handlers: list[ProviderHandler] | None = None, tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None, registry: Any = None) -> GraphDefinition  [async]
 resolve_handlers(registry: Registry | None, local_handlers: list[ProviderHandler] | None) -> list[ProviderHandler] | None
+resolve_prompt(prompt: str | list[dict[str, Any]], *, key: str, context: LDContext, linked_variation: str, model: str | None = None, provider: str | None = None, parameters: Mapping[str, Any] | None = None, variables: Mapping[str, Any] | None = None, handlers: Sequence[ProviderHandler] | None = None, skip_judges: bool = False, on_judge_task: Callable[[JudgeTask], Any] | None = None, skip_shadows: bool = False, on_shadow_task: Callable[[ShadowTask], Any] | None = None, shadow_timeout_s: float = 30.0, capture_content: bool | None = None, run_timeout_s: float = 600.0) -> ResolvedPrompt  [async]
 resolve_tools(registry: Registry | None, local_tools: Mapping[str, Callable[..., Any] | NativeTool] | None) -> Mapping[str, Callable[..., Any] | NativeTool] | None
+ResolvedPrompt  [class, @dataclass(frozen=True)]
+  __init__(prompt: str | list[dict[str, Any]], model: str | None, provider: str | None, parameters: dict[str, Any], source: ResolvedSource, variation_key: str | None = None)
+  model: str | None
+  parameters: dict[str, Any]
+  prompt: str | list[dict[str, Any]]
+  provider: str | None
+  source: ResolvedSource
+  track(call: Callable[[], Any], *, input: str | None = None) -> Any  [async]
+  variation_key: str | None = None
+ResolvedSource = Literal['linked', 'variation', 'fallback']
 run_judge(task: JudgeTask, handlers: list[ProviderHandler]) -> JudgeRunResult | None  [async]
 run_judges(*, config: AiConfigRep, user_context: LDContext, handler: ProviderHandler, handlers: list[ProviderHandler] | None = None, user_input: str | None, llm_response: str, base_track_data: TrackData, tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None, graph_key: str | None = None, trajectory: str = '') -> dict[str, JudgeResult]  [async]
 run_shadow(task: ShadowTask, handlers: list[ProviderHandler]) -> ShadowResult  [async]

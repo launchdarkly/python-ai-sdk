@@ -132,7 +132,7 @@ graph TD
 
 ### Tiers
 
-- **Tier 0 — Core** (`launchdarkly-ai-server`): The foundation. Owns all LaunchDarkly integration, telemetry orchestration, shared data types, and the primary entry points (`config()`, `graph()`, `resolve_graph()`). Has no dependency on any other `launchdarkly-ai-*` package.
+- **Tier 0 — Core** (`launchdarkly-ai-server`): The foundation. Owns all LaunchDarkly integration, telemetry orchestration, shared data types, and the primary entry points (`config()`, `graph()`, `resolve_graph()`, `resolve_prompt()`). Has no dependency on any other `launchdarkly-ai-*` package.
 - **Tier 0 — Convenience barrel** (`launchdarkly-ai-python`): A pure re-export package that makes all of `launchdarkly-ai-server` available under a shorter install name. No new logic — intended as the default install for most Python applications.
 - **Tier 1 — Handler packages** (`launchdarkly-ai-claude-agents`, `launchdarkly-ai-claude-messages`, `launchdarkly-ai-openai-agents`, `launchdarkly-ai-openai-messages`, `launchdarkly-ai-langchain-agents`, `launchdarkly-ai-langchain-messages`, `launchdarkly-ai-litellm-agents`, `launchdarkly-ai-litellm-messages`, `launchdarkly-ai-opencode-agents`, `launchdarkly-ai-vercel-agents`, `launchdarkly-ai-vercel-messages`, …): Each wraps a specific AI provider SDK. Depends on `launchdarkly-ai-server` for shared types and utilities. Must not depend on other Tier 1 packages. The OpenCode handler starts `opencode serve` per call and speaks the OpenCode HTTP API itself. It does not depend on an OpenCode SDK.
 - **Tier 2 — Consumer applications** (e.g. `main.py`, downstream projects): Imports from one or more handler packages and either `launchdarkly-ai-python` or `launchdarkly-ai-server`. Owns tool implementations and orchestration logic. No `launchdarkly-ai-*` package should ever depend on Tier 2 code.
@@ -403,6 +403,15 @@ Creates an agent graph caller bound to a graph flag key. Uses a model-driven rou
 Returns a `GraphInstance` with `.invoke(input, context, variables?)`.
 
 Requires `handlers` (either in `options` or via `options.registry`) to be set.
+
+### Code-defined prompts and agents (`resolve_*`)
+
+The application keeps its prompt or agent in code and runs its own framework; the in-code definition is the default and LaunchDarkly decides per request. `launchdarkly_ai_server/code_defined.py` owns what every form shares: the single evaluation, the linked-variation decision and fallback rows, the run bookkeeping (`_Run`: events, the `invoke_agent` root, the end-of-run fallback) and judge/shadow scheduling, which reuses `run_judges` and the core shadow code. Each framework package owns only its mapping and its hooks, in its own `code_defined.py`: `resolve_openai_agent`, `resolve_claude_agent_options` and `resolve_langchain_prompt`. Packages import the core's `_`-prefixed names from `launchdarkly_ai_server.code_defined`, which are not public.
+
+- **Never raise for a LaunchDarkly condition.** Off, missing, unreachable, invalid, a variation the object cannot run, or an SDK failure all return the user's own object, untracked, logged once (`_log_once`). Only programming errors raise `ValueError`.
+- **Never mutate the user's object.** A tracked row returns a shallow copy carrying the tracking; tests compare a structural snapshot before and after.
+- **Tracking never fails the run.** Every hook catches its own errors, and the user's own hooks run first, outside that guard.
+- **One mapping per package**, shared with the offline handler (`create_openai_agents_handler(agent=...)`) and the native graph's `agents` option.
 
 ### `resolve_graph(key, *, context, **options)`
 

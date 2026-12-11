@@ -45,3 +45,10 @@ class TestReexports:
 
         for name in ("run_shadow", "ShadowTask", "ShadowResult"):
             assert getattr(barrel, name) is getattr(server, name), name
+
+    def test_code_defined_prompts_are_reexported(self) -> None:
+        server = importlib.import_module("launchdarkly_ai_server")
+        barrel = importlib.import_module("launchdarkly_ai_python")
+
+        for name in ("resolve_prompt", "ResolvedPrompt", "ResolvedSource"):
+            assert getattr(barrel, name) is getattr(server, name), name

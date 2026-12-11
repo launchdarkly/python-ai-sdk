@@ -1,0 +1,1388 @@
+"""
+Code-defined prompts and agents.
+
+An application that keeps its prompt or agent in code passes that definition through
+one ``resolve`` call. LaunchDarkly evaluates the AI Config for the context and
+decides, per request, what runs:
+
+* **The linked variation** (its key equals ``linked_variation``): the code's own
+  content, unchanged, tracked under that variation.
+* **Another variation**: a copy of the code's definition with that variation's
+  prompt, model and parameters, tracked under the served variation.
+* **Off, missing, unreachable or invalid**: the code's own object, with no events.
+  The code is the fallback, as a flag's default is.
+
+The application runs its framework itself. The SDK tracks each run through the
+framework's own hooks, then runs the variation's judges and shadows in the
+background.
+
+This module holds what every form shares: the evaluation, the linked-variation
+decision, the fallback rules, the run bookkeeping (events, the ``invoke_agent``
+root span, the end-of-run fallback), and judge and shadow scheduling. Each
+framework package maps its own object and attaches its own hooks, and reaches
+this module through its private names. The core prompt form,
+:func:`resolve_prompt`, is the one public entry point here.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import inspect
+import logging
+import math
+import time
+import uuid
+from collections.abc import Callable, Coroutine, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from .content import (
+    set_input_content_attributes,
+    set_output_content_attributes,
+    text_message,
+)
+from .judge_scoring import judge_text
+from .judges import _build_judge_tasks, run_judges
+from .lifecycle import (
+    _existing_client,
+    _fetch_variation,
+    _parse_variation,
+    effective_capture_content,
+    get_client,
+    init_client,
+    note_ai_invocation,
+)
+from .sdk_usage import report_usage
+from .shadows import _check_timeout, _Evaluation, _prepare_tasks
+from .shadows import _start as _start_shadows
+from .shutdown_hooks import register_shutdown_hook
+from .tracking import make_track_data
+from .trajectory import (
+    MAX_RECORDED_TOOL_CALLS,
+    ToolInvocation,
+    _render_value,
+    _truncate,
+    render_trajectory,
+)
+from .types import (
+    AiConfigRep,
+    JudgeTask,
+    LDContext,
+    ProviderHandler,
+    ShadowTask,
+    TrackData,
+    VariationMeta,
+)
+from .utils import (
+    RunUsage,
+    SpanUsage,
+    add_cached_tokens_to_input,
+    model_parameters,
+    number_or_zero,
+    parse_template,
+    set_ld_span_attributes,
+    set_model_identity_attributes,
+    set_usage_span_attributes,
+    to_ld_context,
+)
+
+try:
+    from opentelemetry import trace
+    from opentelemetry.trace import StatusCode
+
+    _HAS_OTEL = True
+except ImportError:  # pragma: no cover - opentelemetry-api is a dependency
+    _HAS_OTEL = False
+
+__all__ = ["ResolvedPrompt", "ResolvedSource", "resolve_prompt"]
+
+logger = logging.getLogger("launchdarkly_ai_server.code_defined")
+
+#: Where the returned value came from. ``linked`` is the code's own content under the
+#: linked variation, ``variation`` is another variation applied to a copy, and
+#: ``fallback`` is the code's own value with no tracking.
+ResolvedSource = Literal["linked", "variation", "fallback"]
+
+#: The tracer of the core prompt form's spans. Under ``@launchdarkly/`` so the
+#: conversation-id processor stamps them like every handler's.
+TRACER_NAME = "@launchdarkly/ai-server"
+
+#: ``error.type`` on a run the end-of-run fallback ended.
+RUN_UNFINISHED = "run_unfinished"
+
+#: The span attribute set when the code's prompt or model differs from the linked
+#: variation's.
+DRIFT_ATTRIBUTE = "launchdarkly.code.drift"
+
+#: How long after a run's success signal its judges and shadows start. A framework
+#: fires its end hook before its runner returns to the application, and no hook
+#: reports that return, so the work waits briefly on the loop instead of starting
+#: inside the runner's own unwinding so the result returns before any judge runs.
+_AFTER_RUN_DELAY_S = 0.01
+
+_DEFAULT_SHADOW_TIMEOUT_S = 30.0
+_DEFAULT_RUN_TIMEOUT_S = 600.0
+
+#: Conditions already logged, so each is logged once per process.
+_logged: set[tuple[Any, ...]] = set()
+#: Runs that started and have not ended, for ``shutdown()``.
+_open_runs: set[_Run] = set()
+#: Background judge and shadow scheduling, held so it is not collected mid-flight.
+_background: set[asyncio.Task[Any]] = set()
+
+
+# ─── Logging once ────────────────────────────────────────────────────────────
+
+
+def _log_once(
+    level: int, key: tuple[Any, ...], message: str, *args: Any, exc: Any = None
+) -> None:
+    """Logs *message* the first time *key* is seen in this process."""
+    if key in _logged:
+        return
+    _logged.add(key)
+    logger.log(level, message, *args, exc_info=exc)
+
+
+def _on_shutdown() -> None:
+    """Ends every run still open, cancels background judges and shadow scheduling,
+    and forgets what was logged."""
+    for run in list(_open_runs):
+        run.unfinished()
+    _open_runs.clear()
+    for task in list(_background):
+        task.cancel()
+    _background.clear()
+    _logged.clear()
+
+
+register_shutdown_hook("Code-defined runs", _on_shutdown)
+
+
+def _spawn(coro: Coroutine[Any, Any, Any]) -> None:
+    """Runs *coro* in the background on the running loop. ``shutdown()`` cancels it."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        coro.close()
+        logger.debug("No running event loop: judges and shadows skipped")
+        return
+    task: asyncio.Task[Any] = loop.create_task(coro)
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
+async def _wait_for_background_for_testing() -> None:
+    from .shadows import _wait_for_shadows_for_testing
+
+    while _background:
+        await asyncio.gather(*list(_background), return_exceptions=True)
+    await _wait_for_shadows_for_testing()
+
+
+# ─── Arguments ───────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class _Options:
+    """The options every resolve form takes, after validation."""
+
+    variables: dict[str, Any] | None = None
+    handlers: tuple[ProviderHandler, ...] = ()
+    skip_judges: bool = False
+    on_judge_task: Callable[[JudgeTask], Any] | None = None
+    skip_shadows: bool = False
+    on_shadow_task: Callable[[ShadowTask], Any] | None = None
+    shadow_timeout_s: float = _DEFAULT_SHADOW_TIMEOUT_S
+    capture_content: bool | None = None
+    run_timeout_s: float = _DEFAULT_RUN_TIMEOUT_S
+
+
+def _options(
+    *,
+    linked_variation: Any,
+    variables: Mapping[str, Any] | None = None,
+    handlers: Sequence[ProviderHandler] | None = None,
+    skip_judges: bool = False,
+    on_judge_task: Callable[[JudgeTask], Any] | None = None,
+    skip_shadows: bool = False,
+    on_shadow_task: Callable[[ShadowTask], Any] | None = None,
+    shadow_timeout_s: float = _DEFAULT_SHADOW_TIMEOUT_S,
+    capture_content: bool | None = None,
+    run_timeout_s: float = _DEFAULT_RUN_TIMEOUT_S,
+) -> _Options:
+    """Validates the shared options. Raises ``ValueError`` only for a programming error:
+    an empty ``linked_variation``, a skip flag without its callback, or a bad timeout."""
+    if not isinstance(linked_variation, str) or not linked_variation.strip():
+        raise ValueError("linked_variation must be a non-empty variation key")
+    if skip_judges and on_judge_task is None:
+        raise ValueError("skip_judges=True needs on_judge_task to receive each task")
+    if skip_shadows and on_shadow_task is None:
+        raise ValueError("skip_shadows=True needs on_shadow_task to receive each task")
+    _check_timeout(shadow_timeout_s)
+    if not (
+        isinstance(run_timeout_s, (int, float))
+        and not isinstance(run_timeout_s, bool)
+        and math.isfinite(run_timeout_s)
+        and run_timeout_s > 0
+    ):
+        raise ValueError("run_timeout_s must be a finite number greater than 0")
+    return _Options(
+        variables=dict(variables) if variables else None,
+        handlers=tuple(handlers or ()),
+        skip_judges=skip_judges,
+        on_judge_task=on_judge_task,
+        skip_shadows=skip_shadows,
+        on_shadow_task=on_shadow_task,
+        shadow_timeout_s=float(shadow_timeout_s),
+        capture_content=capture_content,
+        run_timeout_s=float(run_timeout_s),
+    )
+
+
+# ─── Evaluation and the linked-variation decision ────────────────────────────
+
+
+@dataclass
+class _Resolution:
+    """One evaluation of the AI Config and what it decided."""
+
+    config_key: str
+    context: LDContext
+    linked_variation: str
+    options: _Options
+    source: ResolvedSource
+    #: Why the code is the fallback: ``off``, ``missing``, ``unreachable``,
+    #: ``invalid``, ``cannot_run`` or ``error``. ``None`` on a tracked row.
+    condition: str | None = None
+    config: AiConfigRep | None = None
+    meta: VariationMeta | None = None
+    value: Any = None
+    evaluation: _Evaluation | None = None
+    drift: bool = False
+
+    @property
+    def variation_key(self) -> str | None:
+        if self.meta is None:
+            return None
+        return str(self.meta.get("variationKey") or "") or None
+
+    @property
+    def tracked(self) -> bool:
+        return self.source != "fallback"
+
+    @property
+    def capture_content(self) -> bool:
+        return effective_capture_content(self.options.capture_content)
+
+    def fall_back(self, condition: str) -> _Resolution:
+        """This resolution, demoted to the code's fallback for *condition*."""
+        return dataclasses.replace(self, source="fallback", condition=condition)
+
+    def render_variables(self) -> dict[str, Any]:
+        """The template variables a served variation is rendered with."""
+        return {**(self.options.variables or {}), "ldContext": {**self.context}}
+
+
+def _reason_kind(reason: Any) -> str | None:
+    if isinstance(reason, dict):
+        kind = reason.get("kind")
+        return kind if isinstance(kind, str) else None
+    kind = getattr(reason, "kind", None)
+    return kind if isinstance(kind, str) else None
+
+
+async def _resolve(
+    config_key: str,
+    context: LDContext,
+    linked_variation: str,
+    options: _Options,
+) -> _Resolution:
+    """Evaluates *config_key* once, with its reason, and decides which row applies.
+
+    Never raises. Each fallback condition is logged once per process per config key
+    and condition."""
+    base = _Resolution(
+        config_key=config_key,
+        context=context,
+        linked_variation=linked_variation,
+        options=options,
+        source="fallback",
+    )
+    try:
+        await init_client()
+        client = _existing_client()
+        if client is None:
+            return _unreachable(base, "no LaunchDarkly client")
+        is_initialized = getattr(client, "is_initialized", None)
+        if callable(is_initialized) and is_initialized() is False:
+            return _unreachable(base, "the LaunchDarkly client is not ready")
+        raw, reason = await _fetch_variation(config_key, context, with_reason=True)
+    except Exception as err:
+        return _unreachable(base, str(err) or type(err).__name__)
+
+    kind = _reason_kind(reason)
+    if raw is None:
+        if kind == "OFF":
+            return _off(base)
+        _log_once(
+            logging.WARNING,
+            (config_key, "missing"),
+            "AI Config %r returned no variation; running the code's definition",
+            config_key,
+        )
+        return base.fall_back("missing")
+    if not isinstance(raw, dict):
+        return _invalid(base, "the variation is not an object")
+    ld_meta = raw.get("_ldMeta")
+    if not isinstance(ld_meta, dict) or ld_meta.get("enabled") is not True:
+        return _off(base)
+
+    shadow_configuration = raw.get("shadowConfiguration")
+    try:
+        variation = _parse_variation(
+            config_key, {k: v for k, v in raw.items() if k != "shadowConfiguration"}
+        )
+    except Exception as err:
+        return _invalid(base, str(err))
+
+    meta: VariationMeta = variation["meta"]
+    served_key = str(meta.get("variationKey") or "")
+    return dataclasses.replace(
+        base,
+        source="linked" if served_key == linked_variation else "variation",
+        config=variation["config"],
+        meta=meta,
+        value=variation.get("value"),
+        evaluation=_Evaluation(
+            variation=variation,
+            reason=reason,
+            shadow_configuration=shadow_configuration,
+        ),
+    )
+
+
+def _unreachable(base: _Resolution, why: str) -> _Resolution:
+    _log_once(
+        logging.WARNING,
+        (base.config_key, "unreachable"),
+        "LaunchDarkly is unreachable for AI Config %r (%s); running the code's definition",
+        base.config_key,
+        why,
+    )
+    return base.fall_back("unreachable")
+
+
+def _off(base: _Resolution) -> _Resolution:
+    _log_once(
+        logging.INFO,
+        (base.config_key, "off"),
+        "AI Config %r is turned off; running the code's definition",
+        base.config_key,
+    )
+    return base.fall_back("off")
+
+
+def _invalid(base: _Resolution, why: str) -> _Resolution:
+    _log_once(
+        logging.WARNING,
+        (base.config_key, "invalid"),
+        "AI Config %r served an invalid variation (%s); running the code's definition",
+        base.config_key,
+        why,
+    )
+    return base.fall_back("invalid")
+
+
+def _cannot_run(resolution: _Resolution, why: str) -> _Resolution:
+    """Demotes a served variation that the code's object cannot run."""
+    _log_once(
+        logging.WARNING,
+        (resolution.config_key, "cannot_run", resolution.variation_key),
+        "Variation %r of AI Config %r cannot run on the code's object (%s); "
+        "running the code's definition",
+        resolution.variation_key,
+        resolution.config_key,
+        why,
+    )
+    return resolution.fall_back("cannot_run")
+
+
+def _sdk_failed(resolution: _Resolution, err: BaseException) -> _Resolution:
+    """Demotes a resolution whose mapping or attaching raised."""
+    _log_once(
+        logging.ERROR,
+        (resolution.config_key, "error"),
+        "Could not apply AI Config %r to the code's definition; running it unchanged",
+        resolution.config_key,
+        exc=err,
+    )
+    return resolution.fall_back("error")
+
+
+class _CannotRun(Exception):
+    """Raised by a package's mapping when the served variation cannot run on the object."""
+
+
+# ─── Prompt shapes ───────────────────────────────────────────────────────────
+
+
+def _render(text: str, variables: dict[str, Any]) -> str:
+    return parse_template(text, variables)
+
+
+def _served_instructions(resolution: _Resolution, *, render: bool = True) -> str | None:
+    """The served variation's prompt as one instruction string."""
+    return _config_instructions(
+        resolution.config or {},
+        resolution.render_variables() if render else None,
+        config_key=resolution.config_key,
+        variation_key=resolution.variation_key,
+    )
+
+
+def _config_instructions(
+    config: AiConfigRep,
+    variables: dict[str, Any] | None,
+    *,
+    config_key: str,
+    variation_key: str | None,
+) -> str | None:
+    """A variation's prompt as one instruction string, rendered with
+    *variables*, or left as its template when *variables* is ``None``.
+
+    ``instructions`` as is, or the ``system`` messages joined with ``"\\n"``, the rule
+    the native graph adapters use. A variation's non-system messages cannot go into an
+    instruction string, so they are dropped with one warning per config and variation."""
+    instructions = config.get("instructions")
+    if isinstance(instructions, str) and instructions:
+        return (
+            _render(instructions, variables) if variables is not None else instructions
+        )
+    messages = config.get("messages") or []
+    system = [
+        str(m.get("content") or "")
+        for m in messages
+        if isinstance(m, dict) and m.get("role") == "system"
+    ]
+    if any(isinstance(m, dict) and m.get("role") != "system" for m in messages):
+        _log_once(
+            logging.WARNING,
+            (config_key, "dropped_messages", variation_key),
+            "Variation %r of AI Config %r has non-system messages, which an instruction "
+            "string cannot hold; they are dropped",
+            variation_key,
+            config_key,
+        )
+    if not system:
+        return None
+    joined = "\n".join(system)
+    return _render(joined, variables) if variables is not None else joined
+
+
+def _served_messages(
+    resolution: _Resolution, *, render: bool = True
+) -> list[dict[str, Any]]:
+    """The served variation's prompt as a message list: its ``messages``, or
+    its ``instructions`` as one ``system`` message."""
+    config = resolution.config or {}
+    variables = resolution.render_variables()
+    instructions = config.get("instructions")
+    content: Any
+    if isinstance(instructions, str) and instructions:
+        content = _render(instructions, variables) if render else instructions
+        return [{"role": "system", "content": content}]
+    result: list[dict[str, Any]] = []
+    for message in config.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, str) and render:
+            content = _render(content, variables)
+        result.append({**message, "content": content})
+    return result
+
+
+def _served_model(resolution: _Resolution) -> str | None:
+    model = (resolution.config or {}).get("model") or {}
+    name = model.get("name") if isinstance(model, dict) else None
+    return name if isinstance(name, str) and name.strip() else None
+
+
+def _served_provider(resolution: _Resolution) -> str | None:
+    provider = (resolution.config or {}).get("provider") or {}
+    name = provider.get("name") if isinstance(provider, dict) else None
+    return name if isinstance(name, str) and name.strip() else None
+
+
+def _comparable(prompt: Any) -> Any:
+    """A prompt in the form drift compares: text with trailing whitespace trimmed, or
+    a message list of ``(role, trimmed text)``."""
+    if isinstance(prompt, str):
+        return prompt.rstrip()
+    if isinstance(prompt, list):
+        out = []
+        for message in prompt:
+            role = _get(message, "role")
+            content = _get(message, "content")
+            out.append(
+                (role, content.rstrip() if isinstance(content, str) else content)
+            )
+        return out
+    return None
+
+
+def _check_drift(
+    resolution: _Resolution, code_prompt: Any, code_model: str | None
+) -> _Resolution:
+    """Compares the code's prompt and model with the linked variation's.
+
+    A drift signal only, never used to choose content. A dynamic prompt (a callable)
+    is not compared. Logged at info once per variation version."""
+    if resolution.source != "linked" or callable(code_prompt):
+        return resolution
+    drift = False
+    if isinstance(code_prompt, str):
+        served = _served_instructions(resolution, render=False)
+        drift = (served or "").rstrip() != code_prompt.rstrip()
+    elif isinstance(code_prompt, list):
+        drift = _comparable(_served_messages(resolution, render=False)) != _comparable(
+            code_prompt
+        )
+    served_model = _served_model(resolution)
+    if code_model and served_model and code_model.strip() != served_model.strip():
+        drift = True
+    if not drift:
+        return resolution
+    _log_once(
+        logging.INFO,
+        (
+            resolution.config_key,
+            "drift",
+            resolution.variation_key,
+            (resolution.meta or {}).get("version"),
+        ),
+        "The code's definition differs from linked variation %r of AI Config %r; "
+        "the code's runs. Sync it with ldcli to update LaunchDarkly's copy",
+        resolution.variation_key,
+        resolution.config_key,
+    )
+    return dataclasses.replace(resolution, drift=True)
+
+
+def _get(obj: Any, key: str) -> Any:
+    if obj is None:
+        return None
+    if isinstance(obj, Mapping):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
+# ─── Runs ────────────────────────────────────────────────────────────────────
+
+
+class _Tracker:
+    """The tracking a resolve call attaches to the value it returns.
+
+    One per resolve call: it carries the evaluation, and each entry into the returned
+    value starts its own :class:`_Run`. Packages create one through
+    :func:`_tracker_for` and drive runs from their framework's hooks."""
+
+    def __init__(
+        self,
+        resolution: _Resolution,
+        *,
+        tracer_name: str,
+        provider: str,
+        legacy_system: str | None = None,
+        own_handler: ProviderHandler | None = None,
+        tools_available: Sequence[str] = (),
+        system_prompt: str | None = None,
+    ) -> None:
+        self.resolution = resolution
+        self.tracer_name = tracer_name
+        self.provider = provider
+        self.legacy_system = legacy_system
+        handlers = list(resolution.options.handlers)
+        if own_handler is not None:
+            handlers.append(own_handler)
+        self.handlers = handlers
+        self.tools_available = list(tools_available)
+        self.system_prompt = system_prompt
+        self.runs: set[_Run] = set()
+
+    @property
+    def capture_content(self) -> bool:
+        return self.resolution.capture_content
+
+    def start_run(self) -> _Run | None:
+        """Starts one run. Never raises: a failure is logged and the run untracked."""
+        try:
+            return _Run(self)
+        except Exception:
+            logger.warning("Could not start tracking a code-defined run", exc_info=True)
+            return None
+
+    def release(self) -> None:
+        """Ends every run still open, for when the value the runs belong to is released."""
+        for run in list(self.runs):
+            run.unfinished()
+
+
+class _Run:
+    """One entry into a served value: from the start of its first model turn to its
+    last. Owns the ``invoke_agent`` root and the run's events.
+
+    Every method catches its own errors and logs them: tracking never fails the run."""
+
+    def __init__(self, tracker: _Tracker) -> None:
+        resolution = tracker.resolution
+        assert resolution.config is not None and resolution.meta is not None
+        self.tracker = tracker
+        self.run_id = str(uuid.uuid4())
+        self.track_data: TrackData = make_track_data(
+            config_key=resolution.config_key,
+            config=resolution.config,
+            meta=resolution.meta,
+            run_id=self.run_id,
+        )
+        client = get_client()
+        self._client = client
+        self._ld_context = to_ld_context(client, resolution.context)
+        self._started = time.monotonic()
+        self._last_signal = self._started
+        self.capture = tracker.capture_content
+        self.usage = RunUsage()
+        self.user_input: str | None = None
+        self.history: list[dict[str, Any]] | None = None
+        self._input_set = False
+        self.output: Any = None
+        self.ended = False
+        self._children: dict[str, Any] = {}
+        self._tool_slots: dict[str, int] = {}
+        self._invocations: list[ToolInvocation] = []
+        self._omitted = 0
+        note_ai_invocation()
+        self.root = self._start_root()
+        self.parent = trace.set_span_in_context(self.root) if self.root else None
+        self._timer: asyncio.TimerHandle | None = None
+        try:
+            loop = asyncio.get_running_loop()
+            self._timer = loop.call_later(
+                resolution.options.run_timeout_s, self.unfinished
+            )
+        except RuntimeError:
+            self._timer = None
+        tracker.runs.add(self)
+        _open_runs.add(self)
+
+    # ── spans ──
+
+    def _start_root(self) -> Any:
+        if not _HAS_OTEL:
+            return None
+        resolution = self.tracker.resolution
+        span = trace.get_tracer(self.tracker.tracer_name).start_span("invoke_agent")
+        span.set_attribute("gen_ai.operation.name", "invoke_agent")
+        set_model_identity_attributes(
+            span,
+            self.tracker.provider,
+            _served_model(resolution) or "",
+            legacy_system=self.tracker.legacy_system,
+        )
+        variables: dict[str, Any] = {
+            "__ld": self.track_data,
+            "ldContext": resolution.context,
+        }
+        if self.capture and resolution.value is not None:
+            variables["__ldValue"] = resolution.value
+        set_ld_span_attributes(span, variables, capture_content=self.capture)
+        if resolution.drift:
+            span.set_attribute(DRIFT_ATTRIBUTE, True)
+        return span
+
+    def open_child(self, key: str, span: Any) -> None:
+        """Files a child span the package opened, so the fallback can end it."""
+        self.signal()
+        if span is not None:
+            self._children[key] = span
+
+    def close_child(self, key: str) -> Any:
+        """Takes back a child span the package is about to end."""
+        self.signal()
+        return self._children.pop(key, None)
+
+    # ── run state ──
+
+    def signal(self) -> None:
+        """Notes a framework signal, for the fallback's duration."""
+        self._last_signal = time.monotonic()
+
+    def set_input(
+        self,
+        user_input: str | None,
+        history: list[dict[str, Any]] | None = None,
+        system_prompt: str | None = None,
+    ) -> None:
+        """Records the user input and history the run's first model turn was given.
+        Only the first call counts. Judges and shadows read it."""
+        if self._input_set:
+            return
+        self._input_set = True
+        self.user_input = user_input
+        self.history = history or None
+        try:
+            if self.capture and self.root is not None:
+                messages = [
+                    *(
+                        text_message(str(m["role"]), str(m["content"]))
+                        for m in history or []
+                    ),
+                    *([text_message("user", user_input)] if user_input else []),
+                ]
+                set_input_content_attributes(
+                    self.root,
+                    True,
+                    system_instructions=system_prompt or self.tracker.system_prompt,
+                    messages=messages,
+                )
+        except Exception:
+            logger.debug("Could not record the run's input", exc_info=True)
+
+    def add_usage(self, usage: SpanUsage | None) -> None:
+        """Adds one model turn's usage, already cache-folded (``SpanUsage``)."""
+        self.signal()
+        self.usage.add(usage)
+
+    def tool_called(self, call_id: str, tool_key: str, arguments: Any = None) -> None:
+        """Tracks one tool call, keyed by its LaunchDarkly tool key, and records it on
+        the trajectory judges read."""
+        self.signal()
+        try:
+            self._client.track(
+                "$ld:ai:tool_call",
+                self._ld_context,
+                {**self.track_data, "toolKey": tool_key},
+                1,
+            )
+        except Exception:
+            logger.warning("Could not track a tool call", exc_info=True)
+        if len(self._invocations) >= MAX_RECORDED_TOOL_CALLS:
+            self._omitted += 1
+            return
+        self._invocations.append(
+            ToolInvocation(
+                name=tool_key,
+                arguments=_render_value(arguments),
+                started_ns=time.time_ns(),
+            )
+        )
+        self._tool_slots[call_id] = len(self._invocations) - 1
+
+    def tool_finished(
+        self, call_id: str, *, result: Any = None, error: str | None = None
+    ) -> None:
+        self.signal()
+        slot = self._tool_slots.pop(call_id, None)
+        if slot is None:
+            return
+        self._invocations[slot] = dataclasses.replace(
+            self._invocations[slot],
+            result=None if error is not None else _render_value(result),
+            error=None if error is None else _truncate(error),
+            ended_ns=time.time_ns(),
+        )
+
+    def trajectory(self) -> str:
+        return render_trajectory(
+            self._invocations,
+            observable_tools=self.tracker.tools_available,
+            omitted=self._omitted,
+        )
+
+    # ── ends ──
+
+    def _finish(self) -> bool:
+        """Marks the run ended. ``False`` when it already was: a run ends once."""
+        if self.ended:
+            return False
+        self.ended = True
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        self.tracker.runs.discard(self)
+        _open_runs.discard(self)
+        return True
+
+    def _track(self, key: str, value: float) -> None:
+        try:
+            self._client.track(key, self._ld_context, self.track_data, value)
+        except Exception:
+            logger.warning("Could not track %s", key, exc_info=True)
+
+    def _track_tokens(self) -> None:
+        total = self.usage.total
+        if not self.usage.reported:
+            return
+        if total.input + total.output > 0:
+            self._track("$ld:ai:tokens:total", total.input + total.output)
+        if total.input > 0:
+            self._track("$ld:ai:tokens:input", total.input)
+        if total.output > 0:
+            self._track("$ld:ai:tokens:output", total.output)
+
+    def _write_root_usage(self) -> None:
+        if self.root is None:
+            return
+        self.root.set_attribute(
+            "gen_ai.response.model", _served_model(self.tracker.resolution) or ""
+        )
+        if self.usage.reported:
+            set_usage_span_attributes(self.root, self.usage.total)
+
+    def succeed(self, output: Any = None, *, judge_output: bool = True) -> None:
+        """Ends the run successfully, tracks it, then runs its judges and shadows in
+        the background. *judge_output* ``False`` means the output is
+        unknown, so judges are skipped."""
+        try:
+            if not self._finish():
+                return
+            self.output = output
+            elapsed_ms = int((time.monotonic() - self._started) * 1000)
+            for span in list(self._children.values()):
+                _end_open(span)
+            self._children.clear()
+            if self.root is not None:
+                if output is not None:
+                    set_output_content_attributes(
+                        self.root,
+                        self.capture,
+                        [text_message("assistant", judge_text(output))],
+                    )
+                self._write_root_usage()
+                self.root.set_status(StatusCode.OK)
+                self.root.end()
+            self._track("$ld:ai:duration:total", elapsed_ms)
+            self._track("$ld:ai:generation:success", 1)
+            self._track_tokens()
+        except Exception:
+            logger.warning("Could not end a code-defined run", exc_info=True)
+            return
+        _spawn(self._after_success(output, judge_output))
+
+    def fail(self, error: BaseException) -> None:
+        """Ends the run as failed, for a framework that reports the failure exactly."""
+        try:
+            if not self._finish():
+                return
+            elapsed_ms = int((time.monotonic() - self._started) * 1000)
+            for span in list(self._children.values()):
+                _fail(span, error)
+            self._children.clear()
+            if self.root is not None:
+                self._write_root_usage()
+                _fail(self.root, error)
+            self._track("$ld:ai:duration:total", elapsed_ms)
+            self._track("$ld:ai:generation:error", 1)
+            self._track_tokens()
+        except Exception:
+            logger.warning("Could not end a code-defined run", exc_info=True)
+
+    def unfinished(self) -> None:
+        """The end-of-run fallback: a run that started and never reported
+        success did not succeed. Ends the root and every open child with ERROR and
+        ``error.type`` ``run_unfinished``, and tracks the error with the duration up
+        to the last framework signal."""
+        try:
+            if not self._finish():
+                return
+            elapsed_ms = int((self._last_signal - self._started) * 1000)
+            for span in [*self._children.values(), self.root]:
+                if span is None:
+                    continue
+                span.set_attribute("error.type", RUN_UNFINISHED)
+                span.set_status(StatusCode.ERROR, RUN_UNFINISHED)
+                span.end()
+            self._children.clear()
+            self._track("$ld:ai:duration:total", elapsed_ms)
+            self._track("$ld:ai:generation:error", 1)
+            self._track_tokens()
+        except Exception:
+            logger.warning("Could not end a code-defined run", exc_info=True)
+
+    # ── after success ──
+
+    async def _after_success(self, output: Any, judge_output: bool) -> None:
+        await asyncio.sleep(_AFTER_RUN_DELAY_S)
+        try:
+            await self._judges(output, judge_output)
+        except Exception:
+            logger.warning("Judges of a code-defined run failed", exc_info=True)
+        try:
+            self._shadows()
+        except Exception:
+            logger.warning("Shadows of a code-defined run failed", exc_info=True)
+
+    async def _judges(self, output: Any, judge_output: bool) -> None:
+        resolution = self.tracker.resolution
+        config = resolution.config or {}
+        judges = (config.get("judgeConfiguration") or {}).get("judges") or []
+        if not judges:
+            return
+        if not judge_output:
+            logger.debug("Judges skipped: the run's output has an unknown shape")
+            return
+        handlers = self.tracker.handlers
+        llm_response = judge_text(output)
+        if resolution.options.skip_judges:
+            # The application runs each task later with its own handlers, so coverage
+            # is checked here only against the handlers it passed now, if any.
+            tasks = await _build_judge_tasks(
+                config=config,
+                user_context=resolution.context,
+                handler=handlers[0] if handlers else _NO_HANDLER,
+                handlers=handlers if resolution.options.handlers else None,
+                llm_response=llm_response,
+                base_track_data=self.track_data,
+                user_input=self.user_input,
+                trajectory=self.trajectory(),
+            )
+            for task in tasks:
+                _hand_over(resolution.options.on_judge_task, task, "on_judge_task")
+            return
+        if not handlers:
+            _log_once(
+                logging.DEBUG,
+                (resolution.config_key, "judges_no_handlers"),
+                "Judges of AI Config %r skipped: pass handlers= to run them",
+                resolution.config_key,
+            )
+            return
+        await run_judges(
+            config=config,
+            user_context=resolution.context,
+            handler=handlers[0],
+            handlers=handlers,
+            user_input=self.user_input,
+            llm_response=llm_response,
+            base_track_data=self.track_data,
+            trajectory=self.trajectory(),
+        )
+
+    def _shadows(self) -> None:
+        resolution = self.tracker.resolution
+        if (
+            resolution.evaluation is None
+            or not resolution.evaluation.shadow_configuration
+        ):
+            return
+        handlers = self.tracker.handlers
+        if not handlers or self.user_input is None:
+            _log_once(
+                logging.DEBUG,
+                (resolution.config_key, "shadows_skipped"),
+                "Shadows of AI Config %r skipped: they need handlers and the run's input",
+                resolution.config_key,
+            )
+            return
+        tasks = _prepare_tasks(
+            config_key=resolution.config_key,
+            evaluation=resolution.evaluation,
+            primary_track_data=dict(self.track_data),
+            handlers=handlers,
+            user_input=self.user_input,
+            context=resolution.context,
+            variables=resolution.options.variables,
+            history=self.history,
+            timeout_s=resolution.options.shadow_timeout_s,
+        )
+        if resolution.options.skip_shadows:
+            for task in tasks:
+                _hand_over(resolution.options.on_shadow_task, task, "on_shadow_task")
+            return
+        _start_shadows(tasks, handlers)
+
+
+async def _no_handler(*args: Any) -> dict[str, Any]:  # pragma: no cover - never called
+    raise RuntimeError("no handler")
+
+
+#: The parent-handler placeholder for deferred judge tasks built with no handlers.
+_NO_HANDLER = ProviderHandler(fn=_no_handler, provides_for=("", "messages"))
+
+
+def _hand_over(callback: Callable[[Any], Any] | None, task: Any, name: str) -> None:
+    """Passes a deferred task to the application's callback. A callback that raises is
+    logged, and the run is unaffected."""
+    if callback is None:
+        return
+    try:
+        result = callback(task)
+        if inspect.iscoroutine(result):
+            _spawn(result)
+    except Exception:
+        logger.warning("%s raised; the task was dropped", name, exc_info=True)
+
+
+def _end_open(span: Any) -> None:
+    try:
+        if span is not None and span.is_recording():
+            span.end()
+    except Exception:
+        pass
+
+
+def _fail(span: Any, error: BaseException) -> None:
+    if span is None:
+        return
+    span.record_exception(error)
+    span.set_status(StatusCode.ERROR, str(error))
+    span.end()
+
+
+# ─── The core prompt form ────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class ResolvedPrompt:
+    """What :func:`resolve_prompt` decided for one request.
+
+    ``prompt`` has the shape of the prompt passed in. ``source`` is ``linked`` (the
+    code's own content, tracked under the linked variation), ``variation`` (another
+    variation's prompt, model and parameters) or ``fallback`` (the code's own values,
+    untracked). Run the provider call through :meth:`track`."""
+
+    prompt: str | list[dict[str, Any]]
+    model: str | None
+    provider: str | None
+    parameters: dict[str, Any]
+    source: ResolvedSource
+    variation_key: str | None = None
+    _tracker: Any = field(default=None, init=False, repr=False, compare=False)
+
+    async def track(self, call: Callable[[], Any], *, input: str | None = None) -> Any:
+        """Runs *call*, the application's own provider call, and tracks it as one run.
+
+        *call* takes no arguments and returns the provider's response, or an awaitable
+        of it. The response is returned unchanged, and an error *call* raises is raised
+        unchanged. Usage and output text are read from the OpenAI Chat Completions and
+        Responses, Anthropic Messages, Bedrock Converse and LangChain ``AIMessage``
+        shapes. Pass *input*, the user's input, for judges and shadows to read. On a
+        ``fallback`` result, *call* runs and nothing is recorded."""
+        tracker: _Tracker | None = self._tracker
+        run = tracker.start_run() if tracker is not None else None
+        chat = _start_chat_span(run, self) if run is not None else None
+        if run is not None:
+            run.set_input(input, system_prompt=_system_text(self.prompt))
+        try:
+            response = call()
+            if inspect.isawaitable(response):
+                response = await response
+        except Exception as err:
+            if run is not None:
+                if chat is not None:
+                    run.close_child("chat")
+                    _fail(chat, err)
+                run.fail(err)
+            raise
+        if run is not None:
+            _finish_prompt_run(run, chat, self, response)
+        return response
+
+
+def _system_text(prompt: Any) -> str | None:
+    if isinstance(prompt, str):
+        return prompt or None
+    if isinstance(prompt, list):
+        parts = [
+            str(_get(m, "content") or "") for m in prompt if _get(m, "role") == "system"
+        ]
+        return "\n".join(parts) or None
+    return None
+
+
+def _span_provider(provider: str | None) -> str:
+    name = (provider or "").lower()
+    return "aws.bedrock" if name == "bedrock" else name
+
+
+def _start_chat_span(run: _Run, resolved: ResolvedPrompt) -> Any:
+    try:
+        if not _HAS_OTEL:
+            return None
+        model = resolved.model or ""
+        span = trace.get_tracer(TRACER_NAME).start_span(
+            f"chat {model}", context=run.parent
+        )
+        span.set_attribute("gen_ai.operation.name", "chat")
+        set_model_identity_attributes(span, _span_provider(resolved.provider), model)
+        if run.capture and isinstance(resolved.prompt, list):
+            set_input_content_attributes(
+                span,
+                True,
+                messages=[
+                    text_message(str(_get(m, "role")), str(_get(m, "content") or ""))
+                    for m in resolved.prompt
+                ],
+            )
+        run.open_child("chat", span)
+        return span
+    except Exception:
+        logger.warning("Could not open the chat span", exc_info=True)
+        return None
+
+
+def _finish_prompt_run(
+    run: _Run, chat: Any, resolved: ResolvedPrompt, response: Any
+) -> None:
+    try:
+        usage = _response_usage(response)
+        text = _response_text(response)
+        run.add_usage(usage)
+        if chat is not None:
+            run.close_child("chat")
+            chat.set_attribute(
+                "gen_ai.response.model",
+                str(_get(response, "model") or resolved.model or ""),
+            )
+            set_usage_span_attributes(chat, usage or SpanUsage())
+            if text is not None:
+                set_output_content_attributes(
+                    chat, run.capture, [text_message("assistant", text)]
+                )
+            chat.set_status(StatusCode.OK)
+            chat.end()
+        run.succeed(text, judge_output=text is not None)
+    except Exception:
+        logger.warning("Could not track the provider call", exc_info=True)
+        run.unfinished()
+
+
+def _response_usage(response: Any) -> SpanUsage | None:
+    """Usage from a known response shape, cache-folded, or ``None``."""
+    usage_metadata = _get(response, "usage_metadata")
+    if usage_metadata:
+        # LangChain AIMessage: input already includes cache reads.
+        return SpanUsage(
+            input=number_or_zero(_get(usage_metadata, "input_tokens")),
+            output=number_or_zero(_get(usage_metadata, "output_tokens")),
+        )
+    usage = _get(response, "usage")
+    if usage is None:
+        return None
+    if _get(usage, "prompt_tokens") is not None:
+        # OpenAI Chat Completions: prompt_tokens includes cached tokens.
+        return SpanUsage(
+            input=number_or_zero(_get(usage, "prompt_tokens")),
+            output=number_or_zero(_get(usage, "completion_tokens")),
+        )
+    if _get(usage, "inputTokens") is not None:
+        # Bedrock Converse reports cache beside the input count.
+        read = number_or_zero(_get(usage, "cacheReadInputTokens"))
+        write = number_or_zero(_get(usage, "cacheWriteInputTokens"))
+        return SpanUsage(
+            input=number_or_zero(_get(usage, "inputTokens")) + read + write,
+            output=number_or_zero(_get(usage, "outputTokens")),
+            cache_read=read,
+            cache_creation=write,
+        )
+    if _get(usage, "input_tokens") is not None:
+        if _get(response, "output") is not None and _get(response, "content") is None:
+            # OpenAI Responses: input_tokens includes cached tokens.
+            return SpanUsage(
+                input=number_or_zero(_get(usage, "input_tokens")),
+                output=number_or_zero(_get(usage, "output_tokens")),
+            )
+        # Anthropic Messages reports cache beside the input count.
+        bag = usage if isinstance(usage, Mapping) else _object_fields(usage)
+        return add_cached_tokens_to_input(dict(bag))
+    return None
+
+
+def _object_fields(obj: Any) -> dict[str, Any]:
+    return {
+        key: getattr(obj, key, None)
+        for key in (
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        )
+    }
+
+
+def _response_text(response: Any) -> str | None:
+    """The output text of a known response shape, or ``None`` for an unknown one."""
+    if isinstance(response, str):
+        return response
+    choices = _get(response, "choices")
+    if isinstance(choices, list) and choices:
+        content = _get(_get(choices[0], "message"), "content")
+        return content if isinstance(content, str) else ""
+    if _get(response, "usage_metadata") is not None or (
+        type(response).__name__ == "AIMessage"
+    ):
+        from .content import lang_chain_content_text
+
+        return lang_chain_content_text(_get(response, "content"))
+    output_text = _get(response, "output_text")
+    if isinstance(output_text, str):
+        return output_text
+    converse = _get(_get(response, "output"), "message")
+    if converse is not None:
+        return _text_blocks(_get(converse, "content"))
+    content = _get(response, "content")
+    if isinstance(content, list):
+        return _text_blocks(content)
+    output = _get(response, "output")
+    if isinstance(output, list):
+        texts = [
+            _text_blocks(_get(item, "content"))
+            for item in output
+            if _get(item, "type") == "message"
+        ]
+        return "".join(texts)
+    return None
+
+
+def _text_blocks(blocks: Any) -> str:
+    if not isinstance(blocks, list):
+        return ""
+    parts = []
+    for block in blocks:
+        text = _get(block, "text")
+        if isinstance(text, str) and _get(block, "type") in (
+            None,
+            "text",
+            "output_text",
+        ):
+            parts.append(text)
+    return "".join(parts)
+
+
+def _tracker_for(
+    resolution: _Resolution,
+    *,
+    tracer_name: str,
+    provider: str,
+    legacy_system: str | None = None,
+    own_handler: ProviderHandler | None = None,
+    tools_available: Sequence[str] = (),
+    system_prompt: str | None = None,
+) -> _Tracker:
+    """The tracking for a tracked row, for a package's object form."""
+    return _Tracker(
+        resolution,
+        tracer_name=tracer_name,
+        provider=provider,
+        legacy_system=legacy_system,
+        own_handler=own_handler,
+        tools_available=tools_available,
+        system_prompt=system_prompt,
+    )
+
+
+async def resolve_prompt(
+    prompt: str | list[dict[str, Any]],
+    *,
+    key: str,
+    context: LDContext,
+    linked_variation: str,
+    model: str | None = None,
+    provider: str | None = None,
+    parameters: Mapping[str, Any] | None = None,
+    variables: Mapping[str, Any] | None = None,
+    handlers: Sequence[ProviderHandler] | None = None,
+    skip_judges: bool = False,
+    on_judge_task: Callable[[JudgeTask], Any] | None = None,
+    skip_shadows: bool = False,
+    on_shadow_task: Callable[[ShadowTask], Any] | None = None,
+    shadow_timeout_s: float = 30.0,
+    capture_content: bool | None = None,
+    run_timeout_s: float = 600.0,
+) -> ResolvedPrompt:
+    """Resolves a prompt the application keeps in code against AI Config *key*.
+
+    The code's *prompt* (a string or a message list), *model*, *provider* and
+    *parameters* are the default, and LaunchDarkly decides per request:
+
+    * When the linked variation is served (its key equals *linked_variation*), the
+      code's values are returned unchanged, tracked under that variation.
+    * When another variation is served, its prompt (rendered with *variables* and
+      ``ldContext``), model, provider and parameters are returned, tracked under it.
+      Its parameters are merged key by key over the code's.
+    * When the config is off, missing, unreachable or invalid, the code's values are
+      returned with ``source="fallback"`` and nothing is tracked.
+
+    Run the provider call through ``await resolved.track(call, input=...)``. The
+    variation's judges then run in the background, through *handlers*; with
+    ``skip_judges=True`` each ``JudgeTask`` goes to *on_judge_task* instead. Sampled
+    shadows run after them through *handlers* when ``track`` was given ``input``;
+    with ``skip_shadows=True`` each ``ShadowTask`` goes to *on_shadow_task*.
+
+    Never raises for a LaunchDarkly condition. Raises ``ValueError`` only for an
+    empty *linked_variation*, a skip flag without its callback, or a bad timeout.
+    """
+    report_usage("client.resolvePrompt")
+    options = _options(
+        linked_variation=linked_variation,
+        variables=variables,
+        handlers=handlers,
+        skip_judges=skip_judges,
+        on_judge_task=on_judge_task,
+        skip_shadows=skip_shadows,
+        on_shadow_task=on_shadow_task,
+        shadow_timeout_s=shadow_timeout_s,
+        capture_content=capture_content,
+        run_timeout_s=run_timeout_s,
+    )
+    code_parameters = dict(parameters or {})
+    fallback = ResolvedPrompt(
+        prompt=prompt,
+        model=model,
+        provider=provider,
+        parameters=code_parameters,
+        source="fallback",
+    )
+    resolution = await _resolve(key, context, linked_variation, options)
+    if not resolution.tracked:
+        return fallback
+    try:
+        resolution = _check_drift(resolution, prompt, model)
+        if resolution.source == "linked":
+            result = ResolvedPrompt(
+                prompt=prompt,
+                model=model,
+                provider=provider,
+                parameters=code_parameters,
+                source="linked",
+                variation_key=resolution.variation_key,
+            )
+        else:
+            served: str | list[dict[str, Any]] = (
+                _served_instructions(resolution) or ""
+                if isinstance(prompt, str)
+                else _served_messages(resolution)
+            )
+            result = ResolvedPrompt(
+                prompt=served,
+                model=_served_model(resolution) or model,
+                provider=_served_provider(resolution) or provider,
+                parameters={
+                    **code_parameters,
+                    **model_parameters(resolution.config or {}),
+                },
+                source="variation",
+                variation_key=resolution.variation_key,
+            )
+        tracker = _tracker_for(
+            resolution,
+            tracer_name=TRACER_NAME,
+            provider=_span_provider(result.provider),
+        )
+        object.__setattr__(result, "_tracker", tracker)
+        return result
+    except Exception as err:
+        _sdk_failed(resolution, err)
+        return fallback

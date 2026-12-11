@@ -25,6 +25,7 @@ No other `launchdarkly-ai-*` package may define or duplicate these. They import 
 | `src/launchdarkly_ai_server/sdk_info.py` | `$ld:ai:sdk:info` package registry and flush |
 | `src/launchdarkly_ai_server/lifecycle.py` | `init_client`, `get_client`, `shutdown`, `extract_variation` |
 | `src/launchdarkly_ai_server/client.py` | `config()`, `ConfigInstance` |
+| `src/launchdarkly_ai_server/code_defined.py` | `resolve_prompt`, `ResolvedPrompt`, `ResolvedSource`, and the private core every `resolve_*` form shares: `_resolve` (one `variation_detail` evaluation, the fallback rows), `_Tracker` / `_Run` (events, root span, end-of-run fallback, judges then shadows), `_log_once` |
 | `src/launchdarkly_ai_server/tracking.py` | `execute_and_track`, `execute_and_stream`, `wrap_tool_handlers`, `parse_usage` |
 | `src/launchdarkly_ai_server/graph.py` | `graph()`, `resolve_graph()`, `GraphInstance` |
 | `src/launchdarkly_ai_server/types.py` | All shared Python types — `AiConfigRep`, `ProviderHandler`, `LDContext`, `NativeTool`, etc. |
@@ -78,6 +79,9 @@ from launchdarkly_ai_server import execute_and_track, execute_and_stream, wrap_t
 
 # Entry points
 from launchdarkly_ai_server import config, graph, resolve_graph
+
+# Code-defined prompts
+from launchdarkly_ai_server import resolve_prompt, ResolvedPrompt, ResolvedSource
 
 # Evaluations from Code
 from launchdarkly_ai_server import (
@@ -178,6 +182,15 @@ Evaluations from Code is core. Its public names are exported from the package ro
 `init_evaluations()` takes `project_key`; `run()` does not. Dataset lookup/row pagination, evaluation creation, and run creation are private helpers; `run()` and `tools.get()` are the public surface. `tools` is a `list[EvalTool]`. `await evals.tools.get(key, implementation=...)` issues `GET projects/<p>/ai-tools/<key>`, pins the returned version, and builds a library tool through `EvalTool._library`. `get` is a coroutine that reads in a worker thread. `EvalTool` is frozen with `schema` required, so a constructed tool is always inline. `_validate_tools` also rejects a library tool that has no `project_key` or one from another project. `run()` issues no tool request at all: a library tool was already read by `tools.get()`. Library tools are sent as `{key, version, source: "library"}` and inline tools as `{key, schema, description, source: "inline"}`. `_validate_tools` runs in `run()` before any I/O, so a bad list — a non-`EvalTool` entry, a blank or uppercase key, a non-object or non-serializable `schema` (`allow_nan=False`), a non-callable implementation, a repeated key (compared without case), or a `NativeTool` on an inline tool — fails with zero requests recorded. `_validate_tool_key` is shared by `tools.get()` and `_validate_tools`, so the key rules are identical on both paths. Handler config synthesis is unforked: `config["tools"][tool.key] = {"description", "parameters"}` is fed from whichever kind the tool is, so handlers cannot tell them apart, and `_tool_handlers` maps each tool to its executable. Each call creates a new evaluation with `POST` and a run with `source="api"`, so its key must be unique. `run()` takes `handler` or `handlers`, never both, and every handler must declare `provides_for`. The generation config and each judge select a handler with `utils.select_handler`, the `config()` rule, with no mode fallback. The prompt must match the handler mode (`prompt_mode_error`), and judges get no tools. With `ai_config`, `_read_ai_config` reads the AI Config mode, the variation, and the model config in that order, and runs each check right after the read that supplies its input. The harness directly invokes the selected handler once per row and never retries it — event delivery is never a reason to rerun a handler because that would repeat tool side effects; retries apply only to management API requests. A 429 is replayed for any method, but 5xx responses and transport failures are replayed only for `GET`/`HEAD` and the writes marked `idempotent=True`: the dataset-row upload and run cancel `POST`s and the evaluation reconcile `PATCH`. An evaluation or run create `POST` that the server may already have applied is never duplicated. Management API calls run in a worker thread (`asyncio.to_thread`) because the client is synchronous; the caller's event loop stays free. Generation events go through the already-initialized SDK client when the application has one — `init_client` is idempotent, so an existing singleton wins and the evaluations SDK key is ignored with a warning. Dataset-owned `input`, `expected_output`, `metadata`, and `variables` are deliberately excluded from the event payload. The harness flushes events, polls the run summary endpoint until row accounting is complete (`total_rows > 0`, `pending_rows == 0`, and `passed + failed + error == total_rows`), and raises a timeout once `poll_timeout_seconds` elapses if the backend never reaches one. `RunSummary` includes row counts only, and `EvalRunResult.passed` is true only when error and pending row counts are both zero.
 
 ---
+
+## Code-defined prompts and agents
+
+`resolve_prompt` and the framework packages' `resolve_*` forms run on `code_defined.py`.
+
+- **One evaluation.** `_resolve` calls `_fetch_variation(with_reason=True)` once and builds the shadows module's `_Evaluation` from it, so shadow selection reads the same evaluation. It classifies the result: `linked` (served key equals `linked_variation`, case-sensitive), `variation`, or a fallback condition. `_cannot_run` and `_sdk_failed` demote a tracked row the package could not apply.
+- **A run** is one entry into the returned value. `_Tracker.start_run()` mints the `runId`, opens the `invoke_agent` root under the current span, and starts the `run_timeout_s` timer. Packages open their own `chat` and `execute_tool` spans with their `spans.py` helpers, parented to `run.parent`, and file them with `open_child` / `close_child` so the fallback can end them. `succeed`, `fail` and `unfinished` each end the run once.
+- **After success**, `_after_success` waits `_AFTER_RUN_DELAY_S` (no hook reports the framework's runner returning), runs the judges through `run_judges` or hands `JudgeTask`s to `on_judge_task`, then prepares shadows with the shadows module's `_prepare_tasks` and starts them or hands them to `on_shadow_task`.
+- **`shutdown()`** ends every open run as unfinished, cancels background scheduling and clears the log-once set, through a registered shutdown hook.
 
 ## Conversation grouping
 
