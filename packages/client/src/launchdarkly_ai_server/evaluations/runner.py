@@ -577,6 +577,25 @@ class EvaluationsRunner:
             )
         return rows
 
+    def _fetch_offline_evaluation(
+        self, project_key: str, key: str
+    ) -> Mapping[str, Any] | None:
+        """Read the offline evaluation by key, or ``None`` when it does not exist.
+
+        Used to resolve a ``config_key``/inferred run's variation before the
+        AI Config reads. Read-only: this SDK still creates evaluations on the
+        legacy evaluations resource.
+        """
+        path = f"projects/{_segment(project_key)}/offline-evaluations/{_segment(key)}"
+        try:
+            return require_mapping(
+                self._api.get(path), description="offline evaluation"
+            )
+        except LDApiError as error:
+            if error.status == 404:
+                return None
+            raise
+
     def _create_evaluation(
         self,
         project_key: str,
@@ -584,12 +603,15 @@ class EvaluationsRunner:
         generation: GenerationConfig,
         tools: Sequence[EvalTool],
         criteria: list[Criterion] | None = None,
+        config_link: tuple[str, str] | None = None,
     ) -> EvaluationRef:
         body: dict[str, Any] = {
             "name": key,
             "generationProvider": generation["provider"],
             "generationModel": generation["model"],
         }
+        if config_link is not None:
+            body["configKey"], body["variationKey"] = config_link
         if "parameters" in generation:
             body["parameters"] = generation["parameters"]
         if "instructions" in generation:

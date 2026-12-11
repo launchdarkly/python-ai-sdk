@@ -4069,7 +4069,36 @@ async def test_unknown_variation_fails_before_any_records_are_created() -> None:
 @pytest.mark.parametrize(
     ("source", "message"),
     [
-        ({}, "Pass generation"),
+        (
+            {
+                "ai_config": AIConfig(key="support-agent", variation="control"),
+                "config_key": "support-agent",
+            },
+            "Pass only one of ai_config and config_key",
+        ),
+        ({"config_key": " "}, "config_key must not be blank"),
+        (
+            {"config_key": "support-agent", "variation_key": ""},
+            "variation_key must not be blank",
+        ),
+        (
+            {
+                "ai_config": AIConfig(key="support-agent", variation="control"),
+                "variation_key": "control",
+            },
+            "variation_key cannot be set with ai_config",
+        ),
+        (
+            {
+                "generation": {
+                    "provider": "OpenAI",
+                    "model": "gpt-4o",
+                    "mode": "completion",
+                },
+                "variation_key": "control",
+            },
+            "variation_key requires config_key",
+        ),
         (
             {"ai_config": AIConfig(key=" ", variation="control")},
             "ai_config.key must not be blank",
@@ -5856,3 +5885,369 @@ async def test_run_does_not_raise_when_the_verdict_read_fails(
     assert any(
         "Could not read the verdict" in record.getMessage() for record in caplog.records
     )
+
+
+# ---------------------------------------------------------------------------
+# config_key source, evaluation-record inference, and config link stamping
+# ---------------------------------------------------------------------------
+
+
+def evaluation_record(**fields: Any) -> HttpResponse:
+    """A GET offline-evaluations/<key> response carrying a config link."""
+    return response(
+        200, {"id": "evaluation-id", "key": "eval-key", "version": 3, **fields}
+    )
+
+
+def generation_run_responses() -> list[HttpResponse]:
+    """Every response a plain generation-source run needs, in order."""
+    return [
+        response(200, {"id": "dataset-id", "name": "golden"}),
+        response(
+            200,
+            dataset_page([{"rowIndex": 0, "input": "hello", "variables": {}}], total=1),
+        ),
+        response(201, {"id": "evaluation-id", "name": "eval-key"}),
+        response(
+            201,
+            {"id": "run-id", "evaluationId": "evaluation-id", "state": "PENDING"},
+        ),
+        response(
+            200,
+            {
+                "statusCounts": {
+                    "total": 1,
+                    "passed": 1,
+                    "failed": 0,
+                    "error": 0,
+                    "pending": 0,
+                }
+            },
+        ),
+    ]
+
+
+async def run_config_key(
+    transport: SequencedTransport,
+    **overrides: Any,
+) -> Any:
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+    return await evals.run(
+        key="eval-key",
+        dataset="golden",
+        handler=tagged(_echo, ("OpenAI", "agent")),
+        config_key="support-agent",
+        **overrides,
+    )
+
+
+@pytest.mark.asyncio
+async def test_config_key_resolves_the_variation_from_the_linked_evaluation() -> None:
+    transport = SequencedTransport(
+        [
+            evaluation_record(configKey="support-agent", variationKey="control"),
+            *fetched_run_responses(config_variation_page()),
+        ]
+    )
+
+    result = await run_config_key(transport)
+
+    assert result.passed is True
+    assert transport.requests[0]["url"].endswith(
+        "/projects/proj/offline-evaluations/eval-key"
+    )
+    assert transport.requests[1]["url"].endswith(
+        "/projects/proj/ai-configs/support-agent"
+    )
+    assert transport.requests[2]["url"].endswith(
+        "/projects/proj/ai-configs/support-agent/variations/control"
+    )
+    body = evaluation_post(transport)
+    assert body["configKey"] == "support-agent"
+    assert body["variationKey"] == "control"
+    assert "variationVersion" not in body
+
+
+@pytest.mark.asyncio
+async def test_config_key_with_an_explicit_variation_mints_a_linked_evaluation() -> (
+    None
+):
+    transport = SequencedTransport(
+        [
+            response(404),
+            *fetched_run_responses(config_variation_page()),
+        ]
+    )
+
+    result = await run_config_key(transport, variation_key="control")
+
+    assert result.passed is True
+    assert transport.requests[0]["url"].endswith(
+        "/projects/proj/offline-evaluations/eval-key"
+    )
+    body = evaluation_post(transport)
+    assert body["configKey"] == "support-agent"
+    assert body["variationKey"] == "control"
+    assert "variationVersion" not in body
+
+
+@pytest.mark.asyncio
+async def test_config_key_without_a_variation_fails_when_the_evaluation_is_missing() -> (
+    None
+):
+    transport = SequencedTransport([response(404)])
+
+    with pytest.raises(EvaluationsError, match="variation_key"):
+        await run_config_key(transport)
+
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_config_key_fails_when_the_evaluation_is_linked_to_another_config() -> (
+    None
+):
+    transport = SequencedTransport(
+        [evaluation_record(configKey="other", variationKey="v9")]
+    )
+
+    with pytest.raises(EvaluationsError, match="variation_key"):
+        await run_config_key(transport)
+
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_config_key_fails_when_the_link_has_no_variation() -> None:
+    transport = SequencedTransport([evaluation_record(configKey="support-agent")])
+
+    with pytest.raises(EvaluationsError, match="variation_key"):
+        await run_config_key(transport)
+
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_explicit_variation_wins_over_the_link_with_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    transport = SequencedTransport(
+        [
+            evaluation_record(configKey="support-agent", variationKey="other-var"),
+            *fetched_run_responses(config_variation_page()),
+        ]
+    )
+
+    with caplog.at_level("WARNING", logger="launchdarkly_ai_server.evaluations"):
+        await run_config_key(transport, variation_key="control")
+
+    assert any(
+        "other-var" in record.getMessage() and "control" in record.getMessage()
+        for record in caplog.records
+    )
+    assert evaluation_post(transport)["variationKey"] == "control"
+
+
+@pytest.mark.asyncio
+async def test_a_config_key_that_differs_from_the_link_warns_and_wins(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    transport = SequencedTransport(
+        [
+            evaluation_record(configKey="other", variationKey="v9"),
+            *fetched_run_responses(config_variation_page()),
+        ]
+    )
+
+    with caplog.at_level("WARNING", logger="launchdarkly_ai_server.evaluations"):
+        await run_config_key(transport, variation_key="control")
+
+    assert any(
+        "other" in record.getMessage() and "support-agent" in record.getMessage()
+        for record in caplog.records
+    )
+    assert evaluation_post(transport)["configKey"] == "support-agent"
+
+
+async def test_generation_mode_cannot_be_set_with_config_key() -> None:
+    evals = init_evaluations(
+        project_key="proj",
+        api_key="token",
+        sdk_key="sdk-key",
+        transport=failing_transport,
+    )
+
+    with pytest.raises(EvaluationsError, match="mode"):
+        await evals.run(
+            key="eval-key",
+            dataset="golden",
+            handler=tagged(_echo, ("OpenAI", "agent")),
+            config_key="support-agent",
+            generation={"mode": "agent"},  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_non_404_evaluation_read_fails_the_run() -> None:
+    transport = SequencedTransport([response(403, {"message": "denied"})])
+
+    with pytest.raises(EvaluationsError):
+        await run_config_key(transport)
+
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_config_is_inferred_from_the_evaluation_record() -> None:
+    transport = SequencedTransport(
+        [
+            evaluation_record(configKey="support-agent", variationKey="control"),
+            *fetched_run_responses(config_variation_page()),
+        ]
+    )
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    result = await evals.run(
+        key="eval-key",
+        dataset="golden",
+        handler=tagged(_echo, ("OpenAI", "agent")),
+    )
+
+    assert result.passed is True
+    assert transport.requests[0]["url"].endswith(
+        "/projects/proj/offline-evaluations/eval-key"
+    )
+    assert transport.requests[1]["url"].endswith(
+        "/projects/proj/ai-configs/support-agent"
+    )
+    body = evaluation_post(transport)
+    assert body["configKey"] == "support-agent"
+    assert body["variationKey"] == "control"
+
+
+@pytest.mark.asyncio
+async def test_inference_pins_the_variation_with_variation_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    transport = SequencedTransport(
+        [
+            evaluation_record(configKey="support-agent", variationKey="other-var"),
+            *fetched_run_responses(config_variation_page()),
+        ]
+    )
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    with caplog.at_level("WARNING", logger="launchdarkly_ai_server.evaluations"):
+        await evals.run(
+            key="eval-key",
+            dataset="golden",
+            handler=tagged(_echo, ("OpenAI", "agent")),
+            variation_key="control",
+        )
+
+    assert any(
+        "other-var" in record.getMessage() and "control" in record.getMessage()
+        for record in caplog.records
+    )
+    assert evaluation_post(transport)["variationKey"] == "control"
+
+
+@pytest.mark.asyncio
+async def test_inference_fails_when_the_evaluation_is_missing() -> None:
+    transport = SequencedTransport([response(404)])
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    with pytest.raises(EvaluationsError, match="config_key"):
+        await evals.run(
+            key="eval-key",
+            dataset="golden",
+            handler=tagged(_echo, ("OpenAI", "agent")),
+        )
+
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_inference_fails_when_the_evaluation_is_not_linked() -> None:
+    transport = SequencedTransport([evaluation_record()])
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    with pytest.raises(EvaluationsError, match="config_key"):
+        await evals.run(
+            key="eval-key",
+            dataset="golden",
+            handler=tagged(_echo, ("OpenAI", "agent")),
+        )
+
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_inference_fails_when_the_link_has_no_variation() -> None:
+    transport = SequencedTransport([evaluation_record(configKey="support-agent")])
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    with pytest.raises(EvaluationsError, match="variation_key"):
+        await evals.run(
+            key="eval-key",
+            dataset="golden",
+            handler=tagged(_echo, ("OpenAI", "agent")),
+        )
+
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_ai_config_run_stamps_the_config_link() -> None:
+    transport = SequencedTransport(fetched_run_responses(config_variation_page()))
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    await evals.run(
+        key="eval-key",
+        dataset="golden",
+        handler=tagged(_echo, ("OpenAI", "agent")),
+        ai_config=AIConfig(key="support-agent", variation="control"),
+    )
+
+    body = evaluation_post(transport)
+    assert body["configKey"] == "support-agent"
+    assert body["variationKey"] == "control"
+    assert "variationVersion" not in body
+
+
+@pytest.mark.asyncio
+async def test_a_generation_only_run_omits_the_config_link() -> None:
+    transport = SequencedTransport(generation_run_responses())
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    await evals.run(
+        key="eval-key",
+        dataset="golden",
+        handler=tagged(_echo),
+        generation={
+            "provider": "OpenAI",
+            "model": "gpt-4o",
+            "mode": "completion",
+            "messages": [{"role": "user", "content": "{{input}}"}],
+        },
+    )
+
+    body = evaluation_post(transport)
+    assert "configKey" not in body
+    assert "variationKey" not in body

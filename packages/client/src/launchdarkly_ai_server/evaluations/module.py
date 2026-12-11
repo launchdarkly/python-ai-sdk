@@ -270,6 +270,8 @@ class EvaluationsModule:
         handler: EvalHandler | None = None,
         handlers: Sequence[EvalHandler] | None = None,
         ai_config: None = None,
+        config_key: None = None,
+        variation_key: None = None,
         tools: Sequence[EvalTool] | None = None,
         criteria: list[Criterion] | None = None,
         concurrency: int = 10,
@@ -287,6 +289,46 @@ class EvaluationsModule:
         generation: GenerationOverrides | None = None,
         handler: EvalHandler | None = None,
         handlers: Sequence[EvalHandler] | None = None,
+        config_key: None = None,
+        variation_key: None = None,
+        tools: Sequence[EvalTool] | None = None,
+        criteria: list[Criterion] | None = None,
+        concurrency: int = 10,
+        poll_interval_seconds: float | None = None,
+        poll_timeout_seconds: float | None = None,
+    ) -> EvalRunResult: ...
+
+    @overload
+    async def run(
+        self,
+        *,
+        key: str,
+        dataset: str | Sequence[InlineDatasetRow],
+        config_key: str,
+        variation_key: str | None = None,
+        generation: GenerationOverrides | None = None,
+        handler: EvalHandler | None = None,
+        handlers: Sequence[EvalHandler] | None = None,
+        ai_config: None = None,
+        tools: Sequence[EvalTool] | None = None,
+        criteria: list[Criterion] | None = None,
+        concurrency: int = 10,
+        poll_interval_seconds: float | None = None,
+        poll_timeout_seconds: float | None = None,
+    ) -> EvalRunResult: ...
+
+    @overload
+    async def run(
+        self,
+        *,
+        key: str,
+        dataset: str | Sequence[InlineDatasetRow],
+        variation_key: str | None = None,
+        generation: None = None,
+        handler: EvalHandler | None = None,
+        handlers: Sequence[EvalHandler] | None = None,
+        ai_config: None = None,
+        config_key: None = None,
         tools: Sequence[EvalTool] | None = None,
         criteria: list[Criterion] | None = None,
         concurrency: int = 10,
@@ -303,6 +345,8 @@ class EvaluationsModule:
         handlers: Sequence[EvalHandler] | None = None,
         generation: GenerationConfig | GenerationOverrides | None = None,
         ai_config: AIConfig | None = None,
+        config_key: str | None = None,
+        variation_key: str | None = None,
         tools: Sequence[EvalTool] | None = None,
         criteria: list[Criterion] | None = None,
         concurrency: int = 10,
@@ -353,7 +397,13 @@ class EvaluationsModule:
 
         ``generation`` must set ``provider``, ``model`` and ``mode``
         (``"completion"`` or ``"agent"``). Pass ``ai_config`` instead to start
-        from an existing AI Config variation. The AI Config supplies the mode.
+        from an existing AI Config variation, or ``config_key`` to name only
+        the AI Config: the variation is ``variation_key`` when given, else the
+        variation the offline evaluation ``key`` is linked to in
+        LaunchDarkly. Passing none of ``generation``, ``ai_config`` and
+        ``config_key`` infers the config from that link. Every run that
+        evaluates an AI Config stamps ``configKey`` and ``variationKey`` onto
+        the evaluation record. The AI Config supplies the mode.
         The variation's model, provider, parameters, prompt and output format
         become the defaults, and ``generation`` can override them field by
         field (``parameters`` merge key by key), except ``mode``. When
@@ -374,12 +424,32 @@ class EvaluationsModule:
         )
         pool = self._validate_handlers(handler, handlers)
         inline_rows = self._validate_dataset_source(dataset)
-        self._validate_config_source(generation=generation, ai_config=ai_config)
+        self._validate_config_source(
+            generation=generation,
+            ai_config=ai_config,
+            config_key=config_key,
+            variation_key=variation_key,
+        )
         run_tools = list(tools or [])
         validate_tools(run_tools, self._project_key)
         run_tool_handlers = tool_handlers(run_tools)
         pinned_tool_versions: dict[str, int] = {}
         config_label = ""
+        config_link: tuple[str, str] | None = None
+        inline_source = (
+            ai_config is None and config_key is None and generation is not None
+        )
+        if not inline_source and ai_config is None:
+            # config_key, or inference: the evaluation record supplies the
+            # link, and it is read before the AI Config reads.
+            record = await asyncio.to_thread(
+                self._runner._fetch_offline_evaluation, self._project_key, key
+            )
+            ai_config = self._resolve_config_link(
+                key, config_key, variation_key, record
+            )
+        if ai_config is not None:
+            config_link = (ai_config.key, ai_config.variation)
         if ai_config is None:
             run_generation = self._validate_generation(
                 cast(dict[str, Any], dict(generation or {}))
@@ -466,6 +536,7 @@ class EvaluationsModule:
             run_generation,
             run_tools,
             run_criteria,
+            config_link,
         )
         evaluation_run = await asyncio.to_thread(
             self._runner._create_evaluation_run,
@@ -917,13 +988,46 @@ class EvaluationsModule:
         *,
         generation: GenerationConfig | GenerationOverrides | None,
         ai_config: AIConfig | None,
+        config_key: str | None,
+        variation_key: str | None,
     ) -> None:
-        """Require a generation source before any request is made."""
+        """Validate the generation source before any request is made.
+
+        Passing none of ``generation``, ``ai_config`` and ``config_key`` is
+        valid: the config is inferred from the offline evaluation record.
+        """
+        if ai_config is not None and config_key is not None:
+            raise EvaluationsError("Pass only one of ai_config and config_key")
+        for name, value in (
+            ("config_key", config_key),
+            ("variation_key", variation_key),
+        ):
+            if value is not None and not value.strip():
+                raise EvaluationsError(f"{name} must not be blank")
+        if variation_key is not None and ai_config is not None:
+            raise EvaluationsError(
+                "variation_key cannot be set with ai_config: ai_config already "
+                "pins a variation"
+            )
+        if (
+            variation_key is not None
+            and ai_config is None
+            and config_key is None
+            and generation is not None
+        ):
+            raise EvaluationsError(
+                "variation_key requires config_key, or an offline evaluation "
+                "linked to an AI Config; it cannot be set with generation"
+            )
         if ai_config is None:
-            if generation is None:
+            if (
+                config_key is not None
+                and generation is not None
+                and "mode" in generation
+            ):
                 raise EvaluationsError(
-                    "Pass generation, or ai_config to evaluate an existing AI "
-                    "Config variation"
+                    "generation.mode cannot be set with config_key: the AI "
+                    "Config supplies the mode"
                 )
             return
         if generation is not None and "mode" in generation:
@@ -937,6 +1041,70 @@ class EvaluationsModule:
         ):
             if not value.strip():
                 raise EvaluationsError(f"{name} must not be blank")
+
+    @staticmethod
+    def _resolve_config_link(
+        key: str,
+        config_key: str | None,
+        variation_key: str | None,
+        record: Mapping[str, Any] | None,
+    ) -> AIConfig:
+        """Resolve the AI Config a ``config_key`` or inferred run evaluates.
+
+        The caller's values win. The evaluation record fills in a missing
+        config and, when it is linked to the same config, a missing variation
+        — variation keys are scoped to a config. A value that differs from the
+        link is used with a warning, since the run re-links the evaluation.
+        """
+        linked_config = record.get("configKey") if record else None
+        if not isinstance(linked_config, str) or not linked_config:
+            linked_config = None
+        linked_variation = record.get("variationKey") if record else None
+        if not isinstance(linked_variation, str) or not linked_variation:
+            linked_variation = None
+        resolved_config = config_key if config_key is not None else linked_config
+        if resolved_config is None:
+            raise EvaluationsError(
+                "No generation source: pass generation, ai_config, or "
+                f"config_key, or link offline evaluation {key!r} to an AI "
+                "Config in LaunchDarkly"
+            )
+        if (
+            config_key is not None
+            and linked_config is not None
+            and linked_config != config_key
+        ):
+            logger.warning(
+                "Offline evaluation %r is linked to AI Config %r; evaluating "
+                "%r instead and re-linking the evaluation.",
+                key,
+                linked_config,
+                config_key,
+            )
+        same_config = linked_config is None or linked_config == resolved_config
+        linked_variation_for_config = linked_variation if same_config else None
+        resolved_variation = (
+            variation_key if variation_key is not None else linked_variation_for_config
+        )
+        if resolved_variation is None:
+            raise EvaluationsError(
+                f"AI Config {resolved_config!r} needs a variation: pass "
+                f"variation_key, or link offline evaluation {key!r} to a "
+                "variation of this config in LaunchDarkly"
+            )
+        if (
+            variation_key is not None
+            and linked_variation_for_config is not None
+            and linked_variation_for_config != variation_key
+        ):
+            logger.warning(
+                "Offline evaluation %r is linked to variation %r; evaluating "
+                "variation %r instead and re-linking the evaluation.",
+                key,
+                linked_variation_for_config,
+                variation_key,
+            )
+        return AIConfig(key=resolved_config, variation=resolved_variation)
 
     @staticmethod
     def _validate_generation(generation: Mapping[str, Any]) -> GenerationConfig:
