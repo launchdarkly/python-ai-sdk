@@ -685,7 +685,17 @@ Every `launchdarkly.graph` span, from `graph()` and from each `native_graph` ada
 Its config key is the graph key. The graph-level events (`$ld:ai:graph:invocation_success`,
 `invocation_failure`, `duration:total` and `total_tokens`) use the same track data, so their
 `configKey` is the graph key too, whichever runner produced them. Node-level events keep the node's
-own config key.
+own config key. They also carry the node's own `runId`, minted each time the run enters the node, so
+each node's model call is counted as its own run: `$ld:ai:generation:*`, `$ld:ai:duration:total`,
+`$ld:ai:tokens:*`, and the `$ld:ai:tool_call` events of tools the node called during that entry. A
+node's own tool loop is part of the same entry, so it keeps the entry's `runId`. In the Agents SDK
+adapters (`openai-agents`, `litellm-agents`), a handoff target's entry starts at the handoff or its
+start hook, whichever fires first, and ends at `on_agent_end` or at a handoff out, so entering the
+node again mints a new `runId` even without a second start hook. Either end tracks the entry's
+`$ld:ai:generation:success`: the SDK fires `on_agent_end` only for the agent that gives the final
+output, so a node that hands off is tracked at the handoff. The graph-level events, including
+`$ld:ai:graph:node` and the handoff events, and the `launchdarkly.graph` span carry the graph's
+`runId`.
 
 A native adapter has no graph variation metadata, so its graph span and graph events report an
 empty `variationKey` and version 1. `graph()` reports the real values.

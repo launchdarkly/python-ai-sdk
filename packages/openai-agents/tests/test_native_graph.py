@@ -5,6 +5,7 @@ Tests for the native graph adapter (to_openai_agents) and OpenAI-specific specs.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -226,6 +227,54 @@ def _assert_two_runs_two_run_ids(
         for data in graph_events:
             assert data["runId"] == span_run_id
     assert span_run_ids[0] != span_run_ids[1]
+
+
+def _assert_each_node_has_its_own_run_id(
+    track_calls: list[tuple[str, Any]],
+    graph_run_id: Any,
+    graph_key: str,
+    node_keys: set[str],
+) -> set[str]:
+    """Each node's events carry that node's own ``runId`` and the graph key, and every
+    graph-level event carries the graph's ``runId``. Returns the node run ids."""
+    assert graph_run_id
+    graph_events = [d for e, d in track_calls if e.startswith("$ld:ai:graph:")]
+    assert graph_events
+    assert {d["runId"] for d in graph_events} == {graph_run_id}
+
+    run_ids_by_node: dict[str, set[str]] = {}
+    for event, data in track_calls:
+        if event.startswith("$ld:ai:graph:"):
+            continue
+        assert data["graphKey"] == graph_key
+        run_ids_by_node.setdefault(data["configKey"], set()).add(data["runId"])
+    assert set(run_ids_by_node) == node_keys
+    for run_ids in run_ids_by_node.values():
+        assert len(run_ids) == 1
+    node_run_ids = set().union(*run_ids_by_node.values())
+    assert len(node_run_ids) == len(node_keys)
+    assert graph_run_id not in node_run_ids
+    return node_run_ids
+
+
+def _assert_two_runs_use_their_own_run_ids(
+    runs: list[tuple[list[tuple[str, Any]], Any]],
+    graph_key: str,
+    node_keys: set[str],
+) -> None:
+    """Two invocations of the same runner: each run tracks every node under its own
+    ``runId``, and across both runs the node and graph run ids are all distinct."""
+    assert len(runs) == 2
+    node_run_ids: set[str] = set()
+    graph_run_ids: set[str] = set()
+    for track_calls, graph_run_id in runs:
+        node_run_ids |= _assert_each_node_has_its_own_run_id(
+            track_calls, graph_run_id, graph_key, node_keys
+        )
+        graph_run_ids.add(graph_run_id)
+    assert len(node_run_ids) == 2 * len(node_keys)
+    assert len(graph_run_ids) == 2
+    assert not node_run_ids & graph_run_ids
 
 
 class TestToOpenAIAgentsTopology:
@@ -831,6 +880,210 @@ class TestToOpenAIAgentsOpenAISpecific:
         )
 
     @pytest.mark.asyncio
+    async def test_each_node_is_tracked_under_its_own_run_id(self) -> None:
+        """Root and handoff target each get their own run id; graph events keep the graph's.
+        Invoking the same runner twice uses four node run ids and two graph run ids."""
+        fake_trace, exporter, _ = _recording_trace()
+        track_calls: list[tuple[str, Any]] = []
+        mock_ld_client = MagicMock()
+        mock_ld_client.track = MagicMock(
+            side_effect=lambda evt, ctx, data, val: track_calls.append((evt, data))
+        )
+        leaf = {
+            "key": "leaf",
+            "config": {"model": {"name": "gpt-4o"}, "instructions": "leaf"},
+            "meta": {},
+            "edges": [],
+            "is_terminal": True,
+        }
+        root = {
+            "key": "root",
+            "config": {"model": {"name": "gpt-4o"}, "instructions": "root"},
+            "meta": {},
+            "edges": [{"source_key": "root", "target_key": "leaf"}],
+            "is_terminal": False,
+        }
+        graph_def = _make_graph_def(
+            nodes={"root": root, "leaf": leaf},
+            edges=[{"source_key": "root", "target_key": "leaf"}],
+        )
+        run_result = _make_run_result("done")
+        agents_mock = _make_agents_mock(run_result)
+
+        async def _run_and_fire_hooks(agent: Any, text: str, hooks: Any = None) -> Any:
+            root_agent = MagicMock()
+            root_agent.name = "root"
+            leaf_agent = MagicMock()
+            leaf_agent.name = "leaf"
+            await hooks.on_agent_start(None, root_agent)
+            await hooks.on_handoff(None, root_agent, leaf_agent)
+            await hooks.on_agent_start(None, leaf_agent)
+            await hooks.on_agent_end(None, leaf_agent, "done")
+            return run_result
+
+        agents_mock.Runner.run = _run_and_fire_hooks
+
+        with patch(
+            "importlib.import_module",
+            side_effect=lambda n: agents_mock if n == "agents" else __import__(n),
+        ):
+            with patch.object(_openai_ng, "trace", fake_trace):
+                with patch.object(_openai_ng, "_HAS_OTEL", True):
+                    with patch.object(
+                        _openai_ng, "get_client", return_value=mock_ld_client
+                    ):
+                        runner = to_openai_agents(
+                            asyncio.ensure_future(_make_def_promise(graph_def)),
+                            opts={"context": {"kind": "user", "key": "u1"}},
+                        )
+                        await runner.invoke("hi")
+                        first_run_calls = len(track_calls)
+                        await runner.invoke("hi again")
+
+        spans = [
+            s for s in exporter.get_finished_spans() if s.name == "launchdarkly.graph"
+        ]
+        assert "$ld:ai:graph:handoff_success" in [e for e, _ in track_calls]
+        _assert_two_runs_use_their_own_run_ids(
+            [
+                (
+                    calls,
+                    (span.attributes or {}).get("launchdarkly.run.id"),
+                )
+                for calls, span in zip(
+                    [track_calls[:first_run_calls], track_calls[first_run_calls:]],
+                    spans,
+                    strict=True,
+                )
+            ],
+            "test-graph",
+            {"root", "leaf"},
+        )
+
+    @staticmethod
+    async def _run_root_leaf_graph(
+        fire_hooks: Callable[[Any, Any, Any], Awaitable[None]],
+    ) -> tuple[list[tuple[str, Any]], Any]:
+        """Runs a root -> leaf graph whose run fires ``fire_hooks(hooks, root, leaf)``.
+        Returns the tracked events and the graph span's run id."""
+        fake_trace, exporter, _ = _recording_trace()
+        track_calls: list[tuple[str, Any]] = []
+        mock_ld_client = MagicMock()
+        mock_ld_client.track = MagicMock(
+            side_effect=lambda evt, ctx, data, val: track_calls.append((evt, data))
+        )
+        graph_def = _make_graph_def(
+            nodes={
+                "root": {
+                    "key": "root",
+                    "config": {"model": {"name": "gpt-4o"}, "instructions": "root"},
+                    "meta": {},
+                    "edges": [{"source_key": "root", "target_key": "leaf"}],
+                    "is_terminal": False,
+                },
+                "leaf": {
+                    "key": "leaf",
+                    "config": {"model": {"name": "gpt-4o"}, "instructions": "leaf"},
+                    "meta": {},
+                    "edges": [],
+                    "is_terminal": True,
+                },
+            },
+            edges=[{"source_key": "root", "target_key": "leaf"}],
+        )
+        run_result = _make_run_result("done")
+        agents_mock = _make_agents_mock(run_result)
+
+        async def _run(agent: Any, text: str, hooks: Any = None) -> Any:
+            root_agent = MagicMock()
+            root_agent.name = "root"
+            leaf_agent = MagicMock()
+            leaf_agent.name = "leaf"
+            await fire_hooks(hooks, root_agent, leaf_agent)
+            return run_result
+
+        agents_mock.Runner.run = _run
+
+        with patch(
+            "importlib.import_module",
+            side_effect=lambda n: agents_mock if n == "agents" else __import__(n),
+        ):
+            with patch.object(_openai_ng, "trace", fake_trace):
+                with patch.object(_openai_ng, "_HAS_OTEL", True):
+                    with patch.object(
+                        _openai_ng, "get_client", return_value=mock_ld_client
+                    ):
+                        await to_openai_agents(
+                            _make_def_promise(graph_def),
+                            opts={"context": {"kind": "user", "key": "u1"}},
+                        ).invoke("hi")
+
+        (span,) = [
+            s for s in exporter.get_finished_spans() if s.name == "launchdarkly.graph"
+        ]
+        return track_calls, (span.attributes or {}).get("launchdarkly.run.id")
+
+    @pytest.mark.asyncio
+    async def test_handoff_target_without_a_start_hook_gets_its_own_run_id(
+        self,
+    ) -> None:
+        """The handoff ends the root's entry and mints the target's run id, so each
+        is tracked under its own run even when the Agents SDK fires no start hook."""
+
+        async def fire(hooks: Any, root: Any, leaf: Any) -> None:
+            await hooks.on_handoff(None, root, leaf)
+            await hooks.on_agent_end(None, leaf, "done")
+
+        track_calls, graph_run_id = await self._run_root_leaf_graph(fire)
+
+        generations = [d for e, d in track_calls if e == "$ld:ai:generation:success"]
+        assert [d["configKey"] for d in generations] == ["root", "leaf"]
+        run_ids = {d["runId"] for d in generations}
+        assert len(run_ids) == 2
+        assert graph_run_id not in run_ids
+
+    @staticmethod
+    def _assert_three_entries_three_run_ids(
+        track_calls: list[tuple[str, Any]], graph_run_id: Any
+    ) -> None:
+        generations = [d for e, d in track_calls if e == "$ld:ai:generation:success"]
+        assert [d["configKey"] for d in generations] == ["root", "leaf", "root"]
+        run_ids = {d["runId"] for d in generations}
+        assert len(run_ids) == 3
+        assert graph_run_id not in run_ids
+
+    @pytest.mark.asyncio
+    async def test_a_node_entered_twice_gets_a_run_id_per_entry(self) -> None:
+        """root -> leaf -> root: each entry ends and the next one mints a new id, so
+        the three entries carry three run ids."""
+
+        async def fire(hooks: Any, root: Any, leaf: Any) -> None:
+            await hooks.on_agent_start(None, root)
+            await hooks.on_handoff(None, root, leaf)
+            await hooks.on_agent_start(None, leaf)
+            await hooks.on_handoff(None, leaf, root)
+            await hooks.on_agent_start(None, root)
+            await hooks.on_agent_end(None, root, "done")
+
+        self._assert_three_entries_three_run_ids(*await self._run_root_leaf_graph(fire))
+
+    @pytest.mark.asyncio
+    async def test_a_reentry_without_a_second_start_hook_gets_a_new_run_id(
+        self,
+    ) -> None:
+        """The handoff back to root mints the re-entry's id, so it is fresh even when
+        no second start hook fires for root."""
+
+        async def fire(hooks: Any, root: Any, leaf: Any) -> None:
+            await hooks.on_agent_start(None, root)
+            await hooks.on_handoff(None, root, leaf)
+            await hooks.on_agent_start(None, leaf)
+            await hooks.on_handoff(None, leaf, root)
+            await hooks.on_agent_end(None, root, "done")
+
+        self._assert_three_entries_three_run_ids(*await self._run_root_leaf_graph(fire))
+
+    @pytest.mark.asyncio
     async def test_invocation_failure_is_keyed_to_the_graph(self) -> None:
         calls: list[tuple[str, Any]] = []
         mock_ld_client = MagicMock()
@@ -1273,6 +1526,141 @@ class TestNativeGraphRunsANodeWithAToolOnTheRealSdk:
         assert isinstance(tool, FunctionTool)
         assert (tool.name, tool.description) == ("lookup", "Look up")
         assert tool.params_json_schema == schema
+
+
+class TestNativeGraphRunIdsOnTheRealSdk:
+    """The real ``agents`` package fires the hooks; only the model is fake. An agent
+    that hands off gets ``on_handoff`` and no ``on_agent_end``, so the handoff must
+    end its entry and track its generation."""
+
+    @staticmethod
+    async def _run(root_calls_tool: bool) -> tuple[list[tuple[str, Any]], Any]:
+        from agents import ModelResponse, Usage
+        from agents.models.interface import Model
+        from agents.models.multi_provider import MultiProvider
+        from agents.tracing import get_trace_provider
+        from openai.types.responses import (
+            ResponseFunctionToolCall,
+            ResponseOutputMessage,
+            ResponseOutputText,
+        )
+
+        def _call(name: str, call_id: str) -> Any:
+            return ResponseFunctionToolCall(
+                id=f"fc-{call_id}",
+                call_id=call_id,
+                type="function_call",
+                name=name,
+                arguments="{}",
+            )
+
+        class _FakeModel(Model):
+            """root: optionally calls ``lookup``, then hands off to leaf. leaf answers."""
+
+            async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+                system = args[0] if args else kwargs.get("system_instructions")
+                items = kwargs["input"] if "input" in kwargs else args[1]
+                items = items if isinstance(items, list) else []
+                handoffs = kwargs["handoffs"] if "handoffs" in kwargs else args[5]
+                looked_up = any(
+                    isinstance(i, dict) and i.get("type") == "function_call_output"
+                    for i in items
+                )
+                output: list[Any]
+                if system == "root" and root_calls_tool and not looked_up:
+                    output = [_call("lookup", "c1")]
+                elif system == "root":
+                    output = [_call(handoffs[0].tool_name, "c2")]
+                else:
+                    output = [
+                        ResponseOutputMessage(
+                            id="m1",
+                            type="message",
+                            role="assistant",
+                            status="completed",
+                            content=[
+                                ResponseOutputText(
+                                    type="output_text", text="done", annotations=[]
+                                )
+                            ],
+                        )
+                    ]
+                return ModelResponse(output=output, usage=Usage(), response_id=None)
+
+            def stream_response(self, *args: Any, **kwargs: Any) -> Any:
+                raise NotImplementedError
+
+        root_config: dict[str, Any] = {
+            "model": {"name": "gpt-4o"},
+            "instructions": "root",
+        }
+        if root_calls_tool:
+            root_config["tools"] = {
+                "lookup": {
+                    "description": "Look up",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            }
+        graph_def = _make_graph_def(
+            nodes={
+                "root": {
+                    "key": "root",
+                    "config": root_config,
+                    "meta": {},
+                    "edges": [{"source_key": "root", "target_key": "leaf"}],
+                    "is_terminal": False,
+                },
+                "leaf": {
+                    "key": "leaf",
+                    "config": {"model": {"name": "gpt-4o"}, "instructions": "leaf"},
+                    "meta": {},
+                    "edges": [],
+                    "is_terminal": True,
+                },
+            },
+            edges=[{"source_key": "root", "target_key": "leaf"}],
+        )
+        fake_trace, exporter, _ = _recording_trace()
+        track_calls: list[tuple[str, Any]] = []
+        mock_ld_client = MagicMock()
+        mock_ld_client.track = MagicMock(
+            side_effect=lambda evt, ctx, data, val: track_calls.append((evt, data))
+        )
+        # Never export this run's trace to OpenAI (see the test above).
+        with (
+            patch.object(get_trace_provider(), "_manual_disabled", True),
+            patch.object(MultiProvider, "get_model", return_value=_FakeModel()),
+            patch.object(_openai_ng, "trace", fake_trace),
+            patch.object(_openai_ng, "_HAS_OTEL", True),
+            patch.object(_openai_ng, "get_client", return_value=mock_ld_client),
+        ):
+            result = await to_openai_agents(
+                _make_def_promise(graph_def),
+                {
+                    "context": {"kind": "user", "key": "u1"},
+                    "tool_handlers": {"lookup": lambda _args: "clue"},
+                },
+            ).invoke("hi")
+
+        assert result["response"] == "done"
+        (span,) = [
+            s for s in exporter.get_finished_spans() if s.name == "launchdarkly.graph"
+        ]
+        return track_calls, (span.attributes or {}).get("launchdarkly.run.id")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("root_calls_tool", [False, True])
+    async def test_a_node_that_hands_off_is_tracked_under_its_own_run_id(
+        self, root_calls_tool: bool
+    ) -> None:
+        track_calls, graph_run_id = await self._run(root_calls_tool)
+
+        generations = [d for e, d in track_calls if e == "$ld:ai:generation:success"]
+        assert [d["configKey"] for d in generations] == ["root", "leaf"]
+        assert "$ld:ai:graph:handoff_success" in [e for e, _ in track_calls]
+        _assert_each_node_has_its_own_run_id(
+            track_calls, graph_run_id, "test-graph", {"root", "leaf"}
+        )
 
 
 class TestNativeGraphForwardsExactlyTheCrossSdkList:

@@ -5,6 +5,7 @@ Tests for the native graph adapter (to_claude_agents) plus Anthropic-specific sp
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -214,6 +215,54 @@ def _assert_two_runs_two_run_ids(
         for data in graph_events:
             assert data["runId"] == span_run_id
     assert span_run_ids[0] != span_run_ids[1]
+
+
+def _assert_each_node_has_its_own_run_id(
+    track_calls: list[tuple[str, Any]],
+    graph_run_id: Any,
+    graph_key: str,
+    node_keys: set[str],
+) -> set[str]:
+    """Each node's events carry that node's own ``runId`` and the graph key, and every
+    graph-level event carries the graph's ``runId``. Returns the node run ids."""
+    assert graph_run_id
+    graph_events = [d for e, d in track_calls if e.startswith("$ld:ai:graph:")]
+    assert graph_events
+    assert {d["runId"] for d in graph_events} == {graph_run_id}
+
+    run_ids_by_node: dict[str, set[str]] = {}
+    for event, data in track_calls:
+        if event.startswith("$ld:ai:graph:"):
+            continue
+        assert data["graphKey"] == graph_key
+        run_ids_by_node.setdefault(data["configKey"], set()).add(data["runId"])
+    assert set(run_ids_by_node) == node_keys
+    for run_ids in run_ids_by_node.values():
+        assert len(run_ids) == 1
+    node_run_ids = set().union(*run_ids_by_node.values())
+    assert len(node_run_ids) == len(node_keys)
+    assert graph_run_id not in node_run_ids
+    return node_run_ids
+
+
+def _assert_two_runs_use_their_own_run_ids(
+    runs: list[tuple[list[tuple[str, Any]], Any]],
+    graph_key: str,
+    node_keys: set[str],
+) -> None:
+    """Two invocations of the same runner: each run tracks every node under its own
+    ``runId``, and across both runs the node and graph run ids are all distinct."""
+    assert len(runs) == 2
+    node_run_ids: set[str] = set()
+    graph_run_ids: set[str] = set()
+    for track_calls, graph_run_id in runs:
+        node_run_ids |= _assert_each_node_has_its_own_run_id(
+            track_calls, graph_run_id, graph_key, node_keys
+        )
+        graph_run_ids.add(graph_run_id)
+    assert len(node_run_ids) == 2 * len(node_keys)
+    assert len(graph_run_ids) == 2
+    assert not node_run_ids & graph_run_ids
 
 
 class TestToClaudeAgentsTopology:
@@ -1074,6 +1123,150 @@ class TestToClaudeAgentsAnthropicSpecific:
             exporter,
             [track_calls[:first_run_calls], track_calls[first_run_calls:]],
         )
+
+    @staticmethod
+    async def _run_root_and_leaf(
+        invocations: int, leaf_calls: int = 1
+    ) -> tuple[list[list[tuple[str, Any]]], list[Any]]:
+        """Invokes one root -> leaf runner ``invocations`` times. The root calls the
+        leaf sub-agent ``leaf_calls`` times, and the leaf calls its native
+        ``run-bash`` tool (``Bash``).
+        Returns each invocation's tracked events and graph span run id."""
+        fake_trace, exporter, _ = _recording_trace()
+        track_calls: list[tuple[str, Any]] = []
+        mock_ld_client = MagicMock()
+        mock_ld_client.track = MagicMock(
+            side_effect=lambda evt, ctx, data, val: track_calls.append((evt, data))
+        )
+        graph_def = _make_graph_def(
+            nodes={
+                "root": {
+                    "key": "root",
+                    "config": {"model": {"name": "claude-3"}, "instructions": "root"},
+                    "meta": {"variationKey": "v1", "version": 1},
+                    "edges": [{"source_key": "root", "target_key": "leaf"}],
+                    "is_terminal": False,
+                },
+                "leaf": {
+                    "key": "leaf",
+                    "config": {
+                        "model": {"name": "claude-3"},
+                        "instructions": "leaf",
+                        "tools": {"run-bash": {"name": "run-bash", "type": "function"}},
+                    },
+                    "meta": {"variationKey": "v1", "version": 1},
+                    "edges": [],
+                    "is_terminal": True,
+                },
+            },
+            edges=[{"source_key": "root", "target_key": "leaf"}],
+        )
+
+        leaf_tool: list[Any] = []
+
+        def _tool_factory(name: str, desc: str, schema: Any) -> Any:
+            def _dec(fn: Any) -> Any:
+                if "leaf" in name:
+                    leaf_tool.append(fn)
+                return fn
+
+            return _dec
+
+        result_msg = _make_result_msg("done")
+
+        async def _query(**kwargs: Any) -> AsyncIterator[Any]:
+            options = kwargs["options"]
+            if options.get("system_prompt") == "root":
+                for _ in range(leaf_calls):
+                    await leaf_tool[-1]({"input": "sub-query"})
+            else:
+                # The SDK runs the native tool and fires its PreToolUse hook.
+                await options["hooks"]["PreToolUse"][0].hooks[0](
+                    {"tool_name": "Bash", "tool_input": {}}, "tu-1", None
+                )
+            yield result_msg
+
+        mock_sdk = _make_sdk_mock()
+        mock_sdk.tool = MagicMock(side_effect=_tool_factory)
+        mock_sdk.ClaudeAgentOptions = MagicMock(side_effect=lambda **kw: kw)
+        mock_sdk.query = _query
+        mock_sdk.ResultMessage = type(result_msg)
+
+        calls_per_run: list[int] = []
+        with patch(
+            "importlib.import_module",
+            side_effect=lambda n: (
+                mock_sdk if n == "claude_agent_sdk" else __import__(n)
+            ),
+        ):
+            with patch.object(_claude_ng, "trace", fake_trace):
+                with patch.object(_claude_ng, "_HAS_OTEL", True):
+                    with patch.object(
+                        _claude_ng, "get_client", return_value=mock_ld_client
+                    ):
+                        # A task, unlike a bare coroutine, can be awaited on each call.
+                        runner = to_claude_agents(
+                            asyncio.ensure_future(_make_def_promise(graph_def)),
+                            opts={
+                                "context": {"kind": "user", "key": "u1"},
+                                "tool_handlers": {"run-bash": NativeTool("Bash")},
+                            },
+                        )
+                        for _ in range(invocations):
+                            await runner.invoke("hi")
+                            calls_per_run.append(len(track_calls))
+
+        spans = [
+            s for s in exporter.get_finished_spans() if s.name == "launchdarkly.graph"
+        ]
+        bounds = [0, *calls_per_run]
+        return [track_calls[a:b] for a, b in itertools.pairwise(bounds)], [
+            (s.attributes or {}).get("launchdarkly.run.id") for s in spans
+        ]
+
+    @pytest.mark.asyncio
+    async def test_each_node_is_tracked_under_its_own_run_id(self) -> None:
+        """Root and sub-agent each get their own run id; graph events keep the graph's.
+        Invoking the same runner twice uses four node run ids and two graph run ids."""
+        runs, graph_run_ids = await self._run_root_and_leaf(invocations=2)
+
+        assert "$ld:ai:graph:handoff_success" in [e for e, _ in runs[0]]
+        _assert_two_runs_use_their_own_run_ids(
+            list(zip(runs, graph_run_ids, strict=True)),
+            "test-graph",
+            {"root", "leaf"},
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_sub_agent_called_twice_gets_a_run_id_per_call(self) -> None:
+        """Each call of a sub-agent is its own entry, so the root and the leaf's two
+        calls carry three run ids."""
+        (track_calls,), (graph_run_id,) = await self._run_root_and_leaf(
+            invocations=1, leaf_calls=2
+        )
+
+        generations = [d for e, d in track_calls if e == "$ld:ai:generation:success"]
+        assert sorted(d["configKey"] for d in generations) == ["leaf", "leaf", "root"]
+        run_ids = {d["runId"] for d in generations}
+        assert len(run_ids) == 3
+        assert graph_run_id not in run_ids
+
+    @pytest.mark.asyncio
+    async def test_a_native_tool_call_is_tracked_under_the_node_run_id(self) -> None:
+        """The NativeTool stub's ``$ld:ai:tool_call`` carries the run id of the node
+        entry that called the tool, not the graph's."""
+        (track_calls,), (graph_run_id,) = await self._run_root_and_leaf(invocations=1)
+
+        (tool_call,) = [d for e, d in track_calls if e == "$ld:ai:tool_call"]
+        assert tool_call["toolKey"] == "run-bash"
+        assert tool_call["configKey"] == "leaf"
+        (leaf_generation,) = [
+            d
+            for e, d in track_calls
+            if e == "$ld:ai:generation:success" and d["configKey"] == "leaf"
+        ]
+        assert tool_call["runId"] == leaf_generation["runId"]
+        assert tool_call["runId"] != graph_run_id
 
     @pytest.mark.asyncio
     async def test_emits_invocation_failure_on_error(self) -> None:

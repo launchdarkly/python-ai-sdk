@@ -199,6 +199,15 @@ def to_openai_agents(
             path: list[str] = []
             agent_name_to_key: dict[str, str] = {}
             agent_ctx: dict[str, Any] = {}
+            # Each entry into a node is its own model call, so it is tracked
+            # under its own run id. The id is minted when the run enters the
+            # node: at the start of the run for the root, else at the handoff
+            # or the start hook, whichever fires first (a handoff target can
+            # start without its own start hook); a start hook after the handoff
+            # is the same entry. The entry ends at on_agent_end or at a handoff
+            # out, which clear the id, so a later entry gets a new one.
+            # Graph-level events keep the graph's run id.
+            node_run_ids: dict[str, str] = {root.key: str(uuid.uuid4())}
             edges_from = def_obj.edges_from
 
             # Post-order traversal (leaves first) using the edges_from function
@@ -259,23 +268,45 @@ def to_openai_agents(
                 raise ValueError(f'Root agent "{root.key}" was not built')
 
             # Lifecycle hooks for LD tracking
+            def _end_entry(node_key: str) -> None:
+                """Ends the node's current entry: tracks its generation under the
+                entry's run id and clears the id."""
+                node_run_id = node_run_ids.pop(node_key, None)
+                if node_run_id is None:
+                    logger.warning(
+                        'Node "%s" ended without being entered; not tracking it',
+                        node_key,
+                    )
+                    return
+                if ld_context:
+                    node = def_obj.get_node(node_key)
+                    if node:
+                        td = make_track_data(node, def_obj.key, node_run_id)
+                        get_client().track(
+                            "$ld:ai:generation:success", ld_context, td, 1
+                        )
+
             class _LDHooks(RunHooks):  # type: ignore[misc, valid-type]
+                # The Agents SDK calls on_agent_end only for the agent that gives
+                # the final output. An agent that hands off gets on_handoff
+                # instead, so the handoff ends its entry.
                 async def on_agent_end(
                     self, context: Any, agent: Any, output: Any
                 ) -> None:
                     node_key = agent_name_to_key.get(agent.name)
-                    if node_key and ld_context:
-                        node = def_obj.get_node(node_key)
-                        if node:
-                            td = make_track_data(node, def_obj.key, run_id)
-                            get_client().track(
-                                "$ld:ai:generation:success", ld_context, td, 1
-                            )
+                    if node_key:
+                        _end_entry(node_key)
 
                 async def on_handoff(
                     self, context: Any, from_agent: Any, to_agent: Any
                 ) -> None:
                     from_key = agent_name_to_key.get(from_agent.name)
+                    if from_key:
+                        _end_entry(from_key)
+                    to_key = agent_name_to_key.get(to_agent.name)
+                    if to_key:
+                        # A handoff always enters its target anew.
+                        node_run_ids[to_key] = str(uuid.uuid4())
                     if from_key and ld_context:
                         from_node = def_obj.get_node(from_key)
                         if from_node:
@@ -286,7 +317,12 @@ def to_openai_agents(
 
                 async def on_agent_start(self, context: Any, agent: Any) -> None:
                     node_key = agent_name_to_key.get(agent.name)
-                    if not node_key or node_key in path:
+                    if not node_key:
+                        return
+                    # Keeps the id the handoff (or the run's start) minted for
+                    # this entry.
+                    node_run_ids.setdefault(node_key, str(uuid.uuid4()))
+                    if node_key in path:
                         return
                     index = len(path)
                     path.append(node_key)
