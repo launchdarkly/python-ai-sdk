@@ -315,6 +315,33 @@ def _assert_two_runs_two_run_ids(
     assert span_run_ids[0] != span_run_ids[1]
 
 
+def _assert_each_node_has_its_own_run_id(
+    track_calls: list[tuple[str, Any]],
+    graph_run_id: Any,
+    graph_key: str,
+    node_keys: set[str],
+) -> None:
+    """Each node's events carry that node's own ``runId`` and the graph key, and every
+    graph-level event carries the graph's ``runId``."""
+    assert graph_run_id
+    graph_events = [d for e, d in track_calls if e.startswith("$ld:ai:graph:")]
+    assert graph_events
+    assert {d["runId"] for d in graph_events} == {graph_run_id}
+
+    run_ids_by_node: dict[str, set[str]] = {}
+    for event, data in track_calls:
+        if event.startswith("$ld:ai:graph:"):
+            continue
+        assert data["graphKey"] == graph_key
+        run_ids_by_node.setdefault(data["configKey"], set()).add(data["runId"])
+    assert set(run_ids_by_node) == node_keys
+    for run_ids in run_ids_by_node.values():
+        assert len(run_ids) == 1
+    node_run_ids = set().union(*run_ids_by_node.values())
+    assert len(node_run_ids) == len(node_keys)
+    assert graph_run_id not in node_run_ids
+
+
 class TestToLangGraphTopology:
     @pytest.mark.asyncio
     async def test_each_graph_node_translated(self) -> None:
@@ -1621,6 +1648,90 @@ class TestNativeHandoffRealStateGraph:
             ("human", "[Tool result] transfer_to_butler: Handed off to butler."),
         ]
         _assert_neutral(models["butler"])
+
+    @pytest.mark.asyncio
+    async def test_each_node_is_tracked_under_its_own_run_id(self) -> None:
+        """Each node entry gets its own run id, shared by every model call of its own
+        tool loop; graph events keep the graph's."""
+        from langchain_core.messages import AIMessage
+
+        import launchdarkly_ai_langchain_agents.native_graph as ng_mod
+
+        usage = {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+        factory, models = _scripted_models(
+            {
+                "router": [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "lookup",
+                                "args": {},
+                                "id": "c1",
+                                "type": "tool_call",
+                            }
+                        ],
+                        usage_metadata=usage,
+                    ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "transfer_to_leaf",
+                                "args": {},
+                                "id": "c2",
+                                "type": "tool_call",
+                            }
+                        ],
+                        usage_metadata=usage,
+                    ),
+                ],
+                "leaf": [AIMessage(content="done", usage_metadata=usage)],
+            }
+        )
+        graph_def = _handoff_graph_def(
+            ["leaf"],
+            root_tools={
+                "lookup": {
+                    "description": "look up",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            },
+        )
+        fake_trace, exporter, _ = _recording_trace()
+        track_calls: list[tuple[str, Any]] = []
+        client = MagicMock()
+        client.track = MagicMock(
+            side_effect=lambda evt, ctx, data, val: track_calls.append((evt, data))
+        )
+
+        with (
+            patch.object(ng_mod, "trace", fake_trace),
+            patch.object(ng_mod, "_HAS_OTEL", True),
+            patch.object(ng_mod, "get_client", return_value=client),
+        ):
+            result = await to_lang_graph(
+                _make_def_promise(graph_def),
+                {
+                    "model_factory": factory,
+                    "tool_handlers": {"lookup": lambda args: "clue"},
+                    "context": {"kind": "user", "key": "u"},
+                },
+            ).invoke("hi")
+
+        assert result["response"] == "done"
+        assert models["router"].ainvoke.call_count == 2
+        (span,) = [
+            s for s in exporter.get_finished_spans() if s.name == "launchdarkly.graph"
+        ]
+        assert "$ld:ai:graph:handoff_success" in [e for e, _ in track_calls]
+        assert [e for e, _ in track_calls].count("$ld:ai:generation:success") == 3
+        _assert_each_node_has_its_own_run_id(
+            track_calls,
+            (span.attributes or {}).get("launchdarkly.run.id"),
+            "test-graph",
+            {"router", "leaf"},
+        )
 
     @pytest.mark.asyncio
     async def test_own_tool_loop_stays_native(self) -> None:

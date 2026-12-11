@@ -216,6 +216,33 @@ def _assert_two_runs_two_run_ids(
     assert span_run_ids[0] != span_run_ids[1]
 
 
+def _assert_each_node_has_its_own_run_id(
+    track_calls: list[tuple[str, Any]],
+    graph_run_id: Any,
+    graph_key: str,
+    node_keys: set[str],
+) -> None:
+    """Each node's events carry that node's own ``runId`` and the graph key, and every
+    graph-level event carries the graph's ``runId``."""
+    assert graph_run_id
+    graph_events = [d for e, d in track_calls if e.startswith("$ld:ai:graph:")]
+    assert graph_events
+    assert {d["runId"] for d in graph_events} == {graph_run_id}
+
+    run_ids_by_node: dict[str, set[str]] = {}
+    for event, data in track_calls:
+        if event.startswith("$ld:ai:graph:"):
+            continue
+        assert data["graphKey"] == graph_key
+        run_ids_by_node.setdefault(data["configKey"], set()).add(data["runId"])
+    assert set(run_ids_by_node) == node_keys
+    for run_ids in run_ids_by_node.values():
+        assert len(run_ids) == 1
+    node_run_ids = set().union(*run_ids_by_node.values())
+    assert len(node_run_ids) == len(node_keys)
+    assert graph_run_id not in node_run_ids
+
+
 class TestToClaudeAgentsTopology:
     @pytest.mark.asyncio
     async def test_each_graph_node_translated(self) -> None:
@@ -1073,6 +1100,86 @@ class TestToClaudeAgentsAnthropicSpecific:
         _assert_two_runs_two_run_ids(
             exporter,
             [track_calls[:first_run_calls], track_calls[first_run_calls:]],
+        )
+
+    @pytest.mark.asyncio
+    async def test_each_node_is_tracked_under_its_own_run_id(self) -> None:
+        """Root and sub-agent each get their own run id; graph events keep the graph's."""
+        fake_trace, exporter, _ = _recording_trace()
+        track_calls: list[tuple[str, Any]] = []
+        mock_ld_client = MagicMock()
+        mock_ld_client.track = MagicMock(
+            side_effect=lambda evt, ctx, data, val: track_calls.append((evt, data))
+        )
+        graph_def = _make_graph_def(
+            nodes={
+                "root": {
+                    "key": "root",
+                    "config": {"model": {"name": "claude-3"}, "instructions": "root"},
+                    "meta": {"variationKey": "v1", "version": 1},
+                    "edges": [{"source_key": "root", "target_key": "leaf"}],
+                    "is_terminal": False,
+                },
+                "leaf": {
+                    "key": "leaf",
+                    "config": {"model": {"name": "claude-3"}, "instructions": "leaf"},
+                    "meta": {"variationKey": "v1", "version": 1},
+                    "edges": [],
+                    "is_terminal": True,
+                },
+            },
+            edges=[{"source_key": "root", "target_key": "leaf"}],
+        )
+
+        leaf_tool: list[Any] = []
+
+        def _tool_factory(name: str, desc: str, schema: Any) -> Any:
+            def _dec(fn: Any) -> Any:
+                leaf_tool.append(fn)
+                return fn
+
+            return _dec
+
+        result_msg = _make_result_msg("done")
+        called_leaf = False
+
+        async def _query(**kwargs: Any) -> AsyncIterator[Any]:
+            nonlocal called_leaf
+            if not called_leaf:
+                called_leaf = True
+                await leaf_tool[0]({"input": "sub-query"})
+            yield result_msg
+
+        mock_sdk = _make_sdk_mock()
+        mock_sdk.tool = MagicMock(side_effect=_tool_factory)
+        mock_sdk.query = _query
+        mock_sdk.ResultMessage = type(result_msg)
+
+        with patch(
+            "importlib.import_module",
+            side_effect=lambda n: (
+                mock_sdk if n == "claude_agent_sdk" else __import__(n)
+            ),
+        ):
+            with patch.object(_claude_ng, "trace", fake_trace):
+                with patch.object(_claude_ng, "_HAS_OTEL", True):
+                    with patch.object(
+                        _claude_ng, "get_client", return_value=mock_ld_client
+                    ):
+                        await to_claude_agents(
+                            _make_def_promise(graph_def),
+                            opts={"context": {"kind": "user", "key": "u1"}},
+                        ).invoke("hi")
+
+        (span,) = [
+            s for s in exporter.get_finished_spans() if s.name == "launchdarkly.graph"
+        ]
+        assert "$ld:ai:graph:handoff_success" in [e for e, _ in track_calls]
+        _assert_each_node_has_its_own_run_id(
+            track_calls,
+            (span.attributes or {}).get("launchdarkly.run.id"),
+            "test-graph",
+            {"root", "leaf"},
         )
 
     @pytest.mark.asyncio

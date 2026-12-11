@@ -685,7 +685,10 @@ Every `launchdarkly.graph` span, from `graph()` and from each `native_graph` ada
 Its config key is the graph key. The graph-level events (`$ld:ai:graph:invocation_success`,
 `invocation_failure`, `duration:total` and `total_tokens`) use the same track data, so their
 `configKey` is the graph key too, whichever runner produced them. Node-level events keep the node's
-own config key.
+own config key. They also carry the node's own `runId`, minted each time the run enters the node, so
+each node's model call is counted as its own run. The graph-level events, including
+`$ld:ai:graph:node` and the handoff events, and the `launchdarkly.graph` span carry the graph's
+`runId`.
 
 A native adapter has no graph variation metadata, so its graph span and graph events report an
 empty `variationKey` and version 1. `graph()` reports the real values.

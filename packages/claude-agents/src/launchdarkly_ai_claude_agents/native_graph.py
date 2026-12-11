@@ -346,6 +346,10 @@ def to_claude_agents(
                                 {**node_td, "nodeKey": _node.key, "index": index},
                                 1,
                             )
+                    # Each entry into a node is its own model call, so it is
+                    # tracked under its own run id; graph-level events keep the
+                    # graph's.
+                    node_run_id = str(uuid.uuid4())
                     node_start = time.monotonic()
                     result = await _run_query(
                         _node,
@@ -354,7 +358,7 @@ def to_claude_agents(
                         raw_handlers,
                         ld_context,
                         def_obj.key,
-                        run_id,
+                        node_run_id,
                         child_tools,
                         host_options=host_options,
                     )
@@ -363,7 +367,7 @@ def to_claude_agents(
                     total_usage["total"] += result["usage"]["total"]
 
                     if ld_context:
-                        td = make_track_data(_node, def_obj.key, run_id)
+                        td = make_track_data(_node, def_obj.key, node_run_id)
                         dur = int((time.monotonic() - node_start) * 1000)
                         client = get_client()
                         client.track("$ld:ai:duration:total", ld_context, td, dur)
@@ -411,6 +415,7 @@ def to_claude_agents(
                         {**root_node_td, "nodeKey": root.key, "index": root_index},
                         1,
                     )
+            root_run_id = str(uuid.uuid4())
             root_start = time.monotonic()
 
             result = await _run_query(
@@ -420,7 +425,7 @@ def to_claude_agents(
                 raw_handlers,
                 ld_context,
                 def_obj.key,
-                run_id,
+                root_run_id,
                 root_child_tools,
                 history,
                 host_options=host_options,
@@ -433,7 +438,7 @@ def to_claude_agents(
             total_usage["total"] += root_usage["total"]
 
             if ld_context:
-                td = make_track_data(root, def_obj.key, run_id)
+                td = make_track_data(root, def_obj.key, root_run_id)
                 client = get_client()
                 dur = int((time.monotonic() - root_start) * 1000)
                 client.track("$ld:ai:duration:total", ld_context, td, dur)

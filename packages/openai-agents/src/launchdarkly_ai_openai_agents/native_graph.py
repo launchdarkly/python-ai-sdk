@@ -199,6 +199,10 @@ def to_openai_agents(
             path: list[str] = []
             agent_name_to_key: dict[str, str] = {}
             agent_ctx: dict[str, Any] = {}
+            # Each entry into a node is its own model call, so it is tracked
+            # under its own run id, minted in on_agent_start. Graph-level
+            # events keep the graph's run id.
+            node_run_ids: dict[str, str] = {}
             edges_from = def_obj.edges_from
 
             # Post-order traversal (leaves first) using the edges_from function
@@ -267,7 +271,10 @@ def to_openai_agents(
                     if node_key and ld_context:
                         node = def_obj.get_node(node_key)
                         if node:
-                            td = make_track_data(node, def_obj.key, run_id)
+                            node_run_id = node_run_ids.get(node_key) or str(
+                                uuid.uuid4()
+                            )
+                            td = make_track_data(node, def_obj.key, node_run_id)
                             get_client().track(
                                 "$ld:ai:generation:success", ld_context, td, 1
                             )
@@ -286,7 +293,10 @@ def to_openai_agents(
 
                 async def on_agent_start(self, context: Any, agent: Any) -> None:
                     node_key = agent_name_to_key.get(agent.name)
-                    if not node_key or node_key in path:
+                    if not node_key:
+                        return
+                    node_run_ids[node_key] = str(uuid.uuid4())
+                    if node_key in path:
                         return
                     index = len(path)
                     path.append(node_key)

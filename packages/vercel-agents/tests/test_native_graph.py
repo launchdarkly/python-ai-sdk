@@ -134,6 +134,33 @@ class RunStream:
         raise StopAsyncIteration
 
 
+def _assert_each_node_has_its_own_run_id(
+    track_calls: list[tuple[str, Any]],
+    graph_run_id: Any,
+    graph_key: str,
+    node_keys: set[str],
+) -> None:
+    """Each node's events carry that node's own ``runId`` and the graph key, and every
+    graph-level event carries the graph's ``runId``."""
+    assert graph_run_id
+    graph_events = [d for e, d in track_calls if e.startswith("$ld:ai:graph:")]
+    assert graph_events
+    assert {d["runId"] for d in graph_events} == {graph_run_id}
+
+    run_ids_by_node: dict[str, set[str]] = {}
+    for event, data in track_calls:
+        if event.startswith("$ld:ai:graph:"):
+            continue
+        assert data["graphKey"] == graph_key
+        run_ids_by_node.setdefault(data["configKey"], set()).add(data["runId"])
+    assert set(run_ids_by_node) == node_keys
+    for run_ids in run_ids_by_node.values():
+        assert len(run_ids) == 1
+    node_run_ids = set().union(*run_ids_by_node.values())
+    assert len(node_run_ids) == len(node_keys)
+    assert graph_run_id not in node_run_ids
+
+
 @pytest.fixture
 def ai_runtime() -> MagicMock:
     runtime = MagicMock()
@@ -403,6 +430,33 @@ class TestTelemetryAndCleanup:
             )
         ]
         assert graph_level == ["vercel-graph"] * 3
+
+    @pytest.mark.asyncio
+    async def test_each_node_is_tracked_under_its_own_run_id(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        ai_runtime._follow_handoff = True
+        client = MagicMock()
+        span = MagicMock()
+        tracer = MagicMock()
+        tracer.start_span.return_value = span
+        with (
+            patch.object(native_graph_mod, "get_client", return_value=client),
+            patch.object(native_graph_mod.trace, "get_tracer", return_value=tracer),
+        ):
+            await to_vercel_agents(
+                _definition(_graph()), {"context": {"kind": "user", "key": "u"}}
+            ).invoke("hello")
+
+        span_attrs = {c.args[0]: c.args[1] for c in span.set_attribute.call_args_list}
+        track_calls = [(c.args[0], c.args[2]) for c in client.track.call_args_list]
+        assert "$ld:ai:graph:handoff_success" in [e for e, _ in track_calls]
+        _assert_each_node_has_its_own_run_id(
+            track_calls,
+            span_attrs.get("launchdarkly.run.id"),
+            "vercel-graph",
+            {"root", "leaf"},
+        )
 
     @pytest.mark.asyncio
     async def test_no_context_emits_no_launchdarkly_tracking(

@@ -112,6 +112,10 @@ def to_litellm_agents(
         built: dict[str, Any] = {}
         agent_name_to_key: dict[str, str] = {}
         path: list[str] = []
+        # Each entry into a node is its own model call, so it is tracked under
+        # its own run id, minted in on_agent_start. Graph-level events keep the
+        # graph's run id.
+        node_run_ids: dict[str, str] = {}
         raw_ld_context = options.get("context")
         ld_context = (
             to_ld_context(get_client(), raw_ld_context)
@@ -237,10 +241,13 @@ def to_litellm_agents(
                     if node_key and ld_context:
                         node = graph.get_node(node_key)
                         if node:
+                            node_run_id = node_run_ids.get(node_key) or str(
+                                uuid.uuid4()
+                            )
                             get_client().track(
                                 "$ld:ai:generation:success",
                                 ld_context,
-                                make_track_data(node, graph.key, run_id),
+                                make_track_data(node, graph.key, node_run_id),
                                 1,
                             )
 
@@ -260,6 +267,9 @@ def to_litellm_agents(
                             )
 
                 async def on_agent_start(self, context: Any, agent: Any) -> None:
+                    node_key = agent_name_to_key.get(agent.name)
+                    if node_key:
+                        node_run_ids[node_key] = str(uuid.uuid4())
                     _enter(agent.name)
 
             # Only the root node's `max_turns` applies. The whole graph is one `Runner.run`, and

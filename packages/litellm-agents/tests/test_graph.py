@@ -106,6 +106,33 @@ async def _definition_awaitable_from(
     return definition
 
 
+def _assert_each_node_has_its_own_run_id(
+    track_calls: list[tuple[str, Any]],
+    graph_run_id: Any,
+    graph_key: str,
+    node_keys: set[str],
+) -> None:
+    """Each node's events carry that node's own ``runId`` and the graph key, and every
+    graph-level event carries the graph's ``runId``."""
+    assert graph_run_id
+    graph_events = [d for e, d in track_calls if e.startswith("$ld:ai:graph:")]
+    assert graph_events
+    assert {d["runId"] for d in graph_events} == {graph_run_id}
+
+    run_ids_by_node: dict[str, set[str]] = {}
+    for event, data in track_calls:
+        if event.startswith("$ld:ai:graph:"):
+            continue
+        assert data["graphKey"] == graph_key
+        run_ids_by_node.setdefault(data["configKey"], set()).add(data["runId"])
+    assert set(run_ids_by_node) == node_keys
+    for run_ids in run_ids_by_node.values():
+        assert len(run_ids) == 1
+    node_run_ids = set().union(*run_ids_by_node.values())
+    assert len(node_run_ids) == len(node_keys)
+    assert graph_run_id not in node_run_ids
+
+
 class TestGraphConvenience:
     def test_binds_wildcard_litellm_agent_handler(self) -> None:
         graph = MagicMock(return_value=object())
@@ -671,6 +698,42 @@ class TestNativeGraphTelemetry:
             c for c in client.track.call_args_list if c.args[0] == "$ld:ai:graph:node"
         ]
         assert [c.args[2]["index"] for c in nodes] == [0, 1]
+
+    async def test_each_node_is_tracked_under_its_own_run_id(self) -> None:
+        async def run(agent: Any, _input: Any, *, hooks: Any, run_config: Any) -> Any:
+            child = SimpleNamespace(name="child")
+            await hooks.on_agent_start(None, agent)
+            await hooks.on_agent_end(None, agent, "handing off")
+            await hooks.on_handoff(None, agent, child)
+            await hooks.on_agent_start(None, child)
+            await hooks.on_agent_end(None, child, "done")
+            return SimpleNamespace(
+                final_output="done",
+                context_wrapper=SimpleNamespace(
+                    usage=SimpleNamespace(
+                        input_tokens=2, output_tokens=1, total_tokens=3
+                    )
+                ),
+            )
+
+        span = MagicMock()
+        fake_trace = MagicMock()
+        fake_trace.get_tracer.return_value.start_span.return_value = span
+        with (
+            patch.object(native_graph_mod, "trace", fake_trace),
+            patch.object(native_graph_mod, "_HAS_OTEL", True),
+        ):
+            client = await self._invoke(self._agents(run))
+
+        span_attrs = {c.args[0]: c.args[1] for c in span.set_attribute.call_args_list}
+        track_calls = [(c.args[0], c.args[2]) for c in client.track.call_args_list]
+        assert "$ld:ai:graph:handoff_success" in [e for e, _ in track_calls]
+        _assert_each_node_has_its_own_run_id(
+            track_calls,
+            span_attrs.get("launchdarkly.run.id"),
+            "litellm-graph",
+            {"root", "child"},
+        )
 
     async def test_setup_error_is_tracked_as_an_invocation_failure(self) -> None:
         run = AsyncMock()
