@@ -1623,6 +1623,45 @@ class TestNativeHandoffRealStateGraph:
         _assert_neutral(models["butler"])
 
     @pytest.mark.asyncio
+    async def test_nova_alias_does_not_collide_with_a_handoff(self) -> None:
+        from langchain_core.messages import AIMessage
+
+        key = "transfer-to-butler"
+        graph_def = _handoff_graph_def(
+            ["butler"],
+            root_tools={
+                key: {"description": "look up", "parameters": {"type": "object"}}
+            },
+        )
+        assert graph_def.root is not None
+        graph_def.root.config["provider"] = {"name": "Bedrock"}
+        graph_def.root.config["model"] = {"name": "us.amazon.nova-pro-v1:0"}
+        factory, models = _scripted_models(
+            {
+                "router": [
+                    _tool_call_msg(("transfer_to_butler_2", "lookup")),
+                    _tool_call_msg(("transfer_to_butler", "handoff")),
+                ],
+                "butler": [AIMessage(content="answer")],
+            }
+        )
+        lookup = MagicMock(return_value="clue")
+        result, _ = await _run_handoff(graph_def, factory, {key: lookup})
+
+        assert result["response"] == "answer"
+        lookup.assert_called_once_with({})
+        assert {
+            tool.name for tool in models["router"].bind_tools.call_args.args[0]
+        } == {
+            "transfer_to_butler_2",
+            "transfer_to_butler",
+        }
+        assert ("ai", "[Tool call] transfer-to-butler {}") in _sent(models["butler"])
+        assert ("human", "[Tool result] transfer-to-butler: clue") in _sent(
+            models["butler"]
+        )
+
+    @pytest.mark.asyncio
     async def test_own_tool_loop_stays_native(self) -> None:
         """Only the history from before a node was entered is rewritten: a node's
         own tool call and its result reach its next model call unchanged."""

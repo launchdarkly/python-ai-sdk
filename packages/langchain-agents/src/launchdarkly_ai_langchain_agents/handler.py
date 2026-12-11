@@ -47,10 +47,12 @@ from .spans import (
     finish_root_span,
     mark_ok,
     parent_context_of,
+    span_messages,
     start_root_span,
     succeed_span,
     to_tool_definitions,
 )
+from .tool_names import nova_tool_aliases
 
 #: Handler-owned, per model class. The handler always sets the model itself, and each
 #: class exposes that one constructor field under two names (the field and its alias), so a
@@ -404,6 +406,7 @@ _CHAT_BEDROCK_CONVERSE_EXCLUDED_KEYS = _LANGCHAIN_RUNTIME_KEYS | {
 def _build_agent_tools(
     config_tools: dict[str, Any],
     tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
+    aliases: Mapping[str, str] | None = None,
 ) -> list[Any]:
     import importlib
 
@@ -432,7 +435,7 @@ def _build_agent_tools(
             return tool_result_string(result)
 
         t = tool_fn(
-            name,
+            aliases.get(name, name) if aliases else name,
             _handler,
             description=tool_cfg.get("description", ""),
             args_schema=schema,
@@ -720,11 +723,14 @@ def _create_langchain_agents_handler(
 
         initial_messages = _build_initial_messages(config, user_input, vs, history)
 
+        aliases = nova_tool_aliases(config)
+        tool_keys = {alias: key for key, alias in aliases.items()}
         span_callbacks = build_span_callbacks(
             config,
             parent,
             capture_content,
             to_tool_definitions(config.get("tools") or {}),
+            tool_keys,
         )
 
         try:
@@ -741,7 +747,7 @@ def _create_langchain_agents_handler(
             base_model = await _resolve_base_model(config, llm)
 
             create_agent = importlib.import_module("langchain.agents").create_agent
-            tools = _build_agent_tools(config.get("tools") or {}, th)
+            tools = _build_agent_tools(config.get("tools") or {}, th, aliases)
             agent = create_agent(
                 base_model,
                 tools,
@@ -775,7 +781,7 @@ def _create_langchain_agents_handler(
             set_output_content_attributes(
                 span,
                 capture_content,
-                lang_chain_span_messages([last_msg])[1]
+                span_messages([last_msg], tool_keys)[1]
                 if last_msg is not None
                 else [
                     SpanMessage(
@@ -874,8 +880,14 @@ async def _stream_gen(
     system_prompt = _extract_system_prompt(config, variables)
     initial_messages = _build_initial_messages(config, user_input, variables, history)
 
+    aliases = nova_tool_aliases(config)
+    tool_keys = {alias: key for key, alias in aliases.items()}
     span_callbacks = build_span_callbacks(
-        config, parent, capture_content, to_tool_definitions(config.get("tools") or {})
+        config,
+        parent,
+        capture_content,
+        to_tool_definitions(config.get("tools") or {}),
+        tool_keys,
     )
     ended: set[int] = set()
 
@@ -898,7 +910,7 @@ async def _stream_gen(
         base_model = await _resolve_base_model(config, llm)
 
         create_agent = importlib.import_module("langchain.agents").create_agent
-        tools = _build_agent_tools(config.get("tools") or {}, tool_handlers)
+        tools = _build_agent_tools(config.get("tools") or {}, tool_handlers, aliases)
         agent = create_agent(
             base_model,
             tools,
@@ -936,7 +948,9 @@ async def _stream_gen(
                                 continue
                             call_id = str(tc.get("id") or tc.get("name") or "")
                             name = str(tc.get("name") or "")
-                            for rich in emitter.tool_start(call_id, name):
+                            for rich in emitter.tool_start(
+                                call_id, tool_keys.get(name, name)
+                            ):
                                 yield rich
                             for rich in emitter.tool_end(
                                 call_id, arguments=tc.get("args")
