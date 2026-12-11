@@ -691,7 +691,9 @@ each node's model call is counted as its own run: `$ld:ai:generation:*`, `$ld:ai
 node's own tool loop is part of the same entry, so it keeps the entry's `runId`. In the Agents SDK
 adapters (`openai-agents`, `litellm-agents`), a handoff target's entry starts at the handoff or its
 start hook, whichever fires first, and ends at `on_agent_end` or at a handoff out, so entering the
-node again mints a new `runId` even without a second start hook. The graph-level events, including
+node again mints a new `runId` even without a second start hook. Either end tracks the entry's
+`$ld:ai:generation:success`: the SDK fires `on_agent_end` only for the agent that gives the final
+output, so a node that hands off is tracked at the handoff. The graph-level events, including
 `$ld:ai:graph:node` and the handoff events, and the `launchdarkly.graph` span carry the graph's
 `runId`.
 

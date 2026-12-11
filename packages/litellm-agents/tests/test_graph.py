@@ -718,6 +718,7 @@ class TestNativeGraphTelemetry:
         client = await self._invoke(self._agents(run))
         assert self._events(client) == [
             ("$ld:ai:graph:node", "root"),
+            ("$ld:ai:generation:success", "root"),
             ("$ld:ai:graph:node", "child"),
             ("$ld:ai:graph:handoff_success", "root"),
             ("$ld:ai:generation:success", "child"),
@@ -774,7 +775,6 @@ class TestNativeGraphTelemetry:
 
         async def fire(hooks: Any, root: Any, child: Any) -> None:
             await hooks.on_agent_start(None, root)
-            await hooks.on_agent_end(None, root, "handing off")
             await hooks.on_handoff(None, root, child)
             await hooks.on_agent_start(None, child)
             await hooks.on_agent_end(None, child, "done")
@@ -791,8 +791,8 @@ class TestNativeGraphTelemetry:
     async def test_handoff_target_without_a_start_hook_gets_its_own_run_id(
         self,
     ) -> None:
-        """The handoff mints the target's run id, so the target is tracked under its
-        own run even when the Agents SDK starts it without a start hook."""
+        """The handoff ends the root's entry and mints the target's run id, so each
+        is tracked under its own run even when the Agents SDK fires no start hook."""
 
         async def fire(hooks: Any, root: Any, child: Any) -> None:
             await hooks.on_handoff(None, root, child)
@@ -800,10 +800,11 @@ class TestNativeGraphTelemetry:
 
         (track_calls,), (graph_run_id,) = await self._run_with_hooks(fire)
 
-        (generation,) = [d for e, d in track_calls if e == "$ld:ai:generation:success"]
-        assert generation["configKey"] == "child"
-        assert generation["runId"]
-        assert generation["runId"] != graph_run_id
+        generations = [d for e, d in track_calls if e == "$ld:ai:generation:success"]
+        assert [d["configKey"] for d in generations] == ["root", "child"]
+        run_ids = {d["runId"] for d in generations}
+        assert len(run_ids) == 2
+        assert graph_run_id not in run_ids
 
     @staticmethod
     def _assert_three_entries_three_run_ids(
@@ -821,10 +822,8 @@ class TestNativeGraphTelemetry:
 
         async def fire(hooks: Any, root: Any, child: Any) -> None:
             await hooks.on_agent_start(None, root)
-            await hooks.on_agent_end(None, root, "handing off")
             await hooks.on_handoff(None, root, child)
             await hooks.on_agent_start(None, child)
-            await hooks.on_agent_end(None, child, "handing back")
             await hooks.on_handoff(None, child, root)
             await hooks.on_agent_start(None, root)
             await hooks.on_agent_end(None, root, "done")
@@ -840,10 +839,8 @@ class TestNativeGraphTelemetry:
 
         async def fire(hooks: Any, root: Any, child: Any) -> None:
             await hooks.on_agent_start(None, root)
-            await hooks.on_agent_end(None, root, "handing off")
             await hooks.on_handoff(None, root, child)
             await hooks.on_agent_start(None, child)
-            await hooks.on_agent_end(None, child, "handing back")
             await hooks.on_handoff(None, child, root)
             await hooks.on_agent_end(None, root, "done")
 
@@ -941,3 +938,125 @@ class TestNativeGraphForwarding:
         assert factory_parameters == {"temperature": 0.1}
         assert settings.temperature == 0.1
         assert not find_leaks((settings, run_kwargs))
+
+
+class TestNativeGraphRunIdsOnTheRealSdk:
+    """The real ``agents`` package fires the hooks; only the model is fake. An agent
+    that hands off gets ``on_handoff`` and no ``on_agent_end``, so the handoff must
+    end its entry and track its generation."""
+
+    @staticmethod
+    async def _run(root_calls_tool: bool) -> tuple[list[tuple[str, Any]], Any]:
+        from agents import ModelResponse, Usage
+        from agents.models.interface import Model
+        from openai.types.responses import (
+            ResponseFunctionToolCall,
+            ResponseOutputMessage,
+            ResponseOutputText,
+        )
+
+        def _call(name: str, call_id: str) -> Any:
+            return ResponseFunctionToolCall(
+                id=f"fc-{call_id}",
+                call_id=call_id,
+                type="function_call",
+                name=name,
+                arguments="{}",
+            )
+
+        class _FakeModel(Model):
+            """root: optionally calls ``lookup``, then hands off to child. child
+            answers."""
+
+            def __init__(self, node: str) -> None:
+                self.node = node
+
+            async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+                items = kwargs["input"] if "input" in kwargs else args[1]
+                items = items if isinstance(items, list) else []
+                handoffs = kwargs["handoffs"] if "handoffs" in kwargs else args[5]
+                looked_up = any(
+                    isinstance(i, dict) and i.get("type") == "function_call_output"
+                    for i in items
+                )
+                output: list[Any]
+                if self.node == "root" and root_calls_tool and not looked_up:
+                    output = [_call("lookup", "c1")]
+                elif self.node == "root":
+                    output = [_call(handoffs[0].tool_name, "c2")]
+                else:
+                    output = [
+                        ResponseOutputMessage(
+                            id="m1",
+                            type="message",
+                            role="assistant",
+                            status="completed",
+                            content=[
+                                ResponseOutputText(
+                                    type="output_text", text="done", annotations=[]
+                                )
+                            ],
+                        )
+                    ]
+                return ModelResponse(output=output, usage=Usage(), response_id=None)
+
+            def stream_response(self, *args: Any, **kwargs: Any) -> Any:
+                raise NotImplementedError
+
+        definition = _definition()
+        assert definition.root is not None
+        if root_calls_tool:
+            definition.root.config["tools"] = {
+                "lookup": {
+                    "description": "Look up",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": False,
+                    },
+                }
+            }
+
+        span = MagicMock()
+        fake_trace = MagicMock()
+        fake_trace.get_tracer.return_value.start_span.return_value = span
+        with (
+            patch.object(native_graph_mod, "get_client") as get_client,
+            patch.object(native_graph_mod, "to_ld_context", lambda _c, ctx: ctx),
+            patch.object(native_graph_mod, "trace", fake_trace),
+            patch.object(native_graph_mod, "_HAS_OTEL", True),
+        ):
+            result = await to_litellm_agents(
+                _definition_awaitable_from(definition),
+                opts={
+                    "model_factory": lambda name, _params: _FakeModel(
+                        "root" if name.startswith("anthropic/") else "child"
+                    ),
+                    "tool_handlers": {"lookup": lambda _args: "clue"},
+                    "context": {"key": "u"},
+                },
+            ).invoke("hello")
+
+        assert result["response"] == "done"
+        client = get_client.return_value
+        graph_run_ids = [
+            c.args[1]
+            for c in span.set_attribute.call_args_list
+            if c.args[0] == "launchdarkly.run.id"
+        ]
+        return [(c.args[0], c.args[2]) for c in client.track.call_args_list], (
+            graph_run_ids[0]
+        )
+
+    @pytest.mark.parametrize("root_calls_tool", [False, True])
+    async def test_a_node_that_hands_off_is_tracked_under_its_own_run_id(
+        self, root_calls_tool: bool
+    ) -> None:
+        track_calls, graph_run_id = await self._run(root_calls_tool)
+
+        generations = [d for e, d in track_calls if e == "$ld:ai:generation:success"]
+        assert [d["configKey"] for d in generations] == ["root", "child"]
+        assert "$ld:ai:graph:handoff_success" in [e for e, _ in track_calls]
+        _assert_each_node_has_its_own_run_id(
+            track_calls, graph_run_id, "litellm-graph", {"root", "child"}
+        )

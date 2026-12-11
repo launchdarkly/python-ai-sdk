@@ -241,42 +241,47 @@ def to_litellm_agents(
                         1,
                     )
 
+            def _end_entry(node_key: str) -> None:
+                """Ends the node's current entry: tracks its generation under the
+                entry's run id and clears the id."""
+                node_run_id = node_run_ids.pop(node_key, None)
+                if node_run_id is None:
+                    logger.warning(
+                        'Node "%s" ended without being entered; not tracking it',
+                        node_key,
+                    )
+                    return
+                node = graph.get_node(node_key) if ld_context else None
+                if ld_context and node:
+                    get_client().track(
+                        "$ld:ai:generation:success",
+                        ld_context,
+                        make_track_data(node, graph.key, node_run_id),
+                        1,
+                    )
+
             class _LDHooks(RunHooks):  # type: ignore[misc, valid-type]
+                # The Agents SDK calls on_agent_end only for the agent that gives
+                # the final output. An agent that hands off gets on_handoff
+                # instead, so the handoff ends its entry.
                 async def on_agent_end(
                     self, context: Any, agent: Any, output: Any
                 ) -> None:
                     node_key = agent_name_to_key.get(agent.name)
-                    if not node_key:
-                        return
-                    node_run_id = node_run_ids.pop(node_key, None)
-                    if node_run_id is None:
-                        logger.warning(
-                            'Node "%s" ended without being entered; not tracking it',
-                            node_key,
-                        )
-                        return
-                    if ld_context:
-                        node = graph.get_node(node_key)
-                        if node:
-                            get_client().track(
-                                "$ld:ai:generation:success",
-                                ld_context,
-                                make_track_data(node, graph.key, node_run_id),
-                                1,
-                            )
+                    if node_key:
+                        _end_entry(node_key)
 
                 async def on_handoff(
                     self, context: Any, from_agent: Any, to_agent: Any
                 ) -> None:
+                    from_key = agent_name_to_key.get(from_agent.name)
+                    if from_key:
+                        _end_entry(from_key)
                     to_key = agent_name_to_key.get(to_agent.name)
                     if to_key:
                         # A handoff always enters its target anew.
                         node_run_ids[to_key] = str(uuid.uuid4())
                     _enter(to_agent.name)
-                    from_key = agent_name_to_key.get(from_agent.name)
-                    if from_key and from_key != to_key:
-                        # Handing off ends the source's entry.
-                        node_run_ids.pop(from_key, None)
                     if from_key and ld_context:
                         from_node = graph.get_node(from_key)
                         if from_node:
