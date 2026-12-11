@@ -85,6 +85,7 @@ from .types import (
     EvaluationRef,
     EvaluationRunRef,
     GenerationConfig,
+    GitHubContext,
     ResolvedJudge,
     RunSummary,
     parse_verdict,
@@ -747,13 +748,21 @@ class EvaluationsRunner:
         project_key: str,
         evaluation_id: str,
         dataset_id: str | None,
+        github: GitHubContext | None = None,
     ) -> EvaluationRunRef:
         path = (
             f"projects/{segment(project_key)}/evaluations/{segment(evaluation_id)}/runs"
         )
-        body: dict[str, Any] = {"source": "api"}
+        body: dict[str, Any] = {"source": "github" if github else "api"}
         if dataset_id is not None:
             body["datasetId"] = dataset_id
+        if github:
+            if "repository" in github:
+                body["repository"] = github["repository"]
+            if "commit_sha" in github:
+                body["commitSha"] = github["commit_sha"]
+            if "pull_request_number" in github:
+                body["pullRequestNumber"] = github["pull_request_number"]
         raw = require_mapping(
             self._api.post(path, body=body),
             description="evaluation run",

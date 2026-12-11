@@ -9,6 +9,26 @@ import launchdarkly_ai_server.lifecycle as lifecycle_module
 import launchdarkly_ai_server.skills as skills_module
 from launchdarkly_ai_server import InMemorySkillStore
 
+_GITHUB_ACTIONS_VARIABLES = (
+    "GITHUB_ACTIONS",
+    "GITHUB_REPOSITORY",
+    "GITHUB_SHA",
+    "GITHUB_REF",
+    "GITHUB_EVENT_PATH",
+)
+
+
+@pytest.fixture(autouse=True)
+def _no_github_actions_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hide the GitHub Actions job this suite may run in.
+
+    Evaluation runs detect GitHub provenance from these variables. CI runs on
+    GitHub Actions, so without this every exact run-body assertion would see
+    the real job's repository and commit.
+    """
+    for name in _GITHUB_ACTIONS_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+
 
 @pytest.fixture
 def mock_ld_client() -> MagicMock:

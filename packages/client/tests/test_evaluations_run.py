@@ -6611,3 +6611,178 @@ async def test_run_does_not_raise_when_the_verdict_read_fails(
     assert any(
         "Could not read the verdict" in record.getMessage() for record in caplog.records
     )
+
+
+GITHUB_SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
+def set_github_actions_env(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> None:
+    env = {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_REPOSITORY": "launchdarkly/python-ai-sdk",
+        "GITHUB_SHA": GITHUB_SHA,
+        **overrides,
+    }
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+
+async def run_inline_with_github(
+    transport: SequencedTransport, **run_kwargs: Any
+) -> None:
+    async def handler(
+        config: dict[str, Any],
+        user_input: str | None,
+        tool_handlers: dict[str, Callable[..., Any]],
+        variables: dict[str, Any],
+    ) -> dict[str, Any]:
+        return {"output": "ok"}
+
+    await init_evaluations(
+        project_key="proj", api_key="token", transport=transport
+    ).run(
+        key="inline-eval",
+        dataset=[{"input": "hello"}],
+        handler=tagged(handler),
+        generation=INLINE_GENERATION,
+        **run_kwargs,
+    )
+
+
+def github_run_transport() -> SequencedTransport:
+    return SequencedTransport(
+        [*INLINE_ENSURE, INLINE_RUN, response(200, {}), inline_summary(1)]
+    )
+
+
+class TestRunCreateBodyFromGitHubActions:
+    @pytest.mark.asyncio
+    async def test_sends_github_source_and_detected_fields(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        set_github_actions_env(monkeypatch, GITHUB_REF="refs/pull/12/merge")
+        transport = github_run_transport()
+
+        await run_inline_with_github(transport)
+
+        assert evaluation_run_post(transport) == {
+            "source": "github",
+            "repository": "launchdarkly/python-ai-sdk",
+            "commitSha": GITHUB_SHA,
+            "pullRequestNumber": 12,
+        }
+
+    @pytest.mark.asyncio
+    async def test_reads_the_pull_request_number_from_the_event_file(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        event = tmp_path / "event.json"
+        event.write_text(json.dumps({"pull_request": {"number": 34}}), "utf-8")
+        set_github_actions_env(
+            monkeypatch, GITHUB_REF="refs/heads/main", GITHUB_EVENT_PATH=str(event)
+        )
+        transport = github_run_transport()
+
+        await run_inline_with_github(transport)
+
+        assert evaluation_run_post(transport)["pullRequestNumber"] == 34
+
+    @pytest.mark.asyncio
+    async def test_a_field_the_caller_sets_overrides_detection(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        set_github_actions_env(monkeypatch, GITHUB_REF="refs/pull/12/merge")
+        transport = github_run_transport()
+
+        await run_inline_with_github(
+            transport, github={"repository": "acme/app", "pull_request_number": 99}
+        )
+
+        assert evaluation_run_post(transport) == {
+            "source": "github",
+            "repository": "acme/app",
+            "commitSha": GITHUB_SHA,
+            "pullRequestNumber": 99,
+        }
+
+    @pytest.mark.asyncio
+    async def test_caller_fields_are_sent_outside_github_actions(self) -> None:
+        transport = github_run_transport()
+
+        await run_inline_with_github(transport, github={"commit_sha": "abc1234"})
+
+        assert evaluation_run_post(transport) == {
+            "source": "github",
+            "commitSha": "abc1234",
+        }
+
+    @pytest.mark.asyncio
+    async def test_false_sends_an_api_run_without_detecting(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        set_github_actions_env(monkeypatch, GITHUB_REF="refs/pull/12/merge")
+        monkeypatch.setattr(
+            "launchdarkly_ai_server.evaluations.module.detect_github_context",
+            MagicMock(side_effect=AssertionError("detected GitHub provenance")),
+        )
+        transport = github_run_transport()
+
+        await run_inline_with_github(transport, github=False)
+
+        assert evaluation_run_post(transport) == {"source": "api"}
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_event_file_does_not_fail_the_run(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        set_github_actions_env(
+            monkeypatch, GITHUB_EVENT_PATH=str(tmp_path / "missing.json")
+        )
+        transport = github_run_transport()
+
+        await run_inline_with_github(transport)
+
+        assert evaluation_run_post(transport) == {
+            "source": "github",
+            "repository": "launchdarkly/python-ai-sdk",
+            "commitSha": GITHUB_SHA,
+        }
+
+    @pytest.mark.asyncio
+    async def test_an_api_run_outside_github_actions_is_unchanged(self) -> None:
+        transport = github_run_transport()
+
+        await run_inline_with_github(transport)
+
+        assert evaluation_run_post(transport) == {"source": "api"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("github", "message"),
+        [
+            ("acme/app", r"github must be a mapping or False"),
+            (True, r"github must be a mapping or False"),
+            ({"repository": "not a repo"}, r"github\['repository'\]"),
+            (
+                {"repository": "a" * 100 + "/" + "b" * 100},
+                r"github\['repository'\]",
+            ),
+            ({"commit_sha": "ABC1234"}, r"github\['commit_sha'\]"),
+            ({"pull_request_number": 0}, r"github\['pull_request_number'\]"),
+            ({"pull_request_number": 1.5}, r"github\['pull_request_number'\]"),
+            ({"pull_request_number": True}, r"github\['pull_request_number'\]"),
+            (
+                {"pull_request_number": 2_147_483_648},
+                r"github\['pull_request_number'\]",
+            ),
+        ],
+    )
+    async def test_rejects_bad_option_values_before_any_network_io(
+        self, github: Any, message: str
+    ) -> None:
+        transport = github_run_transport()
+
+        with pytest.raises(EvaluationsError, match=message):
+            await run_inline_with_github(transport, github=github)
+
+        assert transport.requests == []

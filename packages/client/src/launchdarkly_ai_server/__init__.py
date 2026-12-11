@@ -40,6 +40,7 @@ from .evaluations import (
     GenerationConfig,
     GenerationMode,
     GenerationOverrides,
+    GitHubContext,
     Judge,
     RunSummary,
     Scorer,
@@ -334,6 +335,7 @@ __all__ = [  # noqa: RUF022
     "GenerationConfig",
     "GenerationMode",
     "GenerationOverrides",
+    "GitHubContext",
     "DatasetRow",
     "EvalTool",
     # Evaluations from Code: criteria
