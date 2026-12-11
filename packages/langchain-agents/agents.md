@@ -33,6 +33,7 @@ The handler is model-agnostic: it accepts any `BaseChatModel`. Without one, `_ma
 | `src/launchdarkly_ai_langchain_agents/handler.py` | All implementation — message building, LangGraph tool wiring, agent invocation, telemetry |
 | `src/launchdarkly_ai_langchain_agents/graph.py` | `langchain_graph()` convenience wrapper around `graph()` |
 | `src/launchdarkly_ai_langchain_agents/native_graph.py` | `to_lang_graph()` native graph adapter |
+| `src/launchdarkly_ai_langchain_agents/code_defined.py` | `resolve_langchain_prompt()`, `LangChainResolvedPrompt`, and `_ResolvedCallbackHandler` |
 | `src/launchdarkly_ai_langchain_agents/__init__.py` | Package exports |
 | `src/launchdarkly_ai_langchain_agents/_version.py` | `PACKAGE_NAME` and `__version__`, sent with `$ld:ai:sdk:info` and `$ld:ai:sdk:usage` |
 
@@ -52,6 +53,9 @@ def langchain_graph(key: str, options: dict | None = None, llm: BaseChatModel | 
 
 # Native graph adapter — builds a LangGraph StateGraph from a resolved GraphDefinition
 def to_lang_graph(def_promise: Awaitable[GraphDefinition], opts: LangChainNativeGraphOptions | None = None) -> NativeGraphRunner: ...
+
+# Code-defined prompt — the prompt, chat model and callbacks to pass to create_agent and the run
+async def resolve_langchain_prompt(prompt, *, key, context, linked_variation, model=None, **shared_options) -> LangChainResolvedPrompt: ...
 ```
 
 ---
@@ -145,6 +149,11 @@ Each node's chat model comes from `model_factory(node)` when the caller supplies
 Key implementation detail: `WorkflowState` is a `TypedDict` with an `Annotated[list[Any], add_messages]` field. Because `from __future__ import annotations` defers annotation evaluation, LangGraph's `StateGraph(WorkflowState)` calls `get_type_hints(WorkflowState)` which resolves `add_messages` in the **module's global namespace**. Therefore `add_messages` must be imported at module level — see Common Pitfalls below.
 
 ---
+
+### 8. Code-defined prompts (`resolve_langchain_prompt`)
+
+- **Returns pieces, not an agent**, because a compiled agent's system prompt is fixed at `create_agent`. A served non-linked variation's model is built with `_make_default_chat_model` (OpenAI, Anthropic, Bedrock) or `init_chat_model`; a build failure is the "cannot run" fallback.
+- **Callbacks.** `_ResolvedCallbackHandler` starts a run at each root chain start (`parent_run_id is None`), or at a bare chat model call with no parent, and maps every child event to its root. Each run gets its own `SpanCallbackHandler` from `spans.py`, sharing the run's usage accumulator, so the spans are the handler's. The root chain's end and error are exact, so no fallback is needed.
 
 ## OTel Setup
 

@@ -138,6 +138,24 @@ async def main():
 asyncio.run(main())
 ```
 
+### Code-defined prompts — `resolve_langchain_prompt()`
+
+A compiled agent's system prompt cannot change after `create_agent`, so this returns the pieces you pass to it, and callbacks for the run.
+
+```python
+from langchain.agents import create_agent
+from langchain_openai import ChatOpenAI
+from launchdarkly_ai_langchain_agents import resolve_langchain_prompt
+
+resolved = await resolve_langchain_prompt(
+    SYSTEM_PROMPT, model=ChatOpenAI(model="gpt-5-mini"), key="helper", context=user, linked_variation="code"
+)
+agent = create_agent(resolved.model, tools, system_prompt=resolved.prompt)
+result = await agent.ainvoke({"messages": [("user", question)]}, config={"callbacks": resolved.callbacks})
+```
+
+`LangChainResolvedPrompt` has `prompt`, `model`, `callbacks`, `source` and `variation_key`. On the linked variation you get your prompt and model back. On another variation you get its prompt and a chat model built from its provider, model and parameters, as the handler builds one; a provider with no installed integration means your values run instead. The variation's tools are not applied, because you bind your own. Each root run that gets the callbacks is one AI run, and a failure is tracked exactly. On `fallback`, `callbacks` is empty.
+
 ## How It Works
 
 - Uses the system prompt and conversation history defined in your LaunchDarkly flag config.

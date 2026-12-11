@@ -6,4 +6,12 @@ LangChainNativeGraphOptions(TypedDict, total=False)  [class]
   context: LDContext
   model_factory: Callable[[GraphNode], Any]
   tool_handlers: Mapping[str, Callable[..., Any] | NativeTool]
+LangChainResolvedPrompt  [class, @dataclass(frozen=True)]
+  __init__(prompt: str | list[dict[str, Any]], model: Any, callbacks: list[Any] = list(), source: ResolvedSource = 'fallback', variation_key: str | None = None)
+  callbacks: list[Any] = field(default_factory=list)
+  model: Any
+  prompt: str | list[dict[str, Any]]
+  source: ResolvedSource = 'fallback'
+  variation_key: str | None = None
+resolve_langchain_prompt(prompt: str | list[dict[str, Any]], *, key: str, context: LDContext, linked_variation: str, model: Any = None, variables: Mapping[str, Any] | None = None, handlers: Sequence[ProviderHandler] | None = None, skip_judges: bool = False, on_judge_task: Callable[[JudgeTask], Any] | None = None, skip_shadows: bool = False, on_shadow_task: Callable[[ShadowTask], Any] | None = None, shadow_timeout_s: float = 30.0, capture_content: bool | None = None, run_timeout_s: float = 600.0) -> LangChainResolvedPrompt  [async]
 to_lang_graph(def_promise: Awaitable[GraphDefinition], opts: LangChainNativeGraphOptions | None = None) -> NativeGraphRunner
