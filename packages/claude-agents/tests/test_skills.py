@@ -677,6 +677,9 @@ CONTEXT = {"kind": "user", "key": "user-1"}
 async def ld_client() -> Any:
     await shutdown()
     client = MagicMock()
+    client.variation_detail = (
+        None  # no variation_detail: config() reads variation() and runs no shadows
+    )
     client.track = MagicMock()
     client.flush = MagicMock()
     client.close = MagicMock()

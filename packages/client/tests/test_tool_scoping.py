@@ -51,6 +51,9 @@ def _variation(tools: dict[str, Any] | None) -> dict[str, Any]:
 @pytest.fixture
 def mock_ld_client() -> Any:
     client = MagicMock()
+    client.variation_detail = (
+        None  # no variation_detail: config() reads variation() and runs no shadows
+    )
     client.track = MagicMock()
     client.flush = AsyncMock()
     client.close = AsyncMock()

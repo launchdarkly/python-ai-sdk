@@ -98,10 +98,11 @@ from launchdarkly_ai_server import (
 ```
 
 An experimental feature is exported only from its module under
-`launchdarkly_ai_server.experimental`, and its names may change in a minor release. Shadow
-requests (`shadow_config`, `run_shadow`) are experimental. No core public type, function or `init_client` option may name an
-experimental feature. Agent Skills and Evaluations from Code are core and are exported from
-the package root. `lifecycle` imports no Evaluations from Code module. For Agent Skills,
+`launchdarkly_ai_server.experimental`, and its names may change in a minor release. No core
+public type, function or `init_client` option may name an experimental feature. Agent Skills,
+Evaluations from Code and shadow requests are core and are exported from the package root.
+`launchdarkly_ai_server.experimental.shadow_requests` is a deprecated wrapper over core shadow
+requests, kept until the next major release; core never imports it. `lifecycle` imports no Evaluations from Code module. For Agent Skills,
 `shutdown` still reaches its state only through an internal hook (it clears the skill store),
 and an error there is logged, never raised into `shutdown`.
 

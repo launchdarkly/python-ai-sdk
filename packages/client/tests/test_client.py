@@ -34,6 +34,9 @@ def _generation_calls(client: MagicMock) -> list[Any]:
 
 def _make_client(response: Any = "Hello", usage: dict | None = None) -> MagicMock:
     c = MagicMock()
+    c.variation_detail = (
+        None  # no variation_detail: config() reads variation() and runs no shadows
+    )
     c.track = MagicMock()
     c.flush = AsyncMock()
     c.close = AsyncMock()

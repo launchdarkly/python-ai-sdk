@@ -8,9 +8,15 @@ from .agui import StableProjector, judge_completed_stream
 from .conversation import bind_conversation_id
 from .judge_scoring import judge_text
 from .judges import _build_judge_tasks, run_judges
-from .lifecycle import extract_variation
 from .registry import resolve_handlers, resolve_tools
 from .sdk_usage import report_usage
+from .shadows import (
+    _check_timeout,
+    _Evaluation,
+    _prepare_tasks,
+)
+from .shadows import _evaluate as _evaluate_with_shadows
+from .shadows import _start as _start_shadows
 from .tracking import execute_and_stream, execute_and_track
 from .types import (
     AiConfigRep,
@@ -18,31 +24,17 @@ from .types import (
     NativeTool,
     ProviderHandler,
     ProviderResponse,
+    ShadowTask,
     StreamEvent,
     VariationMeta,
 )
 from .utils import (
-    parse_json_with_possible_fences,
+    _resolve_output_format_response,
     select_handler,
     to_usage_dict,
 )
 
-
-def _resolve_output_format_response(
-    raw_response: Any, output_format: dict[str, Any] | None
-) -> Any:
-    """
-    Attempts to parse JSON from *raw_response* when ``output_format`` is set.
-    Returns the parsed dict when successful, or the raw string when the model
-    did not produce valid JSON (best-effort — agents and streaming responses
-    cannot guarantee structured output).
-    """
-    if not output_format:
-        return raw_response if raw_response is not None else ""
-    if not isinstance(raw_response, str):
-        return raw_response
-    parsed = parse_json_with_possible_fences(raw_response)
-    return parsed if parsed is not None else raw_response
+_PENDING_SHADOWS = "__ld_pending_shadows"
 
 
 class ConfigInstance:
@@ -55,12 +47,16 @@ class ConfigInstance:
         tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None,
         registry: Any,  # Registry | None
         skip_judges: bool = False,
+        skip_shadows: bool = False,
+        shadow_timeout_s: float = 30.0,
     ) -> None:
         self._key = key
         self._handler = handler
         self._tool_handlers = tool_handlers
         self._registry = registry
         self._skip_judges = skip_judges
+        self._skip_shadows = skip_shadows
+        self._shadow_timeout_s = shadow_timeout_s
 
     def _normalize_handlers(self) -> list[ProviderHandler] | None:
         if self._handler is None:
@@ -69,8 +65,40 @@ class ConfigInstance:
             return self._handler
         return [self._handler]
 
-    async def _evaluate(self, context: LDContext) -> dict[str, Any]:
-        return await extract_variation(self._key, context)
+    async def _evaluate(self, context: LDContext) -> _Evaluation:
+        """Evaluates the AI Config once, with its reason, so the shadows of the
+        matched rule or fallthrough can be selected from the same evaluation."""
+        return await _evaluate_with_shadows(self._key, context)
+
+    def _shadows(
+        self,
+        evaluation: _Evaluation,
+        primary_track_data: dict[str, Any] | None,
+        handlers: list[ProviderHandler],
+        user_input: str | None,
+        context: LDContext,
+        variables: dict[str, Any] | None,
+        history: list[dict[str, Any]] | None,
+    ) -> list[ShadowTask] | None:
+        """Selects the sampled shadows of a served call that succeeded.
+
+        Starts them in the background and returns ``None``, or with
+        ``skip_shadows`` returns them without running any."""
+        tasks = _prepare_tasks(
+            config_key=self._key,
+            evaluation=evaluation,
+            primary_track_data=primary_track_data,
+            handlers=handlers,
+            user_input=user_input,
+            context=context,
+            variables=variables,
+            history=history,
+            timeout_s=self._shadow_timeout_s,
+        )
+        if self._skip_shadows:
+            return tasks
+        _start_shadows(tasks, handlers)
+        return None
 
     async def invoke(
         self,
@@ -94,7 +122,8 @@ class ConfigInstance:
         )
         resolved_tools = resolve_tools(self._registry, self._tool_handlers)
 
-        variation = await self._evaluate(context)
+        evaluation = await self._evaluate(context)
+        variation = evaluation.variation
         config: AiConfigRep = variation["config"]
         meta: VariationMeta = variation["meta"]
 
@@ -145,6 +174,15 @@ class ConfigInstance:
                 usage=usage_obj,
                 judge_tasks=judge_tasks,
                 track_data=track_data,
+                shadow_tasks=self._shadows(
+                    evaluation,
+                    track_data,
+                    resolved_handler_list,
+                    user_input,
+                    context,
+                    variables,
+                    history,
+                ),
             )
 
         judge_results = await run_judges(
@@ -163,6 +201,15 @@ class ConfigInstance:
             usage=usage_obj,
             judge_results=judge_results if judge_results else None,
             track_data=track_data,
+            shadow_tasks=self._shadows(
+                evaluation,
+                track_data,
+                resolved_handler_list,
+                user_input,
+                context,
+                variables,
+                history,
+            ),
         )
 
     def stream(
@@ -214,7 +261,8 @@ class ConfigInstance:
         )
         resolved_tools = resolve_tools(self._registry, self._tool_handlers)
 
-        variation = await self._evaluate(context)
+        evaluation = await self._evaluate(context)
+        variation = evaluation.variation
         config: AiConfigRep = variation["config"]
         meta: VariationMeta = variation["meta"]
 
@@ -248,6 +296,14 @@ class ConfigInstance:
             )
         ) as source:
             async for event in source:
+                if event.get("type") == "done":
+                    sink[_PENDING_SHADOWS] = (
+                        evaluation,
+                        event.get("track_data"),
+                        user_input,
+                        variables,
+                        history,
+                    )
                 yield event
 
     async def _judge_stream(
@@ -257,8 +313,27 @@ class ConfigInstance:
         user_input: str | None,
         context: LDContext,
     ) -> dict[str, Any]:
-        """Run a finished stream's judges. Every stream reader calls this."""
-        return await judge_completed_stream(self, sink, done, user_input, context)
+        """Run a finished stream's judges, then its shadows. Every stream reader
+        calls this. With ``skip_shadows`` the shadow tasks are left in *sink* under
+        ``"shadow_tasks"``."""
+        judge_results = await judge_completed_stream(
+            self, sink, done, user_input, context
+        )
+        pending = sink.pop(_PENDING_SHADOWS, None)
+        if pending is not None:
+            evaluation, track_data, user_input, variables, history = pending
+            tasks = self._shadows(
+                evaluation,
+                track_data,
+                sink.get("handlers") or [],
+                user_input,
+                context,
+                variables,
+                history,
+            )
+            if tasks is not None:
+                sink["shadow_tasks"] = tasks
+        return judge_results
 
     async def _stream_events(
         self,
@@ -281,12 +356,15 @@ class ConfigInstance:
             judge_results = await self._judge_stream(
                 sink, done_event, user_input, context
             )
-            yield {
+            done: StreamEvent = {
                 "type": "done",
                 "response": done_event.get("response", ""),
                 "usage": done_event.get("usage"),
                 "judge_results": judge_results if judge_results else None,
             }
+            if self._skip_shadows:
+                done["shadow_tasks"] = sink.get("shadow_tasks", [])
+            yield done
 
 
 class _InternalConfigInstance(ConfigInstance):
@@ -322,6 +400,8 @@ def config(
     tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
     registry: Any = None,
     skip_judges: bool = False,
+    skip_shadows: bool = False,
+    shadow_timeout_s: float = 30.0,
 ) -> ConfigInstance:
     """
     Creates a ``ConfigInstance`` bound to *key*. Accepts a single handler or a
@@ -334,13 +414,26 @@ def config(
     ``.invoke()`` / ``.stream()``. When set, ``invoke()`` returns
     ``judge_tasks: list[JudgeTask]`` — pre-packaged tasks ready for a background
     thread calling ``run_judge(task, handlers)``.
+
+    When the matched targeting rule or the fallthrough has shadows attached and the
+    context is in a shadow's sample, each sampled shadow runs the same input on its
+    own variation in the background once the served call succeeds, with no tools
+    and with its own judges, under ``$ld:ai-shadow:*`` event keys. A shadow never
+    delays or changes the served response. Each one gets *shadow_timeout_s*
+    seconds. Pass ``skip_shadows=True`` to run none: ``invoke()`` then returns
+    ``shadow_tasks: list[ShadowTask]`` to run later with
+    ``run_shadow(task, handlers)``, and the final ``stream()`` event carries them
+    under ``"shadow_tasks"``.
     """
+    _check_timeout(shadow_timeout_s)
     return ConfigInstance(
         key=key,
         handler=handler,
         tool_handlers=tool_handlers,
         registry=registry,
         skip_judges=skip_judges,
+        skip_shadows=skip_shadows,
+        shadow_timeout_s=shadow_timeout_s,
     )
 
 
@@ -351,12 +444,17 @@ def _config(
     tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
     registry: Any = None,
     skip_judges: bool = False,
+    skip_shadows: bool = False,
+    shadow_timeout_s: float = 30.0,
 ) -> ConfigInstance:
     """Non-reporting :func:`config` for SDK wrappers."""
+    _check_timeout(shadow_timeout_s)
     return _InternalConfigInstance(
         key=key,
         handler=handler,
         tool_handlers=tool_handlers,
         registry=registry,
         skip_judges=skip_judges,
+        skip_shadows=skip_shadows,
+        shadow_timeout_s=shadow_timeout_s,
     )

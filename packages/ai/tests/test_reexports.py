@@ -38,3 +38,10 @@ class TestReexports:
 
         for name in ("init_evaluations", "EvalTool", "Judge", "Scorer", "DatasetRow"):
             assert getattr(barrel, name) is getattr(server, name), name
+
+    def test_shadow_requests_are_reexported(self) -> None:
+        server = importlib.import_module("launchdarkly_ai_server")
+        barrel = importlib.import_module("launchdarkly_ai_python")
+
+        for name in ("run_shadow", "ShadowTask", "ShadowResult"):
+            assert getattr(barrel, name) is getattr(server, name), name

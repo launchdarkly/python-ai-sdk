@@ -1,4 +1,4 @@
-"""Tests for experimental shadow requests (``shadow_config``)."""
+"""Tests for shadow requests, run by ``config()``."""
 
 import asyncio
 import contextlib
@@ -24,19 +24,16 @@ import launchdarkly_ai_server.client as client_module
 import launchdarkly_ai_server.lifecycle as lifecycle_module
 from launchdarkly_ai_server import (
     ProviderHandler,
+    ShadowResult,
+    ShadowTask,
     agui,
     config,
     conversation_id,
+    run_shadow,
     shutdown,
 )
+from launchdarkly_ai_server import shadows as sr
 from launchdarkly_ai_server.conversation import _conversation_id_from
-from launchdarkly_ai_server.experimental import shadow_requests as sr
-from launchdarkly_ai_server.experimental.shadow_requests import (
-    ShadowResult,
-    ShadowTask,
-    run_shadow,
-    shadow_config,
-)
 from launchdarkly_ai_server.sdk_usage import reset_sdk_usage
 from launchdarkly_ai_server.shutdown_hooks import _hooks
 from launchdarkly_ai_server.utils import set_ld_span_attributes
@@ -276,7 +273,7 @@ async def _invoke(
     _use(client)
     a = a or _Recorder("TestProvider", "real answer")
     b = b or _Recorder("ShadowProvider", "shadow answer")
-    response = await shadow_config(
+    response = await config(
         key="flag", handler=[a.handler, b.handler], **shadow_args
     ).invoke(user_input, CONTEXT, {"topic": "x"}, history)
     await sr._wait_for_shadows_for_testing()
@@ -284,54 +281,122 @@ async def _invoke(
 
 
 async def _deferred_task(client: MagicMock) -> ShadowTask:
-    tasks: list[ShadowTask] = []
-    await _invoke(client, on_task=tasks.append)
-    assert len(tasks) == 1
-    return tasks[0]
+    response, _, _ = await _invoke(client, skip_shadows=True)
+    assert len(response.shadow_tasks) == 1
+    return response.shadow_tasks[0]
 
 
 class TestPlainConfig:
-    async def test_config_never_calls_variation_detail_or_runs_shadows(self) -> None:
+    """Shadows are core: plain ``config()`` runs them."""
+
+    async def test_config_invoke_runs_shadows_in_the_background(self) -> None:
         client = _use(_make_client(_variation_a()))
         a = _Recorder("TestProvider", "real answer")
-        b = _Recorder("ShadowProvider")
+        b = _Recorder("ShadowProvider", "shadow answer")
         response = await config(key="flag", handler=[a.handler, b.handler]).invoke(
             "hi", CONTEXT
         )
+        assert response.shadow_tasks is None
         await sr._wait_for_shadows_for_testing()
         assert response.response == "real answer"
-        client.variation.assert_called_once()
-        client.variation_detail.assert_not_called()
-        assert b.calls == []
-        assert _shadow_events(client) == []
+        client.variation_detail.assert_called_once()
+        client.variation.assert_not_called()
+        assert len(b.calls) == 1
+        assert b.calls[0]["input"] == "hi"
+        assert not b.calls[0]["tools"]
+        assert {n for n, _ in _shadow_events(client)} >= {
+            "$ld:ai-shadow:generation:success",
+            "$ld:ai-shadow:duration:total",
+        }
+        assert all(d["isShadow"] is True for _, d in _shadow_events(client))
 
-    async def test_config_stream_never_runs_shadows(self) -> None:
+    async def test_config_stream_runs_shadows(self) -> None:
         client = _use(_make_client(_variation_a()))
         a = _Recorder("TestProvider", "real answer")
         b = _Recorder("ShadowProvider")
-        async for _ in config(key="flag", handler=[a.handler, b.handler]).stream(
-            "hi", CONTEXT
-        ):
-            pass
+        events = [
+            e
+            async for e in config(key="flag", handler=[a.handler, b.handler]).stream(
+                "hi", CONTEXT
+            )
+        ]
         await sr._wait_for_shadows_for_testing()
-        client.variation_detail.assert_not_called()
-        assert b.calls == []
+        assert "shadow_tasks" not in events[-1]
+        client.variation_detail.assert_called_once()
+        assert len(b.calls) == 1
 
-    def test_root_exports_no_shadow_names(self) -> None:
-        for name in ("shadow_config", "run_shadow", "ShadowTask", "ShadowResult"):
-            assert name not in launchdarkly_ai_server.__all__
-            assert not hasattr(launchdarkly_ai_server, name)
+    async def test_skip_shadows_returns_tasks_and_runs_nothing(self) -> None:
+        client = _use(_make_client(_variation_a()))
+        a = _Recorder("TestProvider", "real answer")
+        b = _Recorder("ShadowProvider")
+        response = await config(
+            key="flag", handler=[a.handler, b.handler], skip_shadows=True
+        ).invoke("hi", CONTEXT)
+        await sr._wait_for_shadows_for_testing()
+        assert not sr._running
+        assert b.calls == []
+        assert _shadow_events(client) == []
+        assert [t.shadow_request_id for t in response.shadow_tasks] == ["shadow-1"]
+        result = await run_shadow(response.shadow_tasks[0], [b.handler])
+        assert result.error is None
+        assert len(b.calls) == 1
+
+    async def test_skip_shadows_without_a_sampled_shadow_returns_an_empty_list(
+        self,
+    ) -> None:
+        _use(_make_client(_variation_a(shadows={})))
+        a = _Recorder("TestProvider", "real answer")
+        response = await config(
+            key="flag", handler=a.handler, skip_shadows=True
+        ).invoke("hi", CONTEXT)
+        assert response.shadow_tasks == []
+
+    async def test_skip_shadows_stream_puts_tasks_on_the_done_event(self) -> None:
+        _use(_make_client(_variation_a()))
+        a = _Recorder("TestProvider", "real answer")
+        b = _Recorder("ShadowProvider")
+        events = [
+            e
+            async for e in config(
+                key="flag", handler=[a.handler, b.handler], skip_shadows=True
+            ).stream("hi", CONTEXT)
+        ]
+        await sr._wait_for_shadows_for_testing()
+        assert b.calls == []
+        tasks = events[-1]["shadow_tasks"]
+        assert [t.shadow_request_id for t in tasks] == ["shadow-1"]
+
+    async def test_shadows_never_change_the_served_response(self) -> None:
+        value = _variation_a()
+        _use(_make_client(value))
+        a = _Recorder("TestProvider", "real answer")
+        with_shadows = await config(
+            key="flag", handler=[a.handler, _Recorder("ShadowProvider").handler]
+        ).invoke("hi", CONTEXT)
+        skipped = await config(
+            key="flag",
+            handler=[a.handler, _Recorder("ShadowProvider").handler],
+            skip_shadows=True,
+        ).invoke("hi", CONTEXT)
+        await sr._wait_for_shadows_for_testing()
+        assert with_shadows.response == skipped.response == "real answer"
+        assert with_shadows.usage == skipped.usage
+
+    def test_root_exports_the_shadow_names(self) -> None:
+        for name in ("run_shadow", "ShadowTask", "ShadowResult"):
+            assert name in launchdarkly_ai_server.__all__
+        assert launchdarkly_ai_server.run_shadow is run_shadow
+        assert "shadow_config" not in launchdarkly_ai_server.__all__
+
+    def test_config_takes_the_shadow_options(self) -> None:
+        import inspect
+
+        params = inspect.signature(config).parameters
+        assert params["skip_shadows"].default is False
+        assert params["shadow_timeout_s"].default == 30.0
 
 
 class TestCoreSeams:
-    def test_forwards_every_config_instance_option(self) -> None:
-        import inspect
-
-        from launchdarkly_ai_server.client import ConfigInstance
-
-        options = set(inspect.signature(ConfigInstance.__init__).parameters) - {"self"}
-        assert set(sr._Evaluated._FORWARDED) == options
-
     async def test_fetch_variation_reads_the_reason_only_when_asked(self) -> None:
         detail = SimpleNamespace(value={"v": 1}, reason={"kind": "FALLTHROUGH"})
         client = MagicMock()
@@ -380,7 +445,7 @@ class TestPrimary:
             provides_for=("TestProvider", "messages"),
             capture_content=True,
         )
-        await shadow_config(
+        await config(
             key="flag", handler=[capturing, _Recorder("ShadowProvider").handler]
         ).invoke("hi", CONTEXT)
         await sr._wait_for_shadows_for_testing()
@@ -393,7 +458,7 @@ class TestPrimary:
         a = _Recorder("TestProvider", error=RuntimeError("primary failed"))
         b = _Recorder("ShadowProvider")
         with pytest.raises(RuntimeError, match="primary failed"):
-            await shadow_config(key="flag", handler=[a.handler, b.handler]).invoke(
+            await config(key="flag", handler=[a.handler, b.handler]).invoke(
                 "hi", CONTEXT
             )
         await sr._wait_for_shadows_for_testing()
@@ -406,7 +471,7 @@ class TestPrimary:
         _use(_make_client(value))
         a = _Recorder("TestProvider")
         with pytest.raises(RuntimeError, match="disabled"):
-            await shadow_config(key="flag", handler=a.handler).invoke("hi", CONTEXT)
+            await config(key="flag", handler=a.handler).invoke("hi", CONTEXT)
 
     @pytest.mark.parametrize(
         "shadow_configuration",
@@ -517,14 +582,13 @@ class TestSelection:
     ) -> None:
         client = _use(_make_client(_variation_a()))
         a = _Recorder("TestProvider", "real answer")
-        tasks: list[ShadowTask] = []
         with caplog.at_level(logging.DEBUG, logger=sr.logger.name):
-            response = await shadow_config(
-                key="flag", handler=a.handler, on_task=tasks.append
+            response = await config(
+                key="flag", handler=a.handler, skip_shadows=True
             ).invoke("hi", CONTEXT)
         await sr._wait_for_shadows_for_testing()
         assert response.response == "real answer"
-        assert tasks == []
+        assert response.shadow_tasks == []
         assert _shadow_events(client) == []
         assert any("shadow-1" in m for m in caplog.messages)
 
@@ -559,9 +623,9 @@ class TestStream:
         b = _Recorder("ShadowProvider", "shadow answer")
         events = [
             e
-            async for e in shadow_config(
-                key="flag", handler=[a.handler, b.handler]
-            ).stream("hi", CONTEXT)
+            async for e in config(key="flag", handler=[a.handler, b.handler]).stream(
+                "hi", CONTEXT
+            )
         ]
         await sr._wait_for_shadows_for_testing()
         assert events[-1]["type"] == "done"
@@ -582,10 +646,7 @@ class TestStream:
         lifecycle_module._reset_for_testing()
         _use(_make_client(value))
         actual = [
-            e
-            async for e in shadow_config(key="flag", handler=a.handler).stream(
-                "hi", CONTEXT
-            )
+            e async for e in config(key="flag", handler=a.handler).stream("hi", CONTEXT)
         ]
         assert actual == expected
 
@@ -593,11 +654,13 @@ class TestStream:
         client = _use(_make_client(_variation_a()))
         a = _Recorder("TestProvider", "real answer")
         b = _Recorder("ShadowProvider")
-        tasks: list[ShadowTask] = []
-        async for _ in shadow_config(
-            key="flag", handler=[a.handler, b.handler], on_task=tasks.append
-        ).stream("hi", CONTEXT):
-            pass
+        events = [
+            e
+            async for e in config(
+                key="flag", handler=[a.handler, b.handler], skip_shadows=True
+            ).stream("hi", CONTEXT)
+        ]
+        tasks = events[-1]["shadow_tasks"]
         assert [t.shadow_request_id for t in tasks] == ["shadow-1"]
         assert b.calls == []
         primary_run_ids = {d["runId"] for _, d in _real_events(client)}
@@ -607,7 +670,6 @@ class TestStream:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _use(_make_client(_variation_a()))
-        tasks: list[ShadowTask] = []
         tasks_when_judged: list[int] = []
 
         async def judge(*args: Any) -> list[Any]:
@@ -615,15 +677,14 @@ class TestStream:
             return []
 
         monkeypatch.setattr(client_module, "judge_completed_stream", judge)
-        async for _ in shadow_config(
+        b = _Recorder("ShadowProvider")
+        tasks = b.calls
+        async for _ in config(
             key="flag",
-            handler=[
-                _Recorder("TestProvider", "real answer").handler,
-                _Recorder("ShadowProvider").handler,
-            ],
-            on_task=tasks.append,
+            handler=[_Recorder("TestProvider", "real answer").handler, b.handler],
         ).stream("hi", CONTEXT):
             pass
+        await sr._wait_for_shadows_for_testing()
         assert tasks_when_judged == [0]
         assert len(tasks) == 1
 
@@ -631,7 +692,6 @@ class TestStream:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _use(_make_client(_variation_a()))
-        tasks: list[ShadowTask] = []
         tasks_when_judged: list[int] = []
 
         async def judge(*args: Any) -> list[Any]:
@@ -639,16 +699,15 @@ class TestStream:
             return []
 
         monkeypatch.setattr(client_module, "judge_completed_stream", judge)
-        instance = shadow_config(
+        b = _Recorder("ShadowProvider")
+        tasks = b.calls
+        instance = config(
             key="flag",
-            handler=[
-                _Recorder("TestProvider", "real answer").handler,
-                _Recorder("ShadowProvider").handler,
-            ],
-            on_task=tasks.append,
+            handler=[_Recorder("TestProvider", "real answer").handler, b.handler],
         )
         async for _ in agui.stream(instance, "hi", CONTEXT):
             pass
+        await sr._wait_for_shadows_for_testing()
         assert tasks_when_judged == [0]
         assert len(tasks) == 1
 
@@ -657,7 +716,7 @@ class TestStream:
         a = _Recorder("TestProvider", "real answer")
         b = _Recorder("ShadowProvider")
         with conversation_id("conv-1"):
-            stream = shadow_config(key="flag", handler=[a.handler, b.handler]).stream(
+            stream = config(key="flag", handler=[a.handler, b.handler]).stream(
                 "hi", CONTEXT
             )
         async for _ in stream:
@@ -670,7 +729,7 @@ class TestStream:
         _use(_make_client(_variation_a()))
         a = _Recorder("TestProvider", "real answer")
         b = _Recorder("ShadowProvider")
-        instance = shadow_config(key="flag", handler=[a.handler, b.handler])
+        instance = config(key="flag", handler=[a.handler, b.handler])
         async for _ in agui.stream(instance, "hi", CONTEXT):
             pass
         await sr._wait_for_shadows_for_testing()
@@ -702,9 +761,7 @@ class TestRunning:
         a = _Recorder("TestProvider", "real answer")
         b = _Recorder("ShadowProvider", sleep_s=5)
         response = await asyncio.wait_for(
-            shadow_config(key="flag", handler=[a.handler, b.handler]).invoke(
-                "hi", CONTEXT
-            ),
+            config(key="flag", handler=[a.handler, b.handler]).invoke("hi", CONTEXT),
             timeout=1,
         )
         assert response.response == "real answer"
@@ -733,7 +790,7 @@ class TestRunning:
     @pytest.mark.parametrize("timeout_s", [0, -1, float("inf"), float("nan")])
     def test_timeout_must_be_finite_and_positive(self, timeout_s: float) -> None:
         with pytest.raises(ValueError):
-            shadow_config(key="flag", shadow_timeout_s=timeout_s)
+            config(key="flag", shadow_timeout_s=timeout_s)
 
     async def test_timeout_is_tracked_once(self) -> None:
         client = _make_client(_variation_a())
@@ -763,9 +820,7 @@ class TestRunning:
         _use(_make_client(_variation_a()))
         a = _Recorder("TestProvider", "real answer")
         b = _Recorder("ShadowProvider", sleep_s=5)
-        await shadow_config(key="flag", handler=[a.handler, b.handler]).invoke(
-            "hi", CONTEXT
-        )
+        await config(key="flag", handler=[a.handler, b.handler]).invoke("hi", CONTEXT)
         running = list(sr._running)
         assert running
         await shutdown()
@@ -776,38 +831,26 @@ class TestRunning:
     def test_shutdown_hook_is_registered(self) -> None:
         assert "Shadow requests" in _hooks
 
-    async def test_reports_only_shadow_config_usage(self) -> None:
+    async def test_background_shadows_report_only_config_usage(self) -> None:
         client = _make_client(_variation_a())
         await _invoke(client)
-        assert _usage_helpers(client) == ["experimental.shadowConfig"]
+        assert _usage_helpers(client) == ["client.config.invoke"]
 
 
 class TestDeferred:
-    async def test_on_task_receives_each_sampled_shadow_and_nothing_runs(
+    async def test_skip_shadows_returns_each_sampled_shadow_and_nothing_runs(
         self,
     ) -> None:
         shadows = {"fallthrough": [_entry(id="one"), _entry(id="two")]}
         client = _make_client(_variation_a(shadows))
-        tasks: list[ShadowTask] = []
-        _, a, b = await _invoke(client, on_task=tasks.append)
+        response, a, b = await _invoke(client, skip_shadows=True)
         assert len(a.calls) == 1
         assert b.calls == []
+        tasks = response.shadow_tasks
+        assert all(isinstance(t, ShadowTask) for t in tasks)
         assert [t.shadow_request_id for t in tasks] == ["one", "two"]
         assert _shadow_events(client) == []
         assert not sr._running
-
-    async def test_on_task_errors_are_logged_and_swallowed(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        def explode(task: ShadowTask) -> None:
-            raise RuntimeError("queue full")
-
-        with caplog.at_level(logging.WARNING, logger=sr.logger.name):
-            response, _, _ = await _invoke(
-                _make_client(_variation_a()), on_task=explode
-            )
-        assert response.response == "real answer"
-        assert any("on_task" in m for m in caplog.messages)
 
     async def test_task_copies_the_context(self) -> None:
         client = _make_client(_variation_a())
@@ -816,15 +859,15 @@ class TestDeferred:
             "kind": "multi",
             "user": {"key": "u1", "name": "Ann"},
         }
-        tasks: list[ShadowTask] = []
-        await shadow_config(
+        response = await config(
             key="flag",
             handler=[
                 _Recorder("TestProvider", "a").handler,
                 _Recorder("ShadowProvider", "b").handler,
             ],
-            on_task=tasks.append,
+            skip_shadows=True,
         ).invoke("hi", context)
+        tasks = response.shadow_tasks
         context["user"]["key"] = "someone-else"
         assert tasks[0].user_context == {
             "kind": "multi",
@@ -841,31 +884,29 @@ class TestDeferred:
             "key": "u1",
             "lock": threading.Lock(),
         }
-        tasks: list[ShadowTask] = []
         with caplog.at_level(logging.WARNING, logger=sr.logger.name):
-            response = await shadow_config(
+            response = await config(
                 key="flag",
                 handler=[
                     _Recorder("TestProvider", "real answer").handler,
                     _Recorder("ShadowProvider", "b").handler,
                 ],
-                on_task=tasks.append,
+                skip_shadows=True,
             ).invoke("hi", context)
         assert response.response == "real answer"
-        assert tasks == []
+        assert response.shadow_tasks == []
         assert caplog.messages
 
     async def test_task_is_self_contained_and_survives_pickle(self) -> None:
         history = [{"role": "user", "content": "earlier"}]
-        tasks: list[ShadowTask] = []
         response, _, _ = await _invoke(
             _make_client(_variation_a()),
             user_input="question",
             history=history,
-            on_task=tasks.append,
+            skip_shadows=True,
             shadow_timeout_s=12.5,
         )
-        task = tasks[0]
+        task = response.shadow_tasks[0]
         restored = pickle.loads(pickle.dumps(task))
         assert restored == task
         assert restored.config_key == "flag"
@@ -950,7 +991,7 @@ class TestDeferred:
         client = _make_client(_variation_a())
         task = await _deferred_task(client)
         await run_shadow(task, [_Recorder("ShadowProvider").handler])
-        assert "experimental.runShadow" in _usage_helpers(client)
+        assert "client.runShadow" in _usage_helpers(client)
 
 
 class TestEvents:
@@ -1104,31 +1145,30 @@ class TestFailureEdges:
 
     async def test_failed_served_call_hands_over_no_task(self) -> None:
         _use(_make_client(_variation_a()))
-        tasks: list[ShadowTask] = []
+        b = _Recorder("ShadowProvider")
         failing = _Recorder("TestProvider", error=RuntimeError("primary failed"))
         with pytest.raises(RuntimeError):
-            await shadow_config(
+            await config(
                 key="flag",
-                handler=[failing.handler, _Recorder("ShadowProvider").handler],
-                on_task=tasks.append,
+                handler=[failing.handler, b.handler],
+                skip_shadows=True,
             ).invoke("hi", CONTEXT)
-        assert tasks == []
+        await sr._wait_for_shadows_for_testing()
+        assert b.calls == []
 
     async def test_abandoned_stream_starts_no_shadow(self) -> None:
         client = _use(_make_client(_variation_a()))
-        tasks: list[ShadowTask] = []
         b = _Recorder("ShadowProvider")
-        for on_task in (None, tasks.append):
-            stream = shadow_config(
+        for skip_shadows in (False, True):
+            stream = config(
                 key="flag",
                 handler=[_Recorder("TestProvider", "real answer").handler, b.handler],
-                on_task=on_task,
+                skip_shadows=skip_shadows,
             ).stream("hi", CONTEXT)
             async with aclosing(stream):
                 async for _ in stream:
                     break
         await sr._wait_for_shadows_for_testing()
-        assert tasks == []
         assert b.calls == []
         assert _shadow_events(client) == []
 
@@ -1206,7 +1246,7 @@ async def _invoke_judged(
     a = _Recorder("TestProvider", "real answer")
     b = b or _Recorder("ShadowProvider", "shadow answer")
     judge = judge or _Recorder("JudgeProvider", JUDGE_VERDICT)
-    response = await shadow_config(
+    response = await config(
         key="flag", handler=[a.handler, b.handler, judge.handler], **shadow_args
     ).invoke("question", CONTEXT)
     await sr._wait_for_shadows_for_testing()
@@ -1229,9 +1269,9 @@ class TestJudges:
         a = _Recorder("TestProvider", "real answer")
         b = _Recorder("ShadowProvider", "shadow answer")
         judge = _Recorder("JudgeProvider", JUDGE_VERDICT)
-        await shadow_config(
-            key="flag", handler=[a.handler, b.handler, judge.handler]
-        ).invoke("question", CONTEXT)
+        await config(key="flag", handler=[a.handler, b.handler, judge.handler]).invoke(
+            "question", CONTEXT
+        )
         assert judge.calls == []
         await sr._wait_for_shadows_for_testing()
         assert len(judge.calls) == 1
@@ -1264,9 +1304,9 @@ class TestJudges:
         _use(client)
         a = _Recorder("TestProvider", "real answer")
         judge = _Recorder("JudgeProvider", JUDGE_VERDICT)
-        response = await shadow_config(
-            key="flag", handler=[a.handler, judge.handler]
-        ).invoke("question", CONTEXT)
+        response = await config(key="flag", handler=[a.handler, judge.handler]).invoke(
+            "question", CONTEXT
+        )
         await sr._wait_for_shadows_for_testing()
         assert response.response == "real answer"
         assert judge.calls == []
@@ -1455,10 +1495,9 @@ class TestJudges:
 
 
 async def _deferred_task_judged(client: MagicMock) -> ShadowTask:
-    tasks: list[ShadowTask] = []
-    await _invoke_judged(client, on_task=tasks.append)
-    assert len(tasks) == 1
-    return tasks[0]
+    response, _, _, _ = await _invoke_judged(client, skip_shadows=True)
+    assert len(response.shadow_tasks) == 1
+    return response.shadow_tasks[0]
 
 
 def _calls(client: MagicMock) -> list[tuple[str, dict[str, Any]]]:
@@ -1554,7 +1593,7 @@ async def _background_run(
     """Runs A with one judge and a background B with one judge. Returns A's
     events, the events sent once A returned (the shadow's), and A's response."""
     client = _use(_key_client(metric_key))
-    instance = shadow_config(
+    instance = config(
         key="flag",
         handler=[
             _Recorder("TestProvider", "real answer").handler,
@@ -1584,16 +1623,15 @@ async def _deferred_run_with_response(
 ) -> tuple[list[tuple[str, dict[str, Any]]], Any]:
     """``_deferred_run``, also returning A's response."""
     client = _use(_key_client(metric_key, a_judged=False))
-    tasks: list[ShadowTask] = []
-    response = await shadow_config(
+    response = await config(
         key="flag",
         handler=[
             _Recorder("TestProvider", "real answer").handler,
             _Recorder("ShadowProvider").handler,
         ],
-        on_task=tasks.append,
+        skip_shadows=True,
     ).invoke("question", CONTEXT)
-    task = dataclasses.replace(tasks[0], timeout_s=0.05)
+    task = dataclasses.replace(response.shadow_tasks[0], timeout_s=0.05)
     client.track.reset_mock()
     await run_shadow(
         task,
@@ -1607,7 +1645,7 @@ async def _deferred_run_with_response(
 
 def _is_run_shadow_usage(event: tuple[str, dict[str, Any]]) -> bool:
     name, data = event
-    return name == "$ld:ai:sdk:usage" and data.get("helper") == "experimental.runShadow"
+    return name == "$ld:ai:sdk:usage" and data.get("helper") == "client.runShadow"
 
 
 OUTCOMES = ["success", "failure", "timeout"]
@@ -1770,7 +1808,7 @@ class TestShadowEventKeys:
 
     async def test_agui_stream_shadow_keys(self) -> None:
         client = _use(_key_client())
-        instance = shadow_config(
+        instance = config(
             key="flag",
             handler=[
                 _Recorder("TestProvider", "real answer").handler,
@@ -1791,7 +1829,7 @@ class TestShadowEventKeys:
 
     async def test_usage_events_keep_their_key(self) -> None:
         served, shadow, _ = await _background_run("success")
-        assert ("$ld:ai:sdk:usage", "experimental.shadowConfig") in [
+        assert ("$ld:ai:sdk:usage", "client.config.invoke") in [
             (n, d.get("helper")) for n, d in served
         ]
         lifecycle_module._reset_for_testing()
