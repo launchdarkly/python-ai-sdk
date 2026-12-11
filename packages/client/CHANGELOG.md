@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.3.0](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-server-1.2.1...launchdarkly-ai-server-1.3.0) (2026-12-11)
+
+
+### Features
+
+* add launchdarkly.environment.id to every root span, shadows included ([#331](https://github.com/launchdarkly/python-ai-sdk/issues/331)) ([01d6d24](https://github.com/launchdarkly/python-ai-sdk/commit/01d6d242e47d24d772bb85455e85fa57de86e8e7))
+* **langchain:** route Gemini configs to ChatGoogleGenerativeAI ([#320](https://github.com/launchdarkly/python-ai-sdk/issues/320)) ([6a10959](https://github.com/launchdarkly/python-ai-sdk/commit/6a109593b91a7f806f31382605d5352de96808da))
+
 ## [1.2.1](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-server-1.2.0...launchdarkly-ai-server-1.2.1) (2026-12-07)
 
 

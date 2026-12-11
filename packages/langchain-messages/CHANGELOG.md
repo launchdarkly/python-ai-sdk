@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-langchain-messages-1.1.2...launchdarkly-ai-langchain-messages-1.2.0) (2026-12-11)
+
+
+### Features
+
+* **langchain:** route Gemini configs to ChatGoogleGenerativeAI ([#320](https://github.com/launchdarkly/python-ai-sdk/issues/320)) ([6a10959](https://github.com/launchdarkly/python-ai-sdk/commit/6a109593b91a7f806f31382605d5352de96808da))
+
 ## [1.1.2](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-langchain-messages-1.1.1...launchdarkly-ai-langchain-messages-1.1.2) (2026-12-07)
 
 
