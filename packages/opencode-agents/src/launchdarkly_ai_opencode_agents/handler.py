@@ -439,8 +439,7 @@ class _Reducer:
             opened.extend(started)
             opened.extend(self._emitter.tool_end(call_id, arguments=state.get("input")))
         if status == "error":
-            error = state.get("error") if self._capture else None
-            self._close_tool_span(call_id, failed=True, result=error)
+            self._close_tool_span(call_id, failed=True)
             opened.extend(self._emitter.tool_result(call_id, failed=True))
         else:
             output = state.get("output")
@@ -467,15 +466,18 @@ class _Reducer:
         self._tool_spans[call_id] = span
         set_tool_call_content_attributes(span, self._capture, arguments=arguments)
 
-    def _close_tool_span(self, call_id: str, *, failed: bool, result: Any) -> None:
+    def _close_tool_span(
+        self, call_id: str, *, failed: bool, result: Any = None
+    ) -> None:
         span = self._tool_spans.pop(call_id, None)
         if span is None:
             return
-        set_tool_call_content_attributes(span, self._capture, result=result)
         if failed:
+            # An ERROR tool span carries no result, even with capture on.
             span.set_attribute("error.type", "tool_error")
             fail_span(span, OpenCodeSessionError(f"tool call {call_id} failed"))
             return
+        set_tool_call_content_attributes(span, self._capture, result=result)
         succeed_span(span)
 
     def _message(self, info: Mapping[str, Any]) -> list[dict[str, Any]]:

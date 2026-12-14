@@ -918,15 +918,16 @@ async def test_failed_tool_span(
     assert tool.attributes["gen_ai.tool.name"] == "bash"
     assert tool.attributes["gen_ai.tool.call.id"] == "c1"
     assert tool.attributes["error.type"] == "tool_error"
+    assert [event.name for event in tool.events] == ["exception"]
+    # An ERROR tool span never carries a result, even with content capture on.
+    assert "gen_ai.tool.call.result" not in tool.attributes
+    assert error not in str(dict(tool.attributes))
     if capture_content:
-        assert tool.attributes["gen_ai.tool.call.result"] == error
         assert json.loads(tool.attributes["gen_ai.tool.call.arguments"]) == {
             "query": "example"
         }
     else:
-        assert "gen_ai.tool.call.result" not in tool.attributes
         assert "gen_ai.tool.call.arguments" not in tool.attributes
-        assert error not in str(dict(tool.attributes))
 
 
 async def test_failed_tool_span_without_error_detail(
