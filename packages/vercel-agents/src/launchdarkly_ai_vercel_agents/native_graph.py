@@ -183,6 +183,9 @@ def to_vercel_agents(
                         1,
                         {"nodeKey": current.key, "index": index},
                     )
+                # Each entry into a node is its own model call, so it is tracked
+                # under its own run id; graph-level events keep the graph's.
+                node_run_id = str(uuid.uuid4())
                 selected[current.key] = None
                 node_history = history if current.key == definition.root.key else None
                 messages = build_messages(
@@ -209,7 +212,7 @@ def to_vercel_agents(
                         context,
                         current,
                         definition,
-                        run_id,
+                        node_run_id,
                         1,
                     )
                 target = selected[current.key]
