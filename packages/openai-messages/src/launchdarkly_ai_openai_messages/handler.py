@@ -108,8 +108,8 @@ _RESPONSES_MAPPING_KEYS = frozenset({"reasoning"})
 #:   builds.
 #: * ``response_id``, ``starting_after``: server-side state. Only ``.stream`` accepts them, to
 #:   resume an existing response rather than start a new one, and ``invoke`` has no equivalent.
-#: * ``store``, ``prompt_cache_retention``: data retention. They decide whether, and for how long,
-#:   the request and its cache stay on the server.
+#: * ``store``, ``prompt_cache_retention``, ``prompt_cache_options``: data retention. They decide
+#:   whether, and for how long, the request and its cache stay on the server.
 #: * ``metadata``, ``user``, ``safety_identifier``: identity and attribution. They say who the
 #:   request is for.
 #: * ``prompt``, ``instructions``: prompt content beyond the config's instructions. The handler
@@ -137,6 +137,7 @@ _RESPONSES_EXCLUDED_KEYS = frozenset(
         "starting_after",
         "store",
         "prompt_cache_retention",
+        "prompt_cache_options",
         "metadata",
         "user",
         "safety_identifier",

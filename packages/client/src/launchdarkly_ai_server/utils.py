@@ -1010,6 +1010,10 @@ def set_ld_span_attributes(
     * ``launchdarkly.variation.key``  = variationKey
     * ``launchdarkly.run.id``         = runId
     * ``launchdarkly.graph.key``      = graphKey  (only when present)
+    * ``launchdarkly.environment.id`` = environmentId  (only when present; the
+      same value as the event's ``feature_flag.set.id``, and written even when
+      the event is left off, as on a shadow's root, so Monitoring can still
+      scope the trace to an environment)
     * ``context.contextKeys.<kind>``  = raw per-kind key (when ldContext has identity)
 
     Span event (required for AI Config Monitoring Traces tab correlation):
@@ -1043,6 +1047,9 @@ def set_ld_span_attributes(
     span.set_attribute("launchdarkly.run.id", ld.get("runId", ""))
     if ld.get("graphKey"):
         span.set_attribute("launchdarkly.graph.key", ld["graphKey"])
+    environment_id = ld.get("environmentId")
+    if environment_id:
+        span.set_attribute("launchdarkly.environment.id", environment_id)
     extra = variables.get(_SPAN_ATTRIBUTES_KEY)
     if isinstance(extra, dict):
         for name, value in extra.items():
@@ -1061,8 +1068,8 @@ def set_ld_span_attributes(
         )
     elif isinstance(variation_key, str) and variation_key:
         feature_flag_attrs["feature_flag.result.value"] = json.dumps(variation_key)
-    if ld.get("environmentId"):
-        feature_flag_attrs["feature_flag.set.id"] = ld["environmentId"]
+    if environment_id:
+        feature_flag_attrs["feature_flag.set.id"] = environment_id
 
     identity = _context_identity_from_ld_context(variables.get("ldContext"))
     if identity is not None:

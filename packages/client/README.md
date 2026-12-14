@@ -48,12 +48,15 @@ No code changes are required — `init_client()` detects the packages at runtime
 
 ### Run an evaluation from code
 
-> **Requires `launchdarkly-ai-server` 1.1.0 or later** for keyed offline-evaluation
-> reconcile (`GET` / `POST` / `PATCH` on `…/offline-evaluations`). Earlier 1.0.x
+> **Requires `launchdarkly-ai-server` 1.2.0 or later** for keyed offline-evaluation
+> reconcile (`GET` / `POST` / `PATCH` on `…/offline-evaluations`). Earlier
 > releases create a new evaluation on every `run()` via legacy `…/evaluations`.
 > If you install `launchdarkly-ai-python`, upgrade `launchdarkly-ai-server` too,
 > because upgrading `launchdarkly-ai-python` alone can leave an older one in place:
-> `pip install --upgrade "launchdarkly-ai-server>=1.1.0"`.
+> `pip install --upgrade "launchdarkly-ai-server>=1.2.0"`.
+>
+> From 1.2.0, the reconcile `PATCH` is retried on a 429, a 5xx response, a timeout
+> or a connection error, with the same backoff as a `GET`.
 
 The evaluations harness reads an LD-hosted dataset, reconciles a keyed offline evaluation (stable `key`), creates an API-source run, and invokes your handler once per row. Rows can then be scored by LaunchDarkly judges and local scorer functions; see [Score rows with judges and scorers](#score-rows-with-judges-and-scorers). Each success or error queues a `$ld:ai:offline-evals:generation` custom event containing the evaluation, run, dataset, and row identifiers plus output or error (`errorMessage` is included for `ERROR` rows), nested `usage.inputTokens`/`usage.outputTokens`, timing, and stable hashes. Dataset-owned input, expected output, metadata, and variables are not duplicated in the event. Each queued event is logged at `INFO` on the `launchdarkly_ai_server.evaluations.runner` logger with its RFC3339 UTC `emittedAt` timestamp and stable `eventId`, making it possible to compare SDK emission time with ClickHouse arrival time once that logger is enabled. The same `emittedAt` value is included in the event payload. Events are flushed before the summary is fetched and the call returns; handlers are never rerun to retry event delivery. Pass/fail is derived from LaunchDarkly's run summary.
 
@@ -393,7 +396,7 @@ elif result and task.evaluation_metric_key:
 > **Experimental.** Import shadow requests from `launchdarkly_ai_server.experimental.shadow_requests`.
 > These names may change in a minor release, so review the changelog when you upgrade.
 
-A shadow request runs a candidate variation on real traffic without serving it. Use `shadow_config()` in place of `config()` at the call sites you want to shadow. It takes the same arguments, and `invoke()` and `stream()` return exactly what `config()` returns. When the context matches a targeting rule or the fallthrough that has shadows attached, each sampled shadow runs the same input on its own variation once the served variation succeeds. The shadow variation's judges score its response, which is then discarded. Its events are the normal `$ld:ai:*` events for that variation, with the served variation's `runId` and `isShadow: true`, so you can compare the two on the usual AI metrics. A shadow never delays or changes the served response, and its failures are only tracked.
+A shadow request runs a candidate variation on real traffic without serving it. Use `shadow_config()` in place of `config()` at the call sites you want to shadow. It takes the same arguments, and `invoke()` and `stream()` return exactly what `config()` returns. When the context matches a targeting rule or the fallthrough that has shadows attached, each sampled shadow runs the same input on its own variation once the served variation succeeds. The shadow variation's judges score its response, which is then discarded. Its events are the events that variation would send, under `$ld:ai-shadow:*` keys instead of `$ld:ai:*` keys, so no metric built on AI Config events counts shadow traffic unless it reads those keys on purpose. `$ld:ai:tokens:input` is sent as `$ld:ai-shadow:tokens:input`, for example. The events carry the shadow variation's standard fields, the served variation's `runId`, and `isShadow: true`, `primaryVariationKey`, `shadowRequestId`, `ownerKind` and `ownerId`, so you can compare the two runs on the same input. The served call's events are unchanged, and the `shadow_config()` and `run_shadow()` usage events stay on `$ld:ai:sdk:usage`. A shadow never delays or changes the served response, and its failures are only tracked.
 
 Shadows run in the background by default, each with a 30 second limit (`shadow_timeout_s`). `shutdown()` cancels any that are still running. Pass `on_task` to run them yourself instead: it receives a picklable `ShadowTask` for each sampled shadow, and `run_shadow(task, handlers)` runs it later and never raises.
 
@@ -408,7 +411,7 @@ caller = shadow_config(key="my-ai-config", handler=handlers, on_task=queue.put_n
 shadow = await run_shadow(await queue.get(), handlers)
 ```
 
-A shadow runs as a plain `invoke()`, even when the served call streamed, with no tools. Its own judges run on its response after it succeeds, with their usual sampling rates, and each score is tracked under the shadow variation with `isShadow: true`. Each judge that fails is logged and skipped, and the others still score. Judges use the client already set up and never start one, so they are skipped after `shutdown()`. `ShadowResult.judge_results` holds the scores, and is present only when at least one judge scored. `skip_judges` applies to the served variation only. Pass handlers for every provider your shadow variations use, since a shadow with no matching handler is skipped. Plain `config()` never runs shadows.
+A shadow runs as a plain `invoke()`, even when the served call streamed, with no tools. Its own judges run on its response after it succeeds, with their usual sampling rates, and each score is tracked under the shadow variation with `isShadow: true`, on the judge's metric key in the shadow namespace: `$ld:ai:judge:relevance` is sent as `$ld:ai-shadow:judge:relevance`, a custom key such as `my-relevance` as `$ld:ai-shadow:my-relevance`, and a key already under `$ld:ai-shadow:` as is. Each judge's own model call is shadow traffic too: its generation, duration and token events use `$ld:ai-shadow:*` keys and carry the judge config's own fields plus the five shadow fields. Each judge that fails is logged and skipped, and the others still score. Judges use the client already set up and never start one, so they are skipped after `shutdown()`. `ShadowResult.judge_results` holds the scores, and is present only when at least one judge scored. `skip_judges` applies to the served variation only. Pass handlers for every provider your shadow variations use, since a shadow with no matching handler is skipped. Plain `config()` never runs shadows.
 
 ### `graph(key, **options)`
 

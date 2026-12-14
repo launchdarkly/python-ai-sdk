@@ -294,15 +294,15 @@ def_obj = await resolve_graph(
     context={"kind": "user", "key": "user-123"},
 )
 
-if def_obj["enabled"]:
+if def_obj.enabled:
     # Walk root → leaves
     async def visitor(node, ctx):
-        print(node["key"], node["config"])
+        print(node.key, node.config)
 
-    await def_obj["traverse"](visitor)
+    await def_obj.traverse(visitor)
 
     # Or leaves → root
-    await def_obj["reverse_traverse"](visitor)
+    await def_obj.reverse_traverse(visitor)
 ```
 
 `GraphDefinition` also exposes `get_node`, `get_child_nodes`, `get_parent_nodes`, `terminal_nodes`, `edges_from`, `run_node`, and `route` for fine-grained control.
@@ -359,6 +359,8 @@ result = await to_litellm_agents(
 
 Uses a pre-order traversal (root → leaves) to build a compiled `StateGraph`. Single-child edges become direct edges; multi-child edges use `Command`-returning handoff tools so the model picks exactly one target.
 
+Without a `model_factory`, each node gets the same model the LangChain handler builds for that node's config, chosen by its `provider.name`, so one graph can mix providers. The [package installation section](packages/langchain-agents/README.md#installation) lists which class each provider gets and the extra it needs.
+
 ```python
 from launchdarkly_ai_server import resolve_graph
 from launchdarkly_ai_langchain_agents import to_lang_graph
@@ -370,7 +372,7 @@ result = await to_lang_graph(
         "tool_handlers": registry.tools,
         "context": ctx,
         # optional: supply your own model per node
-        "model_factory": lambda node: ChatOpenAI(model=node["config"]["model"]["name"]),
+        "model_factory": lambda node: ChatOpenAI(model=node.config["model"]["name"]),
     },
 ).invoke("I was double charged")
 ```
@@ -603,6 +605,7 @@ The OpenTelemetry SDK packages are **optional** — detected at runtime via `imp
 | `LD_SDK_KEY` | LaunchDarkly server-side SDK key |
 | `LD_SERVICE_NAME` | OTel `service.name` resource attribute (default: `python-sdk`) |
 | `LD_ENVIRONMENT` | `deployment.environment` resource attribute (e.g. `production`, `staging`) |
+| `LD_ENVIRONMENT_ID` | LaunchDarkly environment ID for AI Config Monitoring trace correlation. Sent as `environmentId` on AI events, as `feature_flag.set.id` on the root span's `feature_flag` event and as `launchdarkly.environment.id` on the root span itself, shadow roots included. The Python SDK cannot read the ID from the LaunchDarkly client, so this variable is the only source; all three are omitted when it is unset |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP endpoint override (default: LaunchDarkly Observability backend) |
 
 See `.env.example` for a complete template.

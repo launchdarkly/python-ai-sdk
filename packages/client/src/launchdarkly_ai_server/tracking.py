@@ -59,6 +59,10 @@ def _try_get_environment_id() -> str | None:
     return os.environ.get("LD_ENVIRONMENT_ID") or None
 
 
+def _same_event_key(key: str) -> str:
+    return key
+
+
 def wrap_tool_handlers(
     tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None,
     user_context: LDContext,
@@ -253,6 +257,48 @@ async def execute_and_track(
     span's ``feature_flag.result.value``. ``feature_flag_event=False`` keeps
     the ``feature_flag`` event off the handler's root span.
     """
+    return await _execute_and_track(
+        config_key=config_key,
+        config=config,
+        meta=meta,
+        user_context=user_context,
+        handler=handler,
+        user_input=user_input,
+        tool_handlers=tool_handlers,
+        variables=variables,
+        graph_key=graph_key,
+        history=history,
+        run_id=run_id,
+        extra_track_data=extra_track_data,
+        span_attributes=span_attributes,
+        feature_flag_event=feature_flag_event,
+        evaluated_value=evaluated_value,
+    )
+
+
+async def _execute_and_track(
+    *,
+    config_key: str,
+    config: AiConfigRep,
+    meta: VariationMeta,
+    user_context: LDContext,
+    handler: ProviderHandler,
+    user_input: str | None = None,
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
+    variables: dict[str, Any] | None = None,
+    graph_key: str | None = None,
+    history: list[dict[str, Any]] | None = None,
+    run_id: str | None = None,
+    extra_track_data: dict[str, Any] | None = None,
+    span_attributes: dict[str, Any] | None = None,
+    feature_flag_event: bool = True,
+    evaluated_value: Any = None,
+    event_key: Callable[[str], str] | None = None,
+) -> dict[str, Any]:
+    """:func:`execute_and_track`, with each event key passed through
+    *event_key* before it is tracked. By default every key is sent as is. The
+    handler's tool-call events are not mapped."""
+    event_key = event_key or _same_event_key
     from .lifecycle import get_client
 
     track_data = make_track_data(
@@ -302,22 +348,28 @@ async def execute_and_track(
         )
     except Exception:
         elapsed_ms = int((time.monotonic() - start_time) * 1000)
-        client.track("$ld:ai:duration:total", ld_ctx, track_data, elapsed_ms)
-        client.track("$ld:ai:generation:error", ld_ctx, track_data, 1)
+        client.track(event_key("$ld:ai:duration:total"), ld_ctx, track_data, elapsed_ms)
+        client.track(event_key("$ld:ai:generation:error"), ld_ctx, track_data, 1)
         raise
 
     elapsed_ms = int((time.monotonic() - start_time) * 1000)
-    client.track("$ld:ai:duration:total", ld_ctx, track_data, elapsed_ms)
-    client.track("$ld:ai:generation:success", ld_ctx, track_data, 1)
+    client.track(event_key("$ld:ai:duration:total"), ld_ctx, track_data, elapsed_ms)
+    client.track(event_key("$ld:ai:generation:success"), ld_ctx, track_data, 1)
 
     usage = parse_usage(result.get("usage") or {})
 
     if usage["total"] > 0:
-        client.track("$ld:ai:tokens:total", ld_ctx, track_data, usage["total"])
+        client.track(
+            event_key("$ld:ai:tokens:total"), ld_ctx, track_data, usage["total"]
+        )
     if usage["input"] > 0:
-        client.track("$ld:ai:tokens:input", ld_ctx, track_data, usage["input"])
+        client.track(
+            event_key("$ld:ai:tokens:input"), ld_ctx, track_data, usage["input"]
+        )
     if usage["output"] > 0:
-        client.track("$ld:ai:tokens:output", ld_ctx, track_data, usage["output"])
+        client.track(
+            event_key("$ld:ai:tokens:output"), ld_ctx, track_data, usage["output"]
+        )
 
     raw_output = result.get("output")
     response = raw_output if raw_output is not None else ""

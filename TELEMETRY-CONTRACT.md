@@ -94,6 +94,7 @@ able to tell from the trace which path ran.
 | `launchdarkly.variation.key` | `TrackData.variationKey` | `set_ld_span_attributes` |
 | `launchdarkly.run.id` | `TrackData.runId` | `set_ld_span_attributes` |
 | `launchdarkly.graph.key` | `TrackData.graphKey`, only when present | `set_ld_span_attributes` |
+| `launchdarkly.environment.id` | `TrackData.environmentId`, only when present. The same value as the event's `feature_flag.set.id`, and still written when the event is left off, as on a shadow's root, so AI Config Monitoring can scope shadow traces to an environment | `set_ld_span_attributes` |
 | `context.contextKeys.<kind>` | raw per-kind context key, only when `variables.ldContext` has a usable identity | `set_ld_span_attributes` |
 | `launchdarkly.stream.abandoned` | `True`, only when abandoned | `end_span_once` |
 | `gen_ai.evaluation.name` | judge config key, judge roots only | `with_judge_evaluation`, see section 4a |
@@ -154,6 +155,11 @@ response, and one other reports a real per-turn model. Copy this table exactly.
 
 So four of the six handlers write the requested name everywhere, and section 3's table must be
 read through this one.
+
+For OpenCode's managed Bedrock route, `invoke_agent` and `chat` use the resolved OpenCode
+request ID, which can include the inference profile prefix. OpenCode assigns the assistant's
+`modelID` from its selected model before inference. Bedrock Converse does not expose a standard
+executed model field, so these spans omit `gen_ai.response.model`.
 
 ### `gen_ai.request.model` has one exception too
 
@@ -294,6 +300,12 @@ Used by the Anthropic pair and the LangChain pair only. Compare keys lower-cased
 | `tool_calls` | `tool_calls` | OpenAI |
 | `content_filter` | `content_filter` | OpenAI |
 | `function_call` | `tool_calls` | OpenAI |
+| `safety` | `content_filter` | Gemini |
+| `recitation` | `content_filter` | Gemini |
+| `blocklist` | `content_filter` | Gemini |
+| `prohibited_content` | `content_filter` | Gemini |
+| `spii` | `content_filter` | Gemini |
+| `image_safety` | `content_filter` | Gemini |
 
 Anything not in that table passes through unchanged. Do not coerce it to `stop`. A word that
 arrives unmapped is the signal to add a row here.
@@ -309,6 +321,9 @@ choices.
 
 The OpenAI rows exist because the LangChain handlers can serve an OpenAI model and do see these
 words. The two OpenAI handlers never do. See 5a.
+
+The Gemini rows exist because the LangChain handlers build a Gemini model for `provider.name`
+`Gemini`. Gemini's `STOP` and `MAX_TOKENS` already map through the `stop` and `max_tokens` rows.
 
 ### 5a. The two OpenAI handlers derive it instead
 
@@ -654,13 +669,14 @@ Python matches TypeScript here. The Python LangChain handlers put the literal `l
 `gen_ai.system` (`LEGACY_SYSTEM` in `launchdarkly_ai_langchain_messages/spans.py`).
 
 `gen_ai.provider.name` on the two LangChain handlers is a passthrough of the configured provider
-(`serving_provider`): the name lower-cased, `openai` when it is unset or empty, with one mapping:
-a name that lower-cases to `bedrock` is written `aws.bedrock`, its semconv value. Azure, Cohere,
-a typo and any other name pass through lower-cased.
+(`serving_provider`): the name lower-cased, `openai` when it is unset or empty, with two mappings
+to semconv values: a name that lower-cases to `bedrock` is written `aws.bedrock`, and one that
+lower-cases to `gemini` is written `gcp.gemini`. Azure, Cohere, a typo and any other name pass
+through lower-cased.
 
 Evaluation spans write the configured provider on both keys (`_provider_name` in
-`launchdarkly_ai_server/evaluations/spans.py`): lower-cased, `aws.bedrock` for Bedrock, and
-empty, not `openai`, when no provider is configured.
+`launchdarkly_ai_server/evaluations/spans.py`): lower-cased, `aws.bedrock` for Bedrock, `gcp.gemini` for
+Gemini, and empty, not `openai`, when no provider is configured.
 
 ---
 
