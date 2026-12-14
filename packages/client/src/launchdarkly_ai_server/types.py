@@ -449,10 +449,19 @@ class ShadowTask:
     history: list[dict[str, Any]] | None
     variables: dict[str, Any] | None
     user_context: LDContext
-    timeout_s: float
+    timeout_seconds: float
     track_data: dict[str, Any]
     span_attributes: dict[str, Any] = field(default_factory=dict)
     conversation_id: str | None = None
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # A task pickled by the released experimental ShadowTask, which
+        # launchdarkly_ai_server.experimental.shadow_requests.ShadowTask now loads
+        # as this class, stores the timeout as ``timeout_s``.
+        if "timeout_s" in state and "timeout_seconds" not in state:
+            state = {**state, "timeout_seconds": state["timeout_s"]}
+            del state["timeout_s"]
+        self.__dict__.update(state)
 
 
 @dataclass(frozen=True)

@@ -76,14 +76,15 @@ def shadow_config(
 
     Without *on_task* this is ``config()``. With *on_task*, it is
     ``config(..., skip_shadows=True)`` that hands each ``shadow_tasks`` entry to
-    *on_task*.
+    *on_task*. *shadow_timeout_s* is the deprecated name of ``config()``'s
+    ``shadow_timeout_seconds`` and is passed on as that.
     """
     _deprecated(
         "shadow_config",
         "Use launchdarkly_ai_server.config(), which runs shadows itself, and "
         "skip_shadows=True in place of on_task.",
     )
-    _check_timeout(shadow_timeout_s)
+    _check_timeout(shadow_timeout_s, "shadow_timeout_s")
     return _ShadowConfigInstance(
         key=key,
         handler=handler,
@@ -91,7 +92,7 @@ def shadow_config(
         registry=registry,
         skip_judges=skip_judges,
         skip_shadows=on_task is not None,
-        shadow_timeout_s=shadow_timeout_s,
+        shadow_timeout_seconds=shadow_timeout_s,
         on_task=on_task,
     )
 

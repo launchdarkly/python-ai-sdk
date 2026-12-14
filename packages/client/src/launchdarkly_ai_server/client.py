@@ -48,7 +48,7 @@ class ConfigInstance:
         registry: Any,  # Registry | None
         skip_judges: bool = False,
         skip_shadows: bool = False,
-        shadow_timeout_s: float = 30.0,
+        shadow_timeout_seconds: float = 30.0,
     ) -> None:
         self._key = key
         self._handler = handler
@@ -56,7 +56,7 @@ class ConfigInstance:
         self._registry = registry
         self._skip_judges = skip_judges
         self._skip_shadows = skip_shadows
-        self._shadow_timeout_s = shadow_timeout_s
+        self._shadow_timeout_seconds = shadow_timeout_seconds
 
     def _normalize_handlers(self) -> list[ProviderHandler] | None:
         if self._handler is None:
@@ -93,7 +93,7 @@ class ConfigInstance:
             context=context,
             variables=variables,
             history=history,
-            timeout_s=self._shadow_timeout_s,
+            timeout_seconds=self._shadow_timeout_seconds,
         )
         if self._skip_shadows:
             return tasks
@@ -401,7 +401,7 @@ def config(
     registry: Any = None,
     skip_judges: bool = False,
     skip_shadows: bool = False,
-    shadow_timeout_s: float = 30.0,
+    shadow_timeout_seconds: float = 30.0,
 ) -> ConfigInstance:
     """
     Creates a ``ConfigInstance`` bound to *key*. Accepts a single handler or a
@@ -419,7 +419,7 @@ def config(
     context is in a shadow's sample, each sampled shadow runs the same input on its
     own variation in the background once the served call succeeds, with no tools
     and with its own judges, under ``$ld:ai-shadow:*`` event keys. A shadow never
-    delays or changes the served response. Each one gets *shadow_timeout_s*
+    delays or changes the served response. Each one gets *shadow_timeout_seconds*
     seconds. Pass ``skip_shadows=True`` to run none: ``invoke()`` then returns
     ``shadow_tasks: list[ShadowTask]`` to run later with
     ``run_shadow(task, handlers)``, and the final ``stream()`` event carries them
@@ -434,7 +434,7 @@ def config(
     ``openai_messages()``, runs shadows too, but it has only its own provider's
     handler, so only shadows on that provider run.
     """
-    _check_timeout(shadow_timeout_s)
+    _check_timeout(shadow_timeout_seconds)
     return ConfigInstance(
         key=key,
         handler=handler,
@@ -442,7 +442,7 @@ def config(
         registry=registry,
         skip_judges=skip_judges,
         skip_shadows=skip_shadows,
-        shadow_timeout_s=shadow_timeout_s,
+        shadow_timeout_seconds=shadow_timeout_seconds,
     )
 
 
@@ -454,10 +454,10 @@ def _config(
     registry: Any = None,
     skip_judges: bool = False,
     skip_shadows: bool = False,
-    shadow_timeout_s: float = 30.0,
+    shadow_timeout_seconds: float = 30.0,
 ) -> ConfigInstance:
     """Non-reporting :func:`config` for SDK wrappers."""
-    _check_timeout(shadow_timeout_s)
+    _check_timeout(shadow_timeout_seconds)
     return _InternalConfigInstance(
         key=key,
         handler=handler,
@@ -465,5 +465,5 @@ def _config(
         registry=registry,
         skip_judges=skip_judges,
         skip_shadows=skip_shadows,
-        shadow_timeout_s=shadow_timeout_s,
+        shadow_timeout_seconds=shadow_timeout_seconds,
     )

@@ -393,7 +393,7 @@ class TestPlainConfig:
 
         params = inspect.signature(config).parameters
         assert params["skip_shadows"].default is False
-        assert params["shadow_timeout_s"].default == 30.0
+        assert params["shadow_timeout_seconds"].default == 30.0
 
 
 class TestCoreSeams:
@@ -782,20 +782,22 @@ class TestRunning:
     async def test_timed_out_shadow_never_reaches_the_caller(self) -> None:
         client = _make_client(_variation_a())
         response, _, _ = await _invoke(
-            client, b=_Recorder("ShadowProvider", sleep_s=1), shadow_timeout_s=0.05
+            client,
+            b=_Recorder("ShadowProvider", sleep_s=1),
+            shadow_timeout_seconds=0.05,
         )
         assert response.response == "real answer"
         assert "$ld:ai:generation:success" in [e[0] for e in _real_events(client)]
 
-    @pytest.mark.parametrize("timeout_s", [0, -1, float("inf"), float("nan")])
-    def test_timeout_must_be_finite_and_positive(self, timeout_s: float) -> None:
+    @pytest.mark.parametrize("timeout_seconds", [0, -1, float("inf"), float("nan")])
+    def test_timeout_must_be_finite_and_positive(self, timeout_seconds: float) -> None:
         with pytest.raises(ValueError):
-            config(key="flag", shadow_timeout_s=timeout_s)
+            config(key="flag", shadow_timeout_seconds=timeout_seconds)
 
     async def test_timeout_is_tracked_once(self) -> None:
         client = _make_client(_variation_a())
         task = await _deferred_task(client)
-        task = dataclasses.replace(task, timeout_s=0.05)
+        task = dataclasses.replace(task, timeout_seconds=0.05)
         result = await run_shadow(
             task, [_Recorder("ShadowProvider", sleep_s=1).handler]
         )
@@ -807,15 +809,19 @@ class TestRunning:
         assert names.count("$ld:ai-shadow:duration:total") == 1
         assert "$ld:ai-shadow:generation:success" not in names
 
-    @pytest.mark.parametrize("timeout_s", [0, -1, float("inf"), float("nan"), None])
+    @pytest.mark.parametrize(
+        "timeout_seconds", [0, -1, float("inf"), float("nan"), None]
+    )
     async def test_run_shadow_falls_back_to_the_default_timeout(
         self,
-        timeout_s: Any,
+        timeout_seconds: Any,
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         client = _make_client(_variation_a())
-        task = dataclasses.replace(await _deferred_task(client), timeout_s=timeout_s)
+        task = dataclasses.replace(
+            await _deferred_task(client), timeout_seconds=timeout_seconds
+        )
         deadlines: list[float] = []
         with_deadline = sr._with_deadline
 
@@ -833,6 +839,32 @@ class TestRunning:
         assert "using 30.0s" in caplog.text
         names = [e[0] for e in _shadow_events(client)]
         assert "$ld:ai-shadow:generation:success" in names
+
+    async def test_shadow_timeout_seconds_times_out_after_about_50_ms(self) -> None:
+        client = _make_client(_variation_a())
+        started: list[float] = []
+        ended: list[float] = []
+
+        async def slow(*args: Any) -> dict[str, Any]:
+            started.append(time.monotonic())
+            try:
+                await asyncio.sleep(5)
+            finally:
+                ended.append(time.monotonic())
+            return {"output": "late", "usage": {}}
+
+        b = ProviderHandler(fn=slow, provides_for=("ShadowProvider", "messages"))  # type: ignore[arg-type]
+        _use(client)
+        a = _Recorder("TestProvider", "real answer")
+        await config(
+            key="flag", handler=[a.handler, b], shadow_timeout_seconds=0.05
+        ).invoke("hi", CONTEXT)
+        await sr._wait_for_shadows_for_testing()
+        elapsed = ended[0] - started[0]
+        assert 0.04 <= elapsed < 0.5
+        names = [e[0] for e in _shadow_events(client)]
+        assert names.count("$ld:ai-shadow:generation:error") == 1
+        assert "$ld:ai-shadow:generation:success" not in names
 
     async def test_handler_timeout_error_is_an_ordinary_failure(self) -> None:
         client = _make_client(_variation_a())
@@ -931,7 +963,7 @@ class TestDeferred:
             user_input="question",
             history=history,
             skip_shadows=True,
-            shadow_timeout_s=12.5,
+            shadow_timeout_seconds=12.5,
         )
         task = response.shadow_tasks[0]
         restored = pickle.loads(pickle.dumps(task))
@@ -944,11 +976,11 @@ class TestDeferred:
         assert restored.history == history
         assert restored.variables == {"topic": "x"}
         assert restored.user_context == CONTEXT
-        assert restored.timeout_s == 12.5
+        assert restored.timeout_seconds == 12.5
         assert restored.track_data["runId"] == response.track_data["runId"]
         assert restored.span_attributes["launchdarkly.is_shadow"] is True
         with pytest.raises(dataclasses.FrozenInstanceError):
-            task.timeout_s = 1  # type: ignore[misc]
+            task.timeout_seconds = 1  # type: ignore[misc]
 
     async def test_run_shadow_matches_background_mode(self) -> None:
         deferred_client = _make_client(_variation_a())
@@ -1136,7 +1168,7 @@ class TestFailureEdges:
     async def test_handler_that_swallows_cancellation_is_still_a_timeout(self) -> None:
         client = _make_client(_variation_a())
         task = await _deferred_task(client)
-        task = dataclasses.replace(task, timeout_s=0.05)
+        task = dataclasses.replace(task, timeout_seconds=0.05)
 
         async def swallows(*args: Any) -> dict[str, Any]:
             try:
@@ -1396,7 +1428,7 @@ class TestJudges:
     )
     async def test_no_judge_when_the_shadow_fails(self, b: _Recorder) -> None:
         client, _ = _judged_client()
-        _, _, _, judge = await _invoke_judged(client, b=b, shadow_timeout_s=0.05)
+        _, _, _, judge = await _invoke_judged(client, b=b, shadow_timeout_seconds=0.05)
         assert judge.calls == []
         assert _judge_events(client) == []
 
@@ -1463,7 +1495,9 @@ class TestJudges:
 
     async def test_timeout_does_not_cover_judges(self) -> None:
         client, _ = _judged_client()
-        task = dataclasses.replace(await _deferred_task_judged(client), timeout_s=0.2)
+        task = dataclasses.replace(
+            await _deferred_task_judged(client), timeout_seconds=0.2
+        )
         judge = _Recorder("JudgeProvider", JUDGE_VERDICT, sleep_s=0.3)
         result = await run_shadow(
             task, [_Recorder("ShadowProvider", "shadow answer").handler, judge.handler]
@@ -1627,7 +1661,7 @@ async def _background_run(
             _b_outcome(outcome).handler,
             _Recorder("JudgeProvider", JUDGE_VERDICT).handler,
         ],
-        shadow_timeout_s=0.05,
+        shadow_timeout_seconds=0.05,
     )
     response = await instance.invoke("question", CONTEXT)
     served = len(client.track.call_args_list)
@@ -1658,7 +1692,7 @@ async def _deferred_run_with_response(
         ],
         skip_shadows=True,
     ).invoke("question", CONTEXT)
-    task = dataclasses.replace(response.shadow_tasks[0], timeout_s=0.05)
+    task = dataclasses.replace(response.shadow_tasks[0], timeout_seconds=0.05)
     client.track.reset_mock()
     await run_shadow(
         task,

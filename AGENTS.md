@@ -260,7 +260,7 @@ Arguments accepted by `config()`.
 | `registry` | `Registry?` | Registry to source handlers and tools from. Local `handler`/`tool_handlers` take precedence. |
 | `skip_judges` | `bool`? | When `True`, `invoke()` does not run judges inline. Instead it returns `judge_tasks: list[JudgeTask]` — pre-packaged tasks ready for background thread execution via `run_judge(task, handlers)`. Default: `False`. |
 | `skip_shadows` | `bool`? | When `True`, no shadow runs in the background. `invoke()` returns `shadow_tasks: list[ShadowTask]` and the final `stream()` event carries `shadow_tasks`, for `run_shadow(task, handlers)`. `agui.stream()` neither runs nor returns them, as with `skip_judges`. Background shadows run on the caller's event loop, so keep it running (not a one-off `asyncio.run()`), or use `skip_shadows=True` and run the tasks from your own worker. Default: `False`. |
-| `shadow_timeout_s` | `float`? | Per-shadow time limit in seconds. Must be finite and greater than 0. Default: `30.0`. `run_shadow` uses 30 seconds for a task whose `timeout_s` is not. |
+| `shadow_timeout_seconds` | `float`? | Per-shadow time limit in seconds. Must be finite and greater than 0. Default: `30.0`. Each `ShadowTask` carries it as `timeout_seconds`, and `run_shadow` uses 30 seconds for a task whose `timeout_seconds` is not finite and greater than 0. |
 
 #### `TrackData`
 
