@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -104,6 +105,54 @@ async def _definition_awaitable_from(
     definition: GraphDefinition,
 ) -> GraphDefinition:
     return definition
+
+
+def _assert_each_node_has_its_own_run_id(
+    track_calls: list[tuple[str, Any]],
+    graph_run_id: Any,
+    graph_key: str,
+    node_keys: set[str],
+) -> set[str]:
+    """Each node's events carry that node's own ``runId`` and the graph key, and every
+    graph-level event carries the graph's ``runId``. Returns the node run ids."""
+    assert graph_run_id
+    graph_events = [d for e, d in track_calls if e.startswith("$ld:ai:graph:")]
+    assert graph_events
+    assert {d["runId"] for d in graph_events} == {graph_run_id}
+
+    run_ids_by_node: dict[str, set[str]] = {}
+    for event, data in track_calls:
+        if event.startswith("$ld:ai:graph:"):
+            continue
+        assert data["graphKey"] == graph_key
+        run_ids_by_node.setdefault(data["configKey"], set()).add(data["runId"])
+    assert set(run_ids_by_node) == node_keys
+    for run_ids in run_ids_by_node.values():
+        assert len(run_ids) == 1
+    node_run_ids = set().union(*run_ids_by_node.values())
+    assert len(node_run_ids) == len(node_keys)
+    assert graph_run_id not in node_run_ids
+    return node_run_ids
+
+
+def _assert_two_runs_use_their_own_run_ids(
+    runs: list[tuple[list[tuple[str, Any]], Any]],
+    graph_key: str,
+    node_keys: set[str],
+) -> None:
+    """Two invocations of the same runner: each run tracks every node under its own
+    ``runId``, and across both runs the node and graph run ids are all distinct."""
+    assert len(runs) == 2
+    node_run_ids: set[str] = set()
+    graph_run_ids: set[str] = set()
+    for track_calls, graph_run_id in runs:
+        node_run_ids |= _assert_each_node_has_its_own_run_id(
+            track_calls, graph_run_id, graph_key, node_keys
+        )
+        graph_run_ids.add(graph_run_id)
+    assert len(node_run_ids) == 2 * len(node_keys)
+    assert len(graph_run_ids) == 2
+    assert not node_run_ids & graph_run_ids
 
 
 class TestGraphConvenience:
@@ -608,7 +657,9 @@ class TestNativeGraphTelemetry:
             RunHooks=_FakeRunHooks,
         )
 
-    async def _invoke(self, agents: Any, **opts: Any) -> Any:
+    async def _invoke(self, agents: Any, *, invocations: int = 1, **opts: Any) -> Any:
+        """Invokes one runner ``invocations`` times. The returned client's
+        ``calls_per_run`` holds the track call count after each invocation."""
         real_import = __import__
         with (
             patch(
@@ -620,15 +671,22 @@ class TestNativeGraphTelemetry:
             patch.object(native_graph_mod, "get_client") as get_client,
             patch.object(native_graph_mod, "to_ld_context", lambda _c, ctx: ctx),
         ):
+            get_client.return_value.calls_per_run = []
+            # A task, unlike a bare coroutine, can be awaited on each call.
+            runner = to_litellm_agents(
+                asyncio.ensure_future(_definition_awaitable()),
+                opts={
+                    "model_factory": lambda *_: object(),
+                    "context": {"key": "u"},
+                    **opts,
+                },
+            )
             try:
-                await to_litellm_agents(
-                    _definition_awaitable(),
-                    opts={
-                        "model_factory": lambda *_: object(),
-                        "context": {"key": "u"},
-                        **opts,
-                    },
-                ).invoke("hello")
+                for _ in range(invocations):
+                    await runner.invoke("hello")
+                    get_client.return_value.calls_per_run.append(
+                        get_client.return_value.track.call_count
+                    )
             except Exception as exc:
                 get_client.return_value.raised = exc
             return get_client.return_value
@@ -660,6 +718,7 @@ class TestNativeGraphTelemetry:
         client = await self._invoke(self._agents(run))
         assert self._events(client) == [
             ("$ld:ai:graph:node", "root"),
+            ("$ld:ai:generation:success", "root"),
             ("$ld:ai:graph:node", "child"),
             ("$ld:ai:graph:handoff_success", "root"),
             ("$ld:ai:generation:success", "child"),
@@ -671,6 +730,122 @@ class TestNativeGraphTelemetry:
             c for c in client.track.call_args_list if c.args[0] == "$ld:ai:graph:node"
         ]
         assert [c.args[2]["index"] for c in nodes] == [0, 1]
+
+    @staticmethod
+    def _result() -> Any:
+        return SimpleNamespace(
+            final_output="done",
+            context_wrapper=SimpleNamespace(
+                usage=SimpleNamespace(input_tokens=2, output_tokens=1, total_tokens=3)
+            ),
+        )
+
+    async def _run_with_hooks(
+        self, fire_hooks: Any, *, invocations: int = 1
+    ) -> tuple[list[list[tuple[str, Any]]], list[Any]]:
+        """Runs the root -> child graph with a run that fires ``fire_hooks(hooks,
+        root, child)``. Returns each invocation's tracked events and graph run id."""
+
+        async def run(agent: Any, _input: Any, *, hooks: Any, run_config: Any) -> Any:
+            await fire_hooks(hooks, agent, SimpleNamespace(name="child"))
+            return self._result()
+
+        span = MagicMock()
+        fake_trace = MagicMock()
+        fake_trace.get_tracer.return_value.start_span.return_value = span
+        with (
+            patch.object(native_graph_mod, "trace", fake_trace),
+            patch.object(native_graph_mod, "_HAS_OTEL", True),
+        ):
+            client = await self._invoke(self._agents(run), invocations=invocations)
+
+        assert not isinstance(getattr(client, "raised", None), Exception)
+        graph_run_ids = [
+            c.args[1]
+            for c in span.set_attribute.call_args_list
+            if c.args[0] == "launchdarkly.run.id"
+        ]
+        track_calls = [(c.args[0], c.args[2]) for c in client.track.call_args_list]
+        bounds = [0, *client.calls_per_run]
+        return [track_calls[a:b] for a, b in itertools.pairwise(bounds)], graph_run_ids
+
+    async def test_each_node_is_tracked_under_its_own_run_id(self) -> None:
+        """Root and child each get their own run id; graph events keep the graph's.
+        Invoking the same runner twice uses four node run ids and two graph run ids."""
+
+        async def fire(hooks: Any, root: Any, child: Any) -> None:
+            await hooks.on_agent_start(None, root)
+            await hooks.on_handoff(None, root, child)
+            await hooks.on_agent_start(None, child)
+            await hooks.on_agent_end(None, child, "done")
+
+        runs, graph_run_ids = await self._run_with_hooks(fire, invocations=2)
+
+        assert "$ld:ai:graph:handoff_success" in [e for e, _ in runs[0]]
+        _assert_two_runs_use_their_own_run_ids(
+            list(zip(runs, graph_run_ids, strict=True)),
+            "litellm-graph",
+            {"root", "child"},
+        )
+
+    async def test_handoff_target_without_a_start_hook_gets_its_own_run_id(
+        self,
+    ) -> None:
+        """The handoff ends the root's entry and mints the target's run id, so each
+        is tracked under its own run even when the Agents SDK fires no start hook."""
+
+        async def fire(hooks: Any, root: Any, child: Any) -> None:
+            await hooks.on_handoff(None, root, child)
+            await hooks.on_agent_end(None, child, "done")
+
+        (track_calls,), (graph_run_id,) = await self._run_with_hooks(fire)
+
+        generations = [d for e, d in track_calls if e == "$ld:ai:generation:success"]
+        assert [d["configKey"] for d in generations] == ["root", "child"]
+        run_ids = {d["runId"] for d in generations}
+        assert len(run_ids) == 2
+        assert graph_run_id not in run_ids
+
+    @staticmethod
+    def _assert_three_entries_three_run_ids(
+        track_calls: list[tuple[str, Any]], graph_run_id: Any
+    ) -> None:
+        generations = [d for e, d in track_calls if e == "$ld:ai:generation:success"]
+        assert [d["configKey"] for d in generations] == ["root", "child", "root"]
+        run_ids = {d["runId"] for d in generations}
+        assert len(run_ids) == 3
+        assert graph_run_id not in run_ids
+
+    async def test_a_node_entered_twice_gets_a_run_id_per_entry(self) -> None:
+        """root -> child -> root: each entry ends and the next one mints a new id, so
+        the three entries carry three run ids."""
+
+        async def fire(hooks: Any, root: Any, child: Any) -> None:
+            await hooks.on_agent_start(None, root)
+            await hooks.on_handoff(None, root, child)
+            await hooks.on_agent_start(None, child)
+            await hooks.on_handoff(None, child, root)
+            await hooks.on_agent_start(None, root)
+            await hooks.on_agent_end(None, root, "done")
+
+        (track_calls,), (graph_run_id,) = await self._run_with_hooks(fire)
+        self._assert_three_entries_three_run_ids(track_calls, graph_run_id)
+
+    async def test_a_reentry_without_a_second_start_hook_gets_a_new_run_id(
+        self,
+    ) -> None:
+        """The handoff back to root mints the re-entry's id, so it is fresh even when
+        no second start hook fires for root."""
+
+        async def fire(hooks: Any, root: Any, child: Any) -> None:
+            await hooks.on_agent_start(None, root)
+            await hooks.on_handoff(None, root, child)
+            await hooks.on_agent_start(None, child)
+            await hooks.on_handoff(None, child, root)
+            await hooks.on_agent_end(None, root, "done")
+
+        (track_calls,), (graph_run_id,) = await self._run_with_hooks(fire)
+        self._assert_three_entries_three_run_ids(track_calls, graph_run_id)
 
     async def test_setup_error_is_tracked_as_an_invocation_failure(self) -> None:
         run = AsyncMock()
@@ -763,3 +938,125 @@ class TestNativeGraphForwarding:
         assert factory_parameters == {"temperature": 0.1}
         assert settings.temperature == 0.1
         assert not find_leaks((settings, run_kwargs))
+
+
+class TestNativeGraphRunIdsOnTheRealSdk:
+    """The real ``agents`` package fires the hooks; only the model is fake. An agent
+    that hands off gets ``on_handoff`` and no ``on_agent_end``, so the handoff must
+    end its entry and track its generation."""
+
+    @staticmethod
+    async def _run(root_calls_tool: bool) -> tuple[list[tuple[str, Any]], Any]:
+        from agents import ModelResponse, Usage
+        from agents.models.interface import Model
+        from openai.types.responses import (
+            ResponseFunctionToolCall,
+            ResponseOutputMessage,
+            ResponseOutputText,
+        )
+
+        def _call(name: str, call_id: str) -> Any:
+            return ResponseFunctionToolCall(
+                id=f"fc-{call_id}",
+                call_id=call_id,
+                type="function_call",
+                name=name,
+                arguments="{}",
+            )
+
+        class _FakeModel(Model):
+            """root: optionally calls ``lookup``, then hands off to child. child
+            answers."""
+
+            def __init__(self, node: str) -> None:
+                self.node = node
+
+            async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+                items = kwargs["input"] if "input" in kwargs else args[1]
+                items = items if isinstance(items, list) else []
+                handoffs = kwargs["handoffs"] if "handoffs" in kwargs else args[5]
+                looked_up = any(
+                    isinstance(i, dict) and i.get("type") == "function_call_output"
+                    for i in items
+                )
+                output: list[Any]
+                if self.node == "root" and root_calls_tool and not looked_up:
+                    output = [_call("lookup", "c1")]
+                elif self.node == "root":
+                    output = [_call(handoffs[0].tool_name, "c2")]
+                else:
+                    output = [
+                        ResponseOutputMessage(
+                            id="m1",
+                            type="message",
+                            role="assistant",
+                            status="completed",
+                            content=[
+                                ResponseOutputText(
+                                    type="output_text", text="done", annotations=[]
+                                )
+                            ],
+                        )
+                    ]
+                return ModelResponse(output=output, usage=Usage(), response_id=None)
+
+            def stream_response(self, *args: Any, **kwargs: Any) -> Any:
+                raise NotImplementedError
+
+        definition = _definition()
+        assert definition.root is not None
+        if root_calls_tool:
+            definition.root.config["tools"] = {
+                "lookup": {
+                    "description": "Look up",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": False,
+                    },
+                }
+            }
+
+        span = MagicMock()
+        fake_trace = MagicMock()
+        fake_trace.get_tracer.return_value.start_span.return_value = span
+        with (
+            patch.object(native_graph_mod, "get_client") as get_client,
+            patch.object(native_graph_mod, "to_ld_context", lambda _c, ctx: ctx),
+            patch.object(native_graph_mod, "trace", fake_trace),
+            patch.object(native_graph_mod, "_HAS_OTEL", True),
+        ):
+            result = await to_litellm_agents(
+                _definition_awaitable_from(definition),
+                opts={
+                    "model_factory": lambda name, _params: _FakeModel(
+                        "root" if name.startswith("anthropic/") else "child"
+                    ),
+                    "tool_handlers": {"lookup": lambda _args: "clue"},
+                    "context": {"key": "u"},
+                },
+            ).invoke("hello")
+
+        assert result["response"] == "done"
+        client = get_client.return_value
+        graph_run_ids = [
+            c.args[1]
+            for c in span.set_attribute.call_args_list
+            if c.args[0] == "launchdarkly.run.id"
+        ]
+        return [(c.args[0], c.args[2]) for c in client.track.call_args_list], (
+            graph_run_ids[0]
+        )
+
+    @pytest.mark.parametrize("root_calls_tool", [False, True])
+    async def test_a_node_that_hands_off_is_tracked_under_its_own_run_id(
+        self, root_calls_tool: bool
+    ) -> None:
+        track_calls, graph_run_id = await self._run(root_calls_tool)
+
+        generations = [d for e, d in track_calls if e == "$ld:ai:generation:success"]
+        assert [d["configKey"] for d in generations] == ["root", "child"]
+        assert "$ld:ai:graph:handoff_success" in [e for e, _ in track_calls]
+        _assert_each_node_has_its_own_run_id(
+            track_calls, graph_run_id, "litellm-graph", {"root", "child"}
+        )
