@@ -175,6 +175,8 @@ asyncio.run(main())
 | `vercel_messages` | `launchdarkly-ai-vercel-messages` | `ai` | Vercel AI SDK stream runtime |
 | `vercel_agents` | `launchdarkly-ai-vercel-agents` | `ai` | Native Vercel `ai.Agent` |
 
+A convenience function runs shadow requests like `config()` does, but it has only its own provider's handler, so only shadows on that provider run. Use `config()` with a handler for each provider to run the others.
+
 ---
 
 #### 3b. `config()`

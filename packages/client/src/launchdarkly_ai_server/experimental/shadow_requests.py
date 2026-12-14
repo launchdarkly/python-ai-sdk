@@ -5,7 +5,8 @@ Shadow requests are core: ``config().invoke()`` and ``config().stream()`` run th
 shadows of the matched rule or fallthrough, ``config(..., skip_shadows=True)`` returns
 them as ``shadow_tasks``, and ``run_shadow``, ``ShadowTask`` and ``ShadowResult`` are
 exported from ``launchdarkly_ai_server``. The names here delegate to core, warn with a
-``DeprecationWarning``, and will be removed in the next major release.
+``DeprecationWarning``, and will be removed in the next major release. Importing
+``ShadowTask`` or ``ShadowResult`` from here warns too and gives the root class.
 """
 
 from __future__ import annotations
@@ -13,8 +14,9 @@ from __future__ import annotations
 import logging
 import warnings
 from collections.abc import AsyncGenerator, Callable, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from .. import types as _types
 from ..client import ConfigInstance
 from ..shadows import _check_timeout
 from ..shadows import run_shadow as _core_run_shadow
@@ -23,10 +25,12 @@ from ..types import (
     NativeTool,
     ProviderHandler,
     ProviderResponse,
-    ShadowResult,
-    ShadowTask,
     StreamEvent,
 )
+
+if TYPE_CHECKING:
+    # Resolved by __getattr__ at run time, so that importing them warns.
+    from ..types import ShadowResult, ShadowTask
 
 __all__ = ["ShadowResult", "ShadowTask", "run_shadow", "shadow_config"]
 
@@ -40,6 +44,21 @@ def _deprecated(name: str, replacement: str) -> None:
         DeprecationWarning,
         stacklevel=3,
     )
+
+
+_MOVED_TYPES = ("ShadowResult", "ShadowTask")
+
+
+if not TYPE_CHECKING:
+    # Hidden from type checkers, which would otherwise accept any attribute name.
+
+    def __getattr__(name: str) -> Any:
+        """Warns on access to ``ShadowTask`` and ``ShadowResult`` and returns the
+        root class, so ``shadow_requests.ShadowTask is launchdarkly_ai_server.ShadowTask``."""
+        if name in _MOVED_TYPES:
+            _deprecated(name, f"Import {name} from launchdarkly_ai_server.")
+            return getattr(_types, name)
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def shadow_config(

@@ -79,14 +79,34 @@ async def run_shadow(task: ShadowTask, handlers: list[ProviderHandler]) -> Shado
     return await _run(task, handlers)
 
 
+_DEFAULT_TIMEOUT_S = 30.0
+
+
+def _is_valid_timeout(timeout_s: Any) -> bool:
+    return (
+        isinstance(timeout_s, (int, float))
+        and not isinstance(timeout_s, bool)
+        and math.isfinite(timeout_s)
+        and timeout_s > 0
+    )
+
+
 def _check_timeout(shadow_timeout_s: float) -> None:
-    if not (
-        isinstance(shadow_timeout_s, (int, float))
-        and not isinstance(shadow_timeout_s, bool)
-        and math.isfinite(shadow_timeout_s)
-        and shadow_timeout_s > 0
-    ):
+    if not _is_valid_timeout(shadow_timeout_s):
         raise ValueError("shadow_timeout_s must be a finite number greater than 0")
+
+
+def _task_timeout(task: ShadowTask) -> float:
+    """The task's timeout, or the 30 second default when a task rebuilt outside
+    ``config()`` carries one that is not a finite number greater than 0."""
+    if _is_valid_timeout(task.timeout_s):
+        return float(task.timeout_s)
+    logger.warning(
+        "Shadow task timeout_s %r is not a finite number greater than 0; using %ss",
+        task.timeout_s,
+        _DEFAULT_TIMEOUT_S,
+    )
+    return _DEFAULT_TIMEOUT_S
 
 
 def _cancel_running() -> None:
@@ -306,7 +326,7 @@ async def _run(task: ShadowTask, handlers: list[ProviderHandler]) -> ShadowResul
                 config=task.shadow_config,
                 meta=task.shadow_meta,
                 user_context=task.user_context,
-                handler=_with_deadline(handler, task.timeout_s),
+                handler=_with_deadline(handler, _task_timeout(task)),
                 user_input=task.user_input,
                 tool_handlers=None,
                 variables=task.variables,

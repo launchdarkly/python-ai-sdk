@@ -106,8 +106,33 @@ def _reset() -> Iterator[None]:
 
 
 def test_names_are_the_core_types() -> None:
-    assert sr.ShadowTask is launchdarkly_ai_server.ShadowTask
-    assert sr.ShadowResult is launchdarkly_ai_server.ShadowResult
+    with pytest.deprecated_call():
+        assert sr.ShadowTask is launchdarkly_ai_server.ShadowTask
+    with pytest.deprecated_call():
+        assert sr.ShadowResult is launchdarkly_ai_server.ShadowResult
+
+
+def test_importing_shadow_task_warns() -> None:
+    with pytest.deprecated_call(match="Import ShadowTask from launchdarkly_ai_server"):
+        from launchdarkly_ai_server.experimental.shadow_requests import (
+            ShadowTask as Deprecated,
+        )
+    assert Deprecated is launchdarkly_ai_server.ShadowTask
+
+
+def test_importing_shadow_result_warns() -> None:
+    with pytest.deprecated_call(
+        match="Import ShadowResult from launchdarkly_ai_server"
+    ):
+        from launchdarkly_ai_server.experimental.shadow_requests import (
+            ShadowResult as Deprecated,
+        )
+    assert Deprecated is launchdarkly_ai_server.ShadowResult
+
+
+def test_other_missing_names_raise_attribute_error() -> None:
+    with pytest.raises(AttributeError, match="no attribute 'missing'"):
+        sr.missing  # noqa: B018
 
 
 def test_shadow_config_warns() -> None:

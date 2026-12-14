@@ -807,6 +807,33 @@ class TestRunning:
         assert names.count("$ld:ai-shadow:duration:total") == 1
         assert "$ld:ai-shadow:generation:success" not in names
 
+    @pytest.mark.parametrize("timeout_s", [0, -1, float("inf"), float("nan"), None])
+    async def test_run_shadow_falls_back_to_the_default_timeout(
+        self,
+        timeout_s: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        client = _make_client(_variation_a())
+        task = dataclasses.replace(await _deferred_task(client), timeout_s=timeout_s)
+        deadlines: list[float] = []
+        with_deadline = sr._with_deadline
+
+        def record(handler: ProviderHandler, deadline_s: float) -> ProviderHandler:
+            deadlines.append(deadline_s)
+            return with_deadline(handler, deadline_s)
+
+        monkeypatch.setattr(sr, "_with_deadline", record)
+        with caplog.at_level(logging.WARNING, logger="launchdarkly_ai_server.shadows"):
+            result = await run_shadow(
+                task, [_Recorder("ShadowProvider", sleep_s=0.01).handler]
+            )
+        assert result.error is None
+        assert deadlines == [30.0]
+        assert "using 30.0s" in caplog.text
+        names = [e[0] for e in _shadow_events(client)]
+        assert "$ld:ai-shadow:generation:success" in names
+
     async def test_handler_timeout_error_is_an_ordinary_failure(self) -> None:
         client = _make_client(_variation_a())
         task = await _deferred_task(client)

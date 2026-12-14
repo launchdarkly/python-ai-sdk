@@ -423,7 +423,16 @@ def config(
     seconds. Pass ``skip_shadows=True`` to run none: ``invoke()`` then returns
     ``shadow_tasks: list[ShadowTask]`` to run later with
     ``run_shadow(task, handlers)``, and the final ``stream()`` event carries them
-    under ``"shadow_tasks"``.
+    under ``"shadow_tasks"``. ``agui.stream()`` has no place for the tasks, so with
+    ``skip_shadows=True`` it neither runs the shadows nor returns them, just as
+    ``skip_judges=True`` there runs no judges and returns no judge tasks.
+
+    A background shadow runs on the caller's event loop, so
+    ``asyncio.run(config(...).invoke(...))`` cancels it when the loop closes and it
+    sends no events. Keep the loop running, or pass ``skip_shadows=True`` and run
+    the tasks from your own worker. A provider's convenience function, such as
+    ``openai_messages()``, runs shadows too, but it has only its own provider's
+    handler, so only shadows on that provider run.
     """
     _check_timeout(shadow_timeout_s)
     return ConfigInstance(
