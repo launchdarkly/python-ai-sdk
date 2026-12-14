@@ -186,6 +186,9 @@ def close_open_spans(tools: Spans, models: Spans, error: BaseException) -> None:
     never ended.
     """
     for span in list(tools.values()):
+        # An open tool call when the run fails is a tool failure; a model span is not.
+        if span is not None:
+            span.set_attribute("error.type", "tool_error")
         fail_span(span, error)
     tools.clear()
     for span in list(models.values()):
