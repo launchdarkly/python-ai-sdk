@@ -532,8 +532,11 @@ Flattening a part for the OpenLLMetry carrier: text and reasoning contribute the
 result, as a string if it is one and as JSON otherwise. Join the parts with a newline and drop
 empty ones.
 
-For tool arguments and results on an `execute_tool` span, a string passes through unchanged and
-anything else becomes JSON. OpenTelemetry attributes hold only primitives and lists of primitives.
+For tool arguments and results on an `execute_tool` span, `None` writes no attribute, a string
+passes through unchanged, and anything else becomes compact JSON: `,` and `:` with no spaces,
+non-ASCII left as is, no HTML escaping. A value JSON cannot encode (a cycle, a set, NaN or Infinity)
+is written as `str(value)` and never fails the run. OpenTelemetry attributes hold only primitives
+and lists of primitives.
 
 ### LangChain message conversion
 
