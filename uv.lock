@@ -1399,7 +1399,7 @@ requires-dist = [
 
 [[package]]
 name = "launchdarkly-ai-langchain-agents"
-version = "1.0.2"
+version = "1.0.3"
 source = { editable = "packages/langchain-agents" }
 dependencies = [
     { name = "langchain" },
@@ -1437,7 +1437,7 @@ provides-extras = ["anthropic", "aws"]
 
 [[package]]
 name = "launchdarkly-ai-langchain-messages"
-version = "1.1.1"
+version = "1.1.2"
 source = { editable = "packages/langchain-messages" }
 dependencies = [
     { name = "langchain-core" },
@@ -1467,7 +1467,7 @@ provides-extras = ["anthropic", "aws"]
 
 [[package]]
 name = "launchdarkly-ai-litellm-agents"
-version = "1.0.2"
+version = "1.0.3"
 source = { editable = "packages/litellm-agents" }
 dependencies = [
     { name = "launchdarkly-ai-server" },
@@ -1505,7 +1505,7 @@ requires-dist = [
 
 [[package]]
 name = "launchdarkly-ai-openai-agents"
-version = "1.0.1"
+version = "1.0.2"
 source = { editable = "packages/openai-agents" }
 dependencies = [
     { name = "launchdarkly-ai-server" },
@@ -1526,7 +1526,7 @@ requires-dist = [
 
 [[package]]
 name = "launchdarkly-ai-openai-messages"
-version = "1.1.0"
+version = "1.1.1"
 source = { editable = "packages/openai-messages" }
 dependencies = [
     { name = "launchdarkly-ai-server" },
@@ -1543,7 +1543,7 @@ requires-dist = [
 
 [[package]]
 name = "launchdarkly-ai-opencode-agents"
-version = "1.0.2"
+version = "1.0.3"
 source = { editable = "packages/opencode-agents" }
 dependencies = [
     { name = "httpx" },
@@ -1584,7 +1584,7 @@ provides-extras = ["otel", "ld"]
 
 [[package]]
 name = "launchdarkly-ai-server"
-version = "1.2.0"
+version = "1.2.1"
 source = { editable = "packages/client" }
 dependencies = [
     { name = "opentelemetry-api" },
