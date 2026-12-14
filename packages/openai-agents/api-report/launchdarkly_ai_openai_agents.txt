@@ -7,5 +7,7 @@ OpenAINativeGraphOptions(TypedDict, total=False)  [class]
   context: LDContext
   linked_variations: Mapping[str, str]
   tool_handlers: Mapping[str, Callable[..., Any] | NativeTool]
-resolve_openai_agent(agent: Any, *, key: str, context: LDContext, linked_variation: str, tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None, variables: Mapping[str, Any] | None = None, handlers: Sequence[ProviderHandler] | None = None, skip_judges: bool = False, on_judge_task: Callable[[JudgeTask], Any] | None = None, skip_shadows: bool = False, on_shadow_task: Callable[[ShadowTask], Any] | None = None, shadow_timeout_s: float = 30.0, capture_content: bool | None = None, run_timeout_s: float = 600.0) -> Any  [async]
+resolve_openai_agent(agent: Any, *, key: str, context: LDContext, linked_variation: str, tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None, variables: Mapping[str, Any] | None = None, handlers: Sequence[ProviderHandler] | None = None, skip_judges: bool = False, on_judge_task: Callable[[JudgeTask], Any] | None = None, skip_shadows: bool = False, on_shadow_task: Callable[[ShadowTask], Any] | None = None, shadow_timeout_seconds: float = 30.0, capture_content: bool | None = None, run_timeout_seconds: float = 600.0, model_provider: ModelProvider | None = None) -> Any  [async]
 to_openai_agents(def_promise: Awaitable[GraphDefinition], opts: OpenAINativeGraphOptions | None = None) -> NativeGraphRunner
+wrap_model(model: Model) -> Model
+wrap_model_provider(provider: ModelProvider | None = None) -> ModelProvider

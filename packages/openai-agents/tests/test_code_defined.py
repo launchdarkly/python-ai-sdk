@@ -48,6 +48,7 @@ from launchdarkly_ai_openai_agents import (
     to_openai_agents,
 )
 from launchdarkly_ai_openai_agents.handler import _build_agent_and_prompt
+from launchdarkly_ai_openai_agents.models import TrackedModel
 from launchdarkly_ai_server import ProviderHandler, shutdown
 from launchdarkly_ai_server import code_defined as core
 from launchdarkly_ai_server.sdk_usage import reset_sdk_usage
@@ -100,6 +101,7 @@ class ScriptedModel(Model):
 
     def __init__(self, name: str, provider: ScriptedProvider) -> None:
         self.name = name
+        self.model = name
         self.provider = provider
 
     async def get_response(
@@ -121,10 +123,7 @@ class ScriptedModel(Model):
                 "tools": [getattr(t, "name", None) for t in tools],
             }
         )
-        if self.provider.error is not None:
-            # A fresh instance, so no traceback pins the run's frames (and the agent).
-            raise type(self.provider.error)(*self.provider.error.args)
-        await asyncio.sleep(0)
+        await self._before_answer()
         output = self.provider.script(self.name, input)
         return ModelResponse(
             output=output,
@@ -132,14 +131,67 @@ class ScriptedModel(Model):
             response_id=None,
         )
 
-    def stream_response(self, *args: Any, **kwargs: Any) -> Any:  # pragma: no cover
-        raise NotImplementedError
+    async def _before_answer(self) -> None:
+        if self.provider.failures:
+            raise self.provider.failures.pop(0)()
+        if self.provider.error is not None:
+            # A fresh instance, so no traceback pins the run's frames (and the agent).
+            raise type(self.provider.error)(*self.provider.error.args)
+        await asyncio.sleep(self.provider.delay)
+
+    async def stream_response(
+        self,
+        system_instructions: Any,
+        input: Any,
+        model_settings: Any,
+        tools: Any,
+        output_schema: Any,
+        handoffs: Any,
+        tracing: Any,
+        **kwargs: Any,
+    ) -> Any:
+        from openai.types.responses import Response, ResponseCompletedEvent
+        from openai.types.responses.response_usage import (
+            InputTokensDetails,
+            OutputTokensDetails,
+            ResponseUsage,
+        )
+
+        self.provider.calls.append({"model": self.name, "settings": model_settings})
+        await self._before_answer()
+        response = Response.model_construct(
+            id="r1",
+            object="response",
+            created_at=0,
+            model=self.name,
+            output=self.provider.script(self.name, input),
+            tool_choice="auto",
+            tools=[],
+            parallel_tool_calls=False,
+            usage=ResponseUsage.model_construct(
+                input_tokens=10,
+                output_tokens=5,
+                total_tokens=15,
+                input_tokens_details=InputTokensDetails.model_construct(
+                    cached_tokens=0
+                ),
+                output_tokens_details=OutputTokensDetails.model_construct(
+                    reasoning_tokens=0
+                ),
+            ),
+        )
+        yield ResponseCompletedEvent.model_construct(
+            type="response.completed", response=response, sequence_number=0
+        )
 
 
 class ScriptedProvider(ModelProvider):
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
         self.error: Exception | None = None
+        #: Errors to raise first, one per model attempt, as factories.
+        self.failures: list[Any] = []
+        self.delay = 0.0
 
     def get_model(self, model_name: str | None) -> Model:
         return ScriptedModel(model_name or "", self)
@@ -158,8 +210,37 @@ class ScriptedProvider(ModelProvider):
         return [_message("the answer")]
 
 
+#: The provider of the run in flight. The copy carries a ``Model``, so the Runner does
+#: not pass its model name through ``RunConfig.model_provider``; the copy resolves it
+#: through ``model_provider=``, which the tests route to the run's provider.
+_CURRENT: list[ScriptedProvider | None] = [None]
+
+
 def _run_config(provider: ScriptedProvider) -> RunConfig:
+    _CURRENT[0] = provider
     return RunConfig(model_provider=provider, tracing_disabled=True)
+
+
+class _RoutingModel(Model):
+    """Resolves its name through the current run's provider at each call."""
+
+    def __init__(self, name: str | None) -> None:
+        self.model = name or ""
+
+    def _target(self) -> Model:
+        assert _CURRENT[0] is not None, "call _run_config before running the agent"
+        return _CURRENT[0].get_model(self.model)
+
+    async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._target().get_response(*args, **kwargs)
+
+    def stream_response(self, *args: Any, **kwargs: Any) -> Any:
+        return self._target().stream_response(*args, **kwargs)
+
+
+class _RoutingProvider(ModelProvider):
+    def get_model(self, model_name: str | None) -> Model:
+        return _RoutingModel(model_name)
 
 
 @function_tool
@@ -283,6 +364,10 @@ async def _settle() -> None:
     await core._wait_for_background_for_testing()
 
 
+def _tool_names(agent: Any) -> list[str]:
+    return [t.name for t in agent.tools]
+
+
 def _by_name(spans: tuple[ReadableSpan, ...], prefix: str) -> list[ReadableSpan]:
     return [s for s in spans if s.name.startswith(prefix)]
 
@@ -291,6 +376,7 @@ async def _resolve(agent: Agent[Any] | None = None, **kwargs: Any) -> Any:
     kwargs.setdefault("key", KEY)
     kwargs.setdefault("context", CONTEXT)
     kwargs.setdefault("linked_variation", "code")
+    kwargs.setdefault("model_provider", _RoutingProvider())
     return await resolve_openai_agent(agent or _code_agent(), **kwargs)
 
 
@@ -305,9 +391,12 @@ class TestRows:
         result = await _resolve(agent)
         assert result is not agent
         assert result.instructions is agent.instructions
-        assert result.model is agent.model
-        assert result.tools is agent.tools
-        assert result.model_settings is agent.model_settings
+        # The copy's model and tools are observers of the code's own (§10.6).
+        assert isinstance(result.model, TrackedModel)
+        assert result.model.model == agent.model
+        assert _tool_names(result) == _tool_names(agent)
+        assert result.tools[0] is not agent.tools[0]
+        assert result.model_settings == agent.model_settings
         assert result.name is agent.name
         assert result.hooks is not None and agent.hooks is None
         assert _snapshot(agent) == before
@@ -330,13 +419,14 @@ class TestRows:
         before = _snapshot(agent)
         result = await _resolve(agent, variables={"tone": "brief"})
         assert result.instructions == "Hi u1, brief."
-        assert result.model == "gpt-5-mini"
+        assert result.model.model == "gpt-5-mini"
         assert result.model_settings.temperature == 0.2
         assert result.model_settings.top_p == 0.9
-        assert result.input_guardrails is agent.input_guardrails
+        # A guardrail the SDK cannot observe is kept as it is.
+        assert result.input_guardrails == agent.input_guardrails
         assert result.name is agent.name
         assert result.handoff_description is agent.handoff_description
-        assert result.tools is agent.tools
+        assert _tool_names(result) == _tool_names(agent)
         assert _snapshot(agent) == before
 
     async def test_case_only_difference_is_another_variation(self) -> None:
@@ -572,7 +662,7 @@ class TestMapping:
     async def test_no_tools_field_leaves_the_codes_tools(self) -> None:
         _client(_variation("b"))
         agent = _code_agent(tools=[add, multiply])
-        assert (await _resolve(agent)).tools is agent.tools
+        assert _tool_names(await _resolve(agent)) == ["add", "multiply"]
 
     async def test_unsupported_settings_are_dropped(self) -> None:
         _client(_variation("b", parameters={"store": True, "temperature": 0.1}))
@@ -604,7 +694,7 @@ class TestMapping:
             config, "hi", {}, {"ldContext": CONTEXT}, None, agent
         )
         assert offline.instructions == resolved.instructions
-        assert offline.model == resolved.model
+        assert offline.model == resolved.model.model
         assert offline.model_settings == resolved.model_settings
         assert [(t.name, t.description) for t in offline.tools] == [
             (t.name, t.description) for t in resolved.tools
@@ -816,14 +906,20 @@ class TestTracking:
             await Runner.run(agent, "hi", run_config=_run_config(provider))
 
 
+#: The contexts of the runs left open, held so their release does not end them.
+_OPEN_CONTEXTS: list[Any] = []
+
+
 class TestEndOfRunFallback:
     async def _failed_run(self, **kwargs: Any) -> tuple[MagicMock, Any]:
+        """A run the Runner started and never ended, failing where no observer sees it:
+        one model turn opened, then no further signal."""
         client = _client(_variation())
         agent = await _resolve(**kwargs)
-        provider = ScriptedProvider()
-        provider.error = ValueError("model down")
-        with pytest.raises(ValueError):
-            await Runner.run(agent, "hi", run_config=_run_config(provider))
+        context = SimpleNamespace(usage=Usage())
+        _OPEN_CONTEXTS.append(context)
+        await agent.hooks.on_start(context, agent)
+        await agent.hooks.on_llm_start(context, agent, CODE_PROMPT, "hi")
         return client, agent
 
     def _assert_one_error(
@@ -843,11 +939,14 @@ class TestEndOfRunFallback:
     async def test_timeout_ends_the_run_once(
         self, exporter: InMemorySpanExporter
     ) -> None:
-        client, _agent = await self._failed_run(run_timeout_s=0.05)
+        client, _agent = await self._failed_run(run_timeout_seconds=0.05)
+        await asyncio.sleep(0.02)
         assert "$ld:ai:generation:error" not in _names(client)
-        await asyncio.sleep(0.1)
-        await shutdown()
+        # About 50 ms after the run started, with no end signal: unfinished.
+        await asyncio.sleep(0.08)
         self._assert_one_error(client, exporter)
+        await shutdown()
+        assert _names(client).count("$ld:ai:generation:error") == 1
 
     async def test_release_ends_the_run(self, exporter: InMemorySpanExporter) -> None:
         client = _client(_variation())
@@ -979,7 +1078,9 @@ class TestJudges:
     async def test_no_judge_runs_for_a_failed_run(self) -> None:
         _client(_judged_variation(), variations={"judge": JUDGE})
         calls: list[float] = []
-        agent = await _resolve(handlers=[_judge_handler(calls)], run_timeout_s=0.01)
+        agent = await _resolve(
+            handlers=[_judge_handler(calls)], run_timeout_seconds=0.01
+        )
         provider = ScriptedProvider()
         provider.error = ValueError("down")
         with pytest.raises(ValueError):
@@ -1065,7 +1166,9 @@ class TestShadows:
     async def test_a_failed_run_starts_no_shadow(self) -> None:
         _client(_shadowed_variation())
         calls: list[Any] = []
-        agent = await _resolve(handlers=[_shadow_handler(calls)], run_timeout_s=0.01)
+        agent = await _resolve(
+            handlers=[_shadow_handler(calls)], run_timeout_seconds=0.01
+        )
         provider = ScriptedProvider()
         provider.error = ValueError("down")
         with pytest.raises(ValueError):
@@ -1222,7 +1325,7 @@ class TestOwnership:
             await _resolve(agent)
         assert result is not agent
         assert result.instructions == "LD for u1."
-        assert result.model == "gpt-ld"
+        assert result.model.model == "gpt-ld"
         assert _snapshot(agent) == before
         assert (
             len([r for r in caplog.records if "owned by LaunchDarkly" in r.message])
@@ -1329,3 +1432,599 @@ class TestParser:
         from launchdarkly_ai_server.lifecycle import _parse_variation
 
         assert "managedInCode" not in _parse_variation(KEY, _variation())["meta"]
+
+
+# ─── errors reported exactly (§10.6) ──────────────────────────────────
+
+
+def _http_error(cls_name: str, status: int) -> Any:
+    """A factory of a real ``openai`` status error, as the provider raises it."""
+    import httpx
+    import openai
+
+    def make() -> Exception:
+        request = httpx.Request("POST", "https://api.openai.com/v1/responses")
+        response = httpx.Response(status, request=request)
+        return getattr(openai, cls_name)(
+            f"{status} from the provider", response=response, body=None
+        )
+
+    return make
+
+
+def _retrying(max_retries: int) -> ModelSettings:
+    from agents import ModelRetrySettings, retry_policies
+
+    return ModelSettings(
+        retry=ModelRetrySettings(
+            max_retries=max_retries,
+            backoff={"initial_delay": 0.001, "max_delay": 0.001, "jitter": False},
+            policy=retry_policies.http_status([429, 500]),
+        )
+    )
+
+
+async def _release() -> None:
+    """Lets the loop run the finished run's last callbacks, then collects it."""
+    for _ in range(3):
+        await asyncio.sleep(0.01)
+    gc.collect()
+
+
+def _root(exporter: InMemorySpanExporter) -> ReadableSpan:
+    (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+    return root
+
+
+def _chats(exporter: InMemorySpanExporter) -> list[ReadableSpan]:
+    return _by_name(exporter.get_finished_spans(), "chat ")
+
+
+def _assert_failed(
+    client: MagicMock, exporter: InMemorySpanExporter, error_type: str
+) -> ReadableSpan:
+    """The run ended once, as an error with *error_type*, at once."""
+    names = _names(client)
+    assert names.count("$ld:ai:generation:error") == 1
+    assert names.count("$ld:ai:duration:total") == 1
+    assert "$ld:ai:generation:success" not in names
+    root = _root(exporter)
+    assert root.status.status_code == StatusCode.ERROR
+    assert root.attributes["error.type"] == error_type
+    return root
+
+
+class TestModelErrors:
+    @pytest.mark.parametrize(
+        ("cls_name", "status"),
+        [("InternalServerError", 500), ("AuthenticationError", 401)],
+    )
+    async def test_a_provider_error_fails_the_run_at_once(
+        self, cls_name: str, status: int, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        agent = await _resolve()
+        provider = ScriptedProvider()
+        provider.failures = [_http_error(cls_name, status)]
+        import openai
+
+        with pytest.raises(getattr(openai, cls_name)):
+            await Runner.run(agent, "hi", run_config=_run_config(provider))
+        _assert_failed(client, exporter, cls_name)
+        (chat,) = _chats(exporter)
+        assert chat.status.status_code == StatusCode.ERROR
+        assert chat.attributes["error.type"] == cls_name
+        assert chat.attributes["http.response.status_code"] == status
+        assert any(e.name == "exception" for e in chat.events)
+        # The fallback never reports it a second time.
+        await shutdown()
+        assert _names(client).count("$ld:ai:generation:error") == 1
+
+    async def test_a_streamed_provider_error_fails_the_run_at_once(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        agent = await _resolve()
+        provider = ScriptedProvider()
+        provider.failures = [_http_error("InternalServerError", 500)]
+        import openai
+
+        streamed = Runner.run_streamed(agent, "hi", run_config=_run_config(provider))
+        with pytest.raises(openai.InternalServerError):
+            async for _event in streamed.stream_events():
+                pass
+        root = _assert_failed(client, exporter, "InternalServerError")
+        assert root.attributes["http.response.status_code"] == 500
+
+    async def test_a_streamed_run_succeeds(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        agent = await _resolve()
+        streamed = Runner.run_streamed(
+            agent, "use the tool", run_config=_run_config(ScriptedProvider())
+        )
+        async for _event in streamed.stream_events():
+            pass
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert "$ld:ai:generation:error" not in names
+        assert [c.status.status_code for c in _chats(exporter)] == [StatusCode.OK] * 2
+
+    async def test_a_rate_limit_after_every_retry_fails_once(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        agent = await _resolve(_code_agent(model_settings=_retrying(2)))
+        provider = ScriptedProvider()
+        provider.failures = [_http_error("RateLimitError", 429) for _ in range(3)]
+        import openai
+
+        with pytest.raises(openai.RateLimitError):
+            await Runner.run(agent, "hi", run_config=_run_config(provider))
+        assert len(provider.calls) == 3
+        _assert_failed(client, exporter, "RateLimitError")
+        chats = _chats(exporter)
+        # One span per attempt, each marked with the attempt's error.
+        assert [c.attributes["error.type"] for c in chats] == ["RateLimitError"] * 3
+        assert {c.attributes["http.response.status_code"] for c in chats} == {429}
+
+    async def test_a_retry_that_succeeds_is_a_success(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        agent = await _resolve(_code_agent(model_settings=_retrying(2)))
+        provider = ScriptedProvider()
+        provider.failures = [_http_error("InternalServerError", 500)]
+        result = await Runner.run(agent, "hi", run_config=_run_config(provider))
+        assert result.final_output == "the answer"
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert "$ld:ai:generation:error" not in names
+        failed, answered = _chats(exporter)
+        assert failed.attributes["error.type"] == "InternalServerError"
+        assert answered.status.status_code == StatusCode.OK
+        assert _root(exporter).status.status_code == StatusCode.OK
+
+    async def test_an_error_the_policy_declines_fails_at_once(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        # Retries allowed, but the policy retries only 429 and 500.
+        agent = await _resolve(_code_agent(model_settings=_retrying(3)))
+        provider = ScriptedProvider()
+        provider.failures = [_http_error("AuthenticationError", 401)]
+        import openai
+
+        with pytest.raises(openai.AuthenticationError):
+            await Runner.run(agent, "hi", run_config=_run_config(provider))
+        assert len(provider.calls) == 1
+        _assert_failed(client, exporter, "AuthenticationError")
+
+    async def test_a_locked_conversation_is_retried_without_a_policy(
+        self, exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import openai
+        from agents.run_internal import model_retry
+
+        async def no_sleep(delay: float) -> None:
+            return None
+
+        monkeypatch.setattr(model_retry, "_sleep_for_retry", no_sleep)
+
+        def locked() -> Exception:
+            error = _http_error("BadRequestError", 400)()
+            error.code = "conversation_locked"
+            return error
+
+        client = _client(_variation())
+        agent = await _resolve()
+        provider = ScriptedProvider()
+        provider.failures = [locked, locked]
+        result = await Runner.run(agent, "hi", run_config=_run_config(provider))
+        assert result.final_output == "the answer"
+        assert "$ld:ai:generation:error" not in _names(client)
+        provider.failures = [locked for _ in range(4)]
+        with pytest.raises(openai.BadRequestError):
+            await Runner.run(agent, "hi", run_config=_run_config(provider))
+        assert _names(client).count("$ld:ai:generation:error") == 1
+
+    async def test_a_cancelled_model_call_is_reported_as_cancelled(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        agent = await _resolve()
+        provider = ScriptedProvider()
+        provider.delay = 10
+        task = asyncio.create_task(
+            Runner.run(agent, "hi", run_config=_run_config(provider))
+        )
+        while not provider.calls:
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        _assert_failed(client, exporter, "cancelled")
+        (chat,) = _chats(exporter)
+        assert chat.attributes["error.type"] == "cancelled"
+
+    async def test_concurrent_runs_stay_separate(
+        self, exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two runs in flight at once, one failing: the failure ends only its own run."""
+        client = _client(_variation())
+        good, bad = ScriptedProvider(), ScriptedProvider()
+        bad.failures = [_http_error("InternalServerError", 500)]
+        good.delay = 0.02
+        bad.delay = 0.0
+        providers = {"good": good, "bad": bad}
+
+        class ByInput(ModelProvider):
+            def get_model(self, model_name: str | None) -> Model:
+                return _ByInput()
+
+        class _ByInput(Model):
+            model = "fake-code"
+
+            async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+                text = json.dumps(kwargs.get("input", args[1] if len(args) > 1 else ""))
+                target = providers["bad" if "bad" in text else "good"]
+                return await ScriptedModel("fake-code", target).get_response(
+                    *args, **kwargs
+                )
+
+            def stream_response(self, *args: Any, **kwargs: Any) -> Any:
+                raise NotImplementedError
+
+        agent = await _resolve(model_provider=ByInput())
+        import openai
+
+        ok, failed = await asyncio.gather(
+            Runner.run(agent, "good", run_config=RunConfig(tracing_disabled=True)),
+            Runner.run(agent, "bad", run_config=RunConfig(tracing_disabled=True)),
+            return_exceptions=True,
+        )
+        assert isinstance(failed, openai.InternalServerError)
+        assert ok.final_output == "the answer"
+        outcomes = [
+            (name, data["runId"])
+            for name, data, _ in _events(client)
+            if name.startswith("$ld:ai:generation:")
+        ]
+        assert sorted(name for name, _ in outcomes) == [
+            "$ld:ai:generation:error",
+            "$ld:ai:generation:success",
+        ]
+        assert outcomes[0][1] != outcomes[1][1]
+        roots = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        assert sorted(r.status.status_code.name for r in roots) == ["ERROR", "OK"]
+
+
+class TestModelResolution:
+    async def test_a_model_name_resolves_through_model_provider(self) -> None:
+        _client(_variation())
+        provider = ScriptedProvider()
+        agent = await _resolve(model_provider=provider)
+        # No RunConfig provider: the copy's model resolves the name itself.
+        result = await Runner.run(
+            agent, "hi", run_config=RunConfig(tracing_disabled=True)
+        )
+        assert result.final_output == "the answer"
+        assert provider.calls[0]["model"] == "fake-code"
+
+    async def test_an_agent_with_no_model_gets_the_providers_default(self) -> None:
+        _client(_variation())
+        provider = ScriptedProvider()
+        agent = await _resolve(_code_agent(model=None), model_provider=provider)
+        await Runner.run(agent, "hi", run_config=RunConfig(tracing_disabled=True))
+        assert provider.calls[0]["model"] == ""
+
+    async def test_the_implicit_gpt5_settings_still_apply(self) -> None:
+        from agents.models.default_models import get_default_model_settings
+
+        _client(_variation())
+        provider = ScriptedProvider()
+        code = _code_agent(model="gpt-5-mini")
+        implicit = get_default_model_settings("gpt-5-mini")
+        assert code.model_settings == implicit and implicit != ModelSettings()
+        agent = await _resolve(code, model_provider=provider)
+        assert agent.model_settings == ModelSettings()
+        await Runner.run(agent, "hi", run_config=RunConfig(tracing_disabled=True))
+        sent = provider.calls[0]["settings"]
+        assert (sent.reasoning, sent.verbosity) == (
+            implicit.reasoning,
+            implicit.verbosity,
+        )
+
+    async def test_a_run_config_name_override_keeps_its_own_defaults(self) -> None:
+        from launchdarkly_ai_openai_agents import wrap_model_provider
+
+        _client(_variation())
+        provider = ScriptedProvider()
+        agent = await _resolve(_code_agent(model="gpt-5-mini"), model_provider=provider)
+        await Runner.run(
+            agent,
+            "hi",
+            run_config=RunConfig(
+                model="fake-other",
+                model_provider=wrap_model_provider(provider),
+                tracing_disabled=True,
+            ),
+        )
+        assert provider.calls[0]["model"] == "fake-other"
+        # No GPT-5 settings reach a model that is not GPT-5.
+        assert provider.calls[0]["settings"] == ModelSettings()
+
+    async def test_a_wrapped_run_config_override_reports_errors_exactly(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        import openai
+
+        from launchdarkly_ai_openai_agents import wrap_model, wrap_model_provider
+
+        for wrap in ("provider", "model"):
+            exporter.clear()
+            client = _client(_variation())
+            agent = await _resolve()
+            provider = ScriptedProvider()
+            provider.failures = [_http_error("InternalServerError", 500)]
+            run_config = (
+                RunConfig(
+                    model="fake-override",
+                    model_provider=wrap_model_provider(provider),
+                    tracing_disabled=True,
+                )
+                if wrap == "provider"
+                else RunConfig(
+                    model=wrap_model(provider.get_model("fake-override")),
+                    tracing_disabled=True,
+                )
+            )
+            with pytest.raises(openai.InternalServerError):
+                await Runner.run(agent, "hi", run_config=run_config)
+            _assert_failed(client, exporter, "InternalServerError")
+            (chat,) = _chats(exporter)
+            assert chat.attributes["gen_ai.request.model"] == "fake-override"
+
+    async def test_an_unwrapped_override_is_reported_when_the_run_is_released(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        import openai
+
+        client = _client(_variation())
+        agent = await _resolve()
+        provider = ScriptedProvider()
+        provider.failures = [_http_error("InternalServerError", 500)]
+        try:
+            await Runner.run(
+                agent,
+                "hi",
+                run_config=RunConfig(
+                    model="fake-override",
+                    model_provider=provider,
+                    tracing_disabled=True,
+                ),
+            )
+        except openai.InternalServerError:
+            pass
+        await _release()
+        _assert_failed(client, exporter, "run_unfinished")
+
+    async def test_unrelated_model_calls_pass_through(self) -> None:
+        from launchdarkly_ai_openai_agents import wrap_model_provider
+
+        provider = ScriptedProvider()
+        plain = _code_agent()
+        result = await Runner.run(
+            plain,
+            "hi",
+            run_config=RunConfig(
+                model_provider=wrap_model_provider(provider), tracing_disabled=True
+            ),
+        )
+        assert result.final_output == "the answer"
+
+
+def _boom_tool(**kwargs: Any) -> FunctionTool:
+    @function_tool(name_override="add", **kwargs)
+    def boom(a: int, b: int) -> int:
+        """Add two numbers."""
+        raise ValueError("tool broke")
+
+    return boom
+
+
+class TestToolErrors:
+    async def test_an_answered_tool_error_marks_the_tool_and_the_run_goes_on(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        from launchdarkly_ai_server import SDKOptions, configure
+
+        configure(options=SDKOptions(capture_content=True))
+        client = _client(_variation())
+        agent = await _resolve(_code_agent(tools=[_boom_tool()]))
+        result = await Runner.run(
+            agent, "use the tool", run_config=_run_config(ScriptedProvider())
+        )
+        assert result.final_output == "the answer"
+        names = _names(client)
+        assert names.count("$ld:ai:tool_call") == 1
+        assert names.count("$ld:ai:generation:success") == 1
+        assert "$ld:ai:generation:error" not in names
+        (tool,) = _by_name(exporter.get_finished_spans(), "execute_tool")
+        assert tool.status.status_code == StatusCode.ERROR
+        assert tool.attributes["error.type"] == "tool_error"
+        assert "gen_ai.tool.call.result" not in tool.attributes
+        assert _root(exporter).status.status_code == StatusCode.OK
+
+    async def test_an_escaping_tool_error_fails_the_run_at_once(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        from agents.exceptions import UserError
+
+        client = _client(_variation())
+        agent = await _resolve(
+            _code_agent(tools=[_boom_tool(failure_error_function=None)])
+        )
+        with pytest.raises(UserError):
+            await Runner.run(
+                agent, "use the tool", run_config=_run_config(ScriptedProvider())
+            )
+        _assert_failed(client, exporter, "ValueError")
+        (tool,) = _by_name(exporter.get_finished_spans(), "execute_tool")
+        assert tool.attributes["error.type"] == "tool_error"
+
+
+class TestGuardrails:
+    async def test_an_output_tripwire_is_an_error_not_a_success(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        from agents import GuardrailFunctionOutput, output_guardrail
+        from agents.exceptions import OutputGuardrailTripwireTriggered
+
+        @output_guardrail
+        async def no_answers(ctx: Any, agent: Any, output: Any) -> Any:
+            return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+        calls: list[float] = []
+        client = _client(_variation(judgeConfiguration={"judges": [{"key": "j"}]}))
+        agent = await _resolve(
+            _code_agent(output_guardrails=[no_answers]),
+            handlers=[_judge_handler(calls)],
+        )
+        with pytest.raises(OutputGuardrailTripwireTriggered):
+            await Runner.run(agent, "hi", run_config=_run_config(ScriptedProvider()))
+        root = _assert_failed(client, exporter, "OutputGuardrailTripwireTriggered")
+        assert "no_answers" in root.status.description
+        await _settle()
+        assert calls == []
+
+    async def test_a_passing_output_guardrail_is_a_success(self) -> None:
+        from agents import GuardrailFunctionOutput, output_guardrail
+
+        @output_guardrail
+        def fine(ctx: Any, agent: Any, output: Any) -> Any:
+            return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+        client = _client(_variation())
+        agent = await _resolve(_code_agent(output_guardrails=[fine]))
+        await Runner.run(agent, "hi", run_config=_run_config(ScriptedProvider()))
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert "$ld:ai:generation:error" not in names
+
+    async def test_an_input_tripwire_is_an_error(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        from agents import GuardrailFunctionOutput, input_guardrail
+        from agents.exceptions import InputGuardrailTripwireTriggered
+
+        @input_guardrail(run_in_parallel=False)
+        def blocked(ctx: Any, agent: Any, input: Any) -> Any:
+            return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+        client = _client(_variation())
+        agent = await _resolve(_code_agent(input_guardrails=[blocked]))
+        with pytest.raises(InputGuardrailTripwireTriggered):
+            await Runner.run(agent, "hi", run_config=_run_config(ScriptedProvider()))
+        _assert_failed(client, exporter, "InputGuardrailTripwireTriggered")
+
+
+class TestOtherFailures:
+    async def test_max_turns_is_reported_when_the_run_is_released(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        from agents.exceptions import MaxTurnsExceeded
+
+        client = _client(_variation())
+        agent = await _resolve()
+        try:
+            await Runner.run(
+                agent,
+                "use the tool",
+                run_config=_run_config(ScriptedProvider()),
+                max_turns=1,
+            )
+        except MaxTurnsExceeded:
+            pass
+        await _release()
+        _assert_failed(client, exporter, "run_unfinished")
+
+    async def test_streamed_max_turns_is_reported_when_the_run_stops(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        from agents.exceptions import MaxTurnsExceeded
+
+        client = _client(_variation())
+        agent = await _resolve()
+        streamed = Runner.run_streamed(
+            agent,
+            "use the tool",
+            run_config=_run_config(ScriptedProvider()),
+            max_turns=1,
+        )
+        with pytest.raises(MaxTurnsExceeded):
+            async for _event in streamed.stream_events():
+                pass
+        # At once, with no collection: the run's task ended.
+        _assert_failed(client, exporter, "run_unfinished")
+
+    async def test_a_cancelled_streamed_run_is_reported_as_cancelled(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        agent = await _resolve()
+        provider = ScriptedProvider()
+        provider.delay = 10
+        streamed = Runner.run_streamed(agent, "hi", run_config=_run_config(provider))
+
+        async def consume() -> None:
+            async for _event in streamed.stream_events():
+                pass
+
+        consumer = asyncio.create_task(consume())
+        while not provider.calls:
+            await asyncio.sleep(0)
+        streamed.cancel()
+        await asyncio.wait_for(consumer, 2)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        _assert_failed(client, exporter, "cancelled")
+
+    async def test_process_exit_ends_and_flushes_open_runs(self) -> None:
+        client, _agent = await TestEndOfRunFallback()._failed_run()
+        core._at_exit()
+        names = _names(client)
+        assert names.count("$ld:ai:generation:error") == 1
+        client.close.assert_called()
+
+
+class TestCancellationBetweenTurns:
+    async def test_a_run_cancelled_in_a_tool_is_reported_as_cancelled(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        started = asyncio.Event()
+
+        @function_tool(name_override="add")
+        async def slow(a: int, b: int) -> int:
+            """Add two numbers."""
+            started.set()
+            await asyncio.sleep(10)
+            return a + b
+
+        client = _client(_variation())
+        agent = await _resolve(_code_agent(tools=[slow]))
+        task = asyncio.create_task(
+            Runner.run(
+                agent, "use the tool", run_config=_run_config(ScriptedProvider())
+            )
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        del task
+        # Whichever end comes first (the run's release, its timeout, shutdown) reports
+        # the cancellation the tool saw.
+        await shutdown()
+        _assert_failed(client, exporter, "cancelled")

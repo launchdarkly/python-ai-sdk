@@ -29,7 +29,8 @@ That means the LaunchDarkly flag variation must have `provider.name == "OpenAI"`
 | `src/launchdarkly_ai_openai_agents/handler.py` | All implementation — tool wiring, agent construction, run invocation, telemetry |
 | `src/launchdarkly_ai_openai_agents/graph.py` | `openai_graph()` convenience wrapper around `graph()` |
 | `src/launchdarkly_ai_openai_agents/native_graph.py` | `to_openai_agents()` native graph adapter, including the `agents` / `linked_variations` options |
-| `src/launchdarkly_ai_openai_agents/code_defined.py` | `resolve_openai_agent()` and `_ResolvedAgentHooks`, the copy's agent hooks |
+| `src/launchdarkly_ai_openai_agents/code_defined.py` | `resolve_openai_agent()`, `_instrument` (the copy's observers) and `_ResolvedAgentHooks`, the copy's agent hooks |
+| `src/launchdarkly_ai_openai_agents/models.py` | `TrackedModel`, `TrackedModelProvider`, `wrap_model()` / `wrap_model_provider()`: model wrappers that report failed calls |
 | `src/launchdarkly_ai_openai_agents/mapping.py` | `_variation_changes()`, the one mapping of a config onto a code `Agent`, and `_build_config_tools()` |
 | `src/launchdarkly_ai_openai_agents/utils.py` | Shared utility helpers (e.g. `await_coroutine_or_run`) |
 | `src/launchdarkly_ai_openai_agents/__init__.py` | Package exports |
@@ -44,7 +45,9 @@ That means the LaunchDarkly flag variation must have `provider.name == "OpenAI"`
 def create_openai_agents_handler(*, capture_content: bool | None = None, agent: Agent | None = None) -> ProviderHandler: ...
 
 # Code-defined agent — returns a tracked copy of the code's Agent, or the agent itself on a fallback row
-async def resolve_openai_agent(agent, *, key, context, linked_variation, tool_handlers=None, **shared_options) -> Agent: ...
+async def resolve_openai_agent(agent, *, key, context, linked_variation, tool_handlers=None, model_provider=None, **shared_options) -> Agent: ...
+def wrap_model_provider(provider=None) -> ModelProvider: ...
+def wrap_model(model) -> Model: ...
 
 # Convenience wrapper — equivalent to config(key=config_key, handler=create_openai_agents_handler()).invoke(user_input, context)
 def openai_agents(config_key: str, user_input: str, context: dict, **kwargs) -> ProviderResponse: ...
@@ -142,7 +145,13 @@ On error: `span.record_exception(exc)`, status ERROR, span ended, error re-raise
 - **Copy, never mutate.** A tracked row returns `agent.clone(**changes, hooks=_ResolvedAgentHooks(...))`. `_variation_changes` (in `mapping.py`) is the only mapping, also used by `create_openai_agents_handler(agent=...)` and the native graph's `agents` option.
 - **Hooks are agent-level** (`AgentHooksBase`), and each callback awaits the user's own `agent.hooks` first. Verified against `openai-agents` 0.18.1: the Runner calls `on_start`, `on_llm_start` / `on_llm_end`, `on_tool_start` / `on_tool_end`, `on_end`, and `on_handoff` on the **handing-off** agent's hooks (`source` is that agent).
 - **Run key.** Every hook context of one `Runner` run shares the run's `usage` object, so runs are keyed on its identity, and two concurrent runs of one copy never mix. A handoff away from the copy ends its run; coming back starts a new one.
-- **No failure hook.** A run that raises fires no agent hook, so the core's fallback ends it: `run_timeout_s`, `weakref.finalize` on the copy, or `shutdown()`.
+- **No failure hook, so observers.** A run that raises fires no agent hook. `_instrument` gives the copy observers that report each failure at once, all in `code_defined.py` and `models.py`:
+  - **Model.** The copy's model is a `TrackedModel` (a delegating `agents.models.interface.Model`). `on_llm_start` registers the turn under the identity of its `input_items` list, which the Runner passes to `model.get_response` / `stream_response` unchanged (`run_internal/run_loop.py`, 0.18.1), so the wrapper finds the run without tracing, and concurrent runs never mix. Each failed attempt ends its `chat` span ERROR (`error.type` = exception class, `http.response.status_code` when present); the next attempt opens a new span. Whether a retry follows is the Runner's rule (`run_internal/model_retry.py`): the conversation-locked compatibility retry (up to 3), then `max_retries` and the policy. The copy's retry policy is wrapped in `_ObservedPolicy`, which reports the policy's decision (with the Runner's replay veto applied). A failure with no retry fails the run. A policy set by `RunConfig.model_settings` is not observed, so that failure stays pending and is reported with its own `error.type` when the run's context is released.
+  - **Model resolution.** A `Model` on the agent bypasses `RunConfig.model_provider` (`turn_preparation.get_model`), so a name resolves through `resolve_openai_agent(model_provider=...)`, default `MultiProvider()`, lazily. When the agent's settings equal the implicit defaults for its name, the copy gets `ModelSettings()` and the wrapper applies those defaults under the Runner's settings, so a `RunConfig(model="...")` override still gets its own name's defaults. `wrap_model_provider()` / `wrap_model()` wrap a `RunConfig` override the same way; a call with no registered run passes through.
+  - **Tools.** Each `FunctionTool` is copied (`copy.copy`, which rebinds its failure handler to the copy). Its resolved failure function is wrapped to record an answered error (span ERROR, `tool_error`, no result, run continues), and `on_invoke_tool` is wrapped to fail the run on an escaping error.
+  - **Guardrails.** Input and output guardrails are copied with an observing `guardrail_function`. A tripwire, or a cancellation (the Runner cancels the others when one trips), fails the run. With output guardrails, `on_end` defers success until the last of the copy's guardrails passes.
+  - **Release.** Each run's key (the run's `usage`) has a `weakref.finalize`: a run still open when the Runner drops its context ends as `run_unfinished`, or with its pending model error. A streamed run also watches its task (`asyncio.current_task()` at the first streamed attempt) and ends with the task's error, `cancelled`, or `run_unfinished`.
+  - The core's fallback (`run_timeout_seconds`, `weakref.finalize` on the copy, `shutdown()`, and an `atexit` hook) is the last resort.
 
 ## OTel Setup
 

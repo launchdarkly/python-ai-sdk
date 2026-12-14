@@ -31,6 +31,7 @@ this module through its private names. The core prompt form,
 from __future__ import annotations
 
 import asyncio
+import atexit
 import dataclasses
 import inspect
 import logging
@@ -115,6 +116,63 @@ TRACER_NAME = "@launchdarkly/ai-server"
 #: ``error.type`` on a run the end-of-run fallback ended.
 RUN_UNFINISHED = "run_unfinished"
 
+#: ``error.type`` on a run, or a model call, that was cancelled.
+CANCELLED = "cancelled"
+
+#: ``error.type`` on an ``execute_tool`` span that ended in error (§1.5).
+TOOL_ERROR = "tool_error"
+
+
+def _error_type(error: BaseException | None) -> str:
+    """The ``error.type`` of *error*: ``cancelled`` for a cancellation, else its class
+    name, the value the evaluation runner writes on a failed call."""
+    if error is None:
+        return RUN_UNFINISHED
+    if isinstance(error, asyncio.CancelledError):
+        return CANCELLED
+    return type(error).__name__
+
+
+def _status_code(error: BaseException | None) -> int | None:
+    """The HTTP status a provider error carries, when it has one."""
+    for name in ("status_code", "status"):
+        value = getattr(error, name, None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    response = getattr(error, "response", None)
+    value = getattr(response, "status_code", None)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _mark_error(
+    span: Any,
+    error: BaseException | None,
+    *,
+    error_type: str | None = None,
+    message: str | None = None,
+    end: bool = True,
+) -> None:
+    """Sets *span* ERROR with ``error.type`` (and the HTTP status, when the error has
+    one), records the exception, and ends it unless *end* is ``False``."""
+    if span is None:
+        return
+    try:
+        if error is not None:
+            span.record_exception(error)
+        span.set_attribute("error.type", error_type or _error_type(error))
+        status = _status_code(error)
+        if status is not None:
+            span.set_attribute("http.response.status_code", status)
+        description = message if message is not None else str(error or "")
+        span.set_status(StatusCode.ERROR, description or (error_type or ""))
+        if end:
+            span.end()
+    except Exception:
+        logger.debug("Could not mark a span as failed", exc_info=True)
+
+
 #: The span attribute set when the code's prompt or model differs from the linked
 #: variation's.
 DRIFT_ATTRIBUTE = "launchdarkly.code.drift"
@@ -125,8 +183,8 @@ DRIFT_ATTRIBUTE = "launchdarkly.code.drift"
 #: inside the runner's own unwinding so the result returns before any judge runs.
 _AFTER_RUN_DELAY_S = 0.01
 
-_DEFAULT_SHADOW_TIMEOUT_S = 30.0
-_DEFAULT_RUN_TIMEOUT_S = 600.0
+_DEFAULT_SHADOW_TIMEOUT_SECONDS = 30.0
+_DEFAULT_RUN_TIMEOUT_SECONDS = 600.0
 
 #: Conditions already logged, so each is logged once per process.
 _logged: set[tuple[Any, ...]] = set()
@@ -163,6 +221,59 @@ def _on_shutdown() -> None:
 
 register_shutdown_hook("Code-defined runs", _on_shutdown)
 
+_exit_hook_registered = False
+
+
+def _register_exit_hook() -> None:
+    """Registers :func:`_at_exit` once, when the first run starts.
+
+    Registered then, not at import, because ``atexit`` runs hooks last-in first-out:
+    the tracer provider ``init_client`` built has registered its own exit hook by now,
+    so this one runs first and the spans it ends still export."""
+    global _exit_hook_registered
+    if _exit_hook_registered:
+        return
+    _exit_hook_registered = True
+    atexit.register(_at_exit)
+
+
+def _at_exit() -> None:
+    """Ends every run still open when the process exits without ``shutdown()``, and
+    flushes their events, so a run that never ended is still reported. Closes the
+    client only when it ended a run: event delivery is otherwise asynchronous and
+    would be lost with the process."""
+    if not _open_runs:
+        return
+    for run in list(_open_runs):
+        run.unfinished()
+    _open_runs.clear()
+    client = _existing_client()
+    if client is None:
+        return
+    for name in ("flush", "close"):
+        try:
+            result = getattr(client, name)()
+            if inspect.isawaitable(result):
+                _run_to_completion(result)
+        except Exception:
+            logger.debug("Could not %s the client at exit", name, exc_info=True)
+
+
+def _run_to_completion(awaitable: Any) -> None:
+    """Runs a client's async ``flush`` or ``close`` at exit, when no loop is running."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(_awaited(awaitable))
+        return
+    close = getattr(awaitable, "close", None)
+    if callable(close):
+        close()
+
+
+async def _awaited(awaitable: Any) -> Any:
+    return await awaitable
+
 
 def _spawn(coro: Coroutine[Any, Any, Any]) -> None:
     """Runs *coro* in the background on the running loop. ``shutdown()`` cancels it."""
@@ -198,9 +309,9 @@ class _Options:
     on_judge_task: Callable[[JudgeTask], Any] | None = None
     skip_shadows: bool = False
     on_shadow_task: Callable[[ShadowTask], Any] | None = None
-    shadow_timeout_s: float = _DEFAULT_SHADOW_TIMEOUT_S
+    shadow_timeout_seconds: float = _DEFAULT_SHADOW_TIMEOUT_SECONDS
     capture_content: bool | None = None
-    run_timeout_s: float = _DEFAULT_RUN_TIMEOUT_S
+    run_timeout_seconds: float = _DEFAULT_RUN_TIMEOUT_SECONDS
 
 
 def _options(
@@ -212,9 +323,9 @@ def _options(
     on_judge_task: Callable[[JudgeTask], Any] | None = None,
     skip_shadows: bool = False,
     on_shadow_task: Callable[[ShadowTask], Any] | None = None,
-    shadow_timeout_s: float = _DEFAULT_SHADOW_TIMEOUT_S,
+    shadow_timeout_seconds: float = _DEFAULT_SHADOW_TIMEOUT_SECONDS,
     capture_content: bool | None = None,
-    run_timeout_s: float = _DEFAULT_RUN_TIMEOUT_S,
+    run_timeout_seconds: float = _DEFAULT_RUN_TIMEOUT_SECONDS,
 ) -> _Options:
     """Validates the shared options. Raises ``ValueError`` only for a programming error:
     an empty ``linked_variation``, a skip flag without its callback, or a bad timeout."""
@@ -224,14 +335,19 @@ def _options(
         raise ValueError("skip_judges=True needs on_judge_task to receive each task")
     if skip_shadows and on_shadow_task is None:
         raise ValueError("skip_shadows=True needs on_shadow_task to receive each task")
-    _check_timeout(shadow_timeout_s)
+    try:
+        _check_timeout(shadow_timeout_seconds)
+    except ValueError:
+        raise ValueError(
+            "shadow_timeout_seconds must be a finite number greater than 0"
+        ) from None
     if not (
-        isinstance(run_timeout_s, (int, float))
-        and not isinstance(run_timeout_s, bool)
-        and math.isfinite(run_timeout_s)
-        and run_timeout_s > 0
+        isinstance(run_timeout_seconds, (int, float))
+        and not isinstance(run_timeout_seconds, bool)
+        and math.isfinite(run_timeout_seconds)
+        and run_timeout_seconds > 0
     ):
-        raise ValueError("run_timeout_s must be a finite number greater than 0")
+        raise ValueError("run_timeout_seconds must be a finite number greater than 0")
     return _Options(
         variables=dict(variables) if variables else None,
         handlers=tuple(handlers or ()),
@@ -239,9 +355,9 @@ def _options(
         on_judge_task=on_judge_task,
         skip_shadows=skip_shadows,
         on_shadow_task=on_shadow_task,
-        shadow_timeout_s=float(shadow_timeout_s),
+        shadow_timeout_seconds=float(shadow_timeout_seconds),
         capture_content=capture_content,
-        run_timeout_s=float(run_timeout_s),
+        run_timeout_seconds=float(run_timeout_seconds),
     )
 
 
@@ -683,6 +799,11 @@ class _Run:
         self._input_set = False
         self.output: Any = None
         self.ended = False
+        #: An error the run may have ended with, which a package notes when it sees
+        #: one that may or may not end the run (a failed model call a retry policy
+        #: decides on, a cancelled tool call). The fallback reports it instead of
+        #: ``run_unfinished``; a later signal from the run clears it.
+        self.pending_error: BaseException | None = None
         self._children: dict[str, Any] = {}
         self._tool_slots: dict[str, int] = {}
         self._invocations: list[ToolInvocation] = []
@@ -694,12 +815,13 @@ class _Run:
         try:
             loop = asyncio.get_running_loop()
             self._timer = loop.call_later(
-                resolution.options.run_timeout_s, self.unfinished
+                resolution.options.run_timeout_seconds, self.unfinished
             )
         except RuntimeError:
             self._timer = None
         tracker.runs.add(self)
         _open_runs.add(self)
+        _register_exit_hook()
 
     # ── spans ──
 
@@ -895,18 +1017,36 @@ class _Run:
             return
         _spawn(self._after_success(output, judge_output))
 
-    def fail(self, error: BaseException) -> None:
-        """Ends the run as failed, for a framework that reports the failure exactly."""
+    def fail(
+        self,
+        error: BaseException | None = None,
+        *,
+        error_type: str | None = None,
+        message: str | None = None,
+    ) -> None:
+        """Ends the run as failed, for a framework that reports the failure exactly.
+
+        The root and every open child end ERROR with ``error.type``: *error_type*, or
+        ``cancelled`` for a cancellation, or the error's class name. An open
+        ``execute_tool`` child carries ``tool_error`` (§1.5). *message* is the status
+        description when there is no exception object, as for a hook that reports
+        only an error code."""
         try:
             if not self._finish():
                 return
             elapsed_ms = int((time.monotonic() - self._started) * 1000)
-            for span in list(self._children.values()):
-                _fail(span, error)
+            kind = error_type or _error_type(error)
+            for key, span in list(self._children.items()):
+                _mark_error(
+                    span,
+                    error,
+                    error_type=TOOL_ERROR if key.startswith("tool:") else kind,
+                    message=message,
+                )
             self._children.clear()
             if self.root is not None:
                 self._write_root_usage()
-                _fail(self.root, error)
+                _mark_error(self.root, error, error_type=kind, message=message)
             self._track("$ld:ai:duration:total", elapsed_ms)
             self._track("$ld:ai:generation:error", 1)
             self._track_tokens()
@@ -917,7 +1057,11 @@ class _Run:
         """The end-of-run fallback: a run that started and never reported
         success did not succeed. Ends the root and every open child with ERROR and
         ``error.type`` ``run_unfinished``, and tracks the error with the duration up
-        to the last framework signal."""
+        to the last framework signal. A noted :attr:`pending_error` is reported instead,
+        with its own ``error.type``."""
+        if self.pending_error is not None and not self.ended:
+            self.fail(self.pending_error)
+            return
         try:
             if not self._finish():
                 return
@@ -1019,7 +1163,7 @@ class _Run:
             context=resolution.context,
             variables=resolution.options.variables,
             history=self.history,
-            timeout_s=resolution.options.shadow_timeout_s,
+            timeout_s=resolution.options.shadow_timeout_seconds,
         )
         if resolution.options.skip_shadows:
             for task in tasks:
@@ -1057,14 +1201,6 @@ def _end_open(span: Any) -> None:
         pass
 
 
-def _fail(span: Any, error: BaseException) -> None:
-    if span is None:
-        return
-    span.record_exception(error)
-    span.set_status(StatusCode.ERROR, str(error))
-    span.end()
-
-
 # ─── The core prompt form ────────────────────────────────────────────────────
 
 
@@ -1090,7 +1226,8 @@ class ResolvedPrompt:
 
         *call* takes no arguments and returns the provider's response, or an awaitable
         of it. The response is returned unchanged, and an error *call* raises is raised
-        unchanged. Usage and output text are read from the OpenAI Chat Completions and
+        unchanged, after the run is tracked as ``$ld:ai:generation:error`` with
+        ``error.type`` set to the error's class (``cancelled`` for a cancellation). Usage and output text are read from the OpenAI Chat Completions and
         Responses, Anthropic Messages, Bedrock Converse and LangChain ``AIMessage``
         shapes. Pass *input*, the user's input, for judges and shadows to read. On a
         ``fallback`` result, *call* runs and nothing is recorded."""
@@ -1103,11 +1240,13 @@ class ResolvedPrompt:
             response = call()
             if inspect.isawaitable(response):
                 response = await response
-        except Exception as err:
+        except BaseException as err:
+            # BaseException, so a cancelled call is reported as ``cancelled`` at once
+            # rather than left for the end-of-run fallback.
             if run is not None:
                 if chat is not None:
                     run.close_child("chat")
-                    _fail(chat, err)
+                    _mark_error(chat, err)
                 run.fail(err)
             raise
         if run is not None:
@@ -1322,9 +1461,9 @@ async def resolve_prompt(
     on_judge_task: Callable[[JudgeTask], Any] | None = None,
     skip_shadows: bool = False,
     on_shadow_task: Callable[[ShadowTask], Any] | None = None,
-    shadow_timeout_s: float = 30.0,
+    shadow_timeout_seconds: float = 30.0,
     capture_content: bool | None = None,
-    run_timeout_s: float = 600.0,
+    run_timeout_seconds: float = 600.0,
 ) -> ResolvedPrompt:
     """Resolves a prompt the application keeps in code against AI Config *key*.
 
@@ -1359,9 +1498,9 @@ async def resolve_prompt(
         on_judge_task=on_judge_task,
         skip_shadows=skip_shadows,
         on_shadow_task=on_shadow_task,
-        shadow_timeout_s=shadow_timeout_s,
+        shadow_timeout_seconds=shadow_timeout_seconds,
         capture_content=capture_content,
-        run_timeout_s=run_timeout_s,
+        run_timeout_seconds=run_timeout_seconds,
     )
     code_parameters = dict(parameters or {})
     fallback = ResolvedPrompt(

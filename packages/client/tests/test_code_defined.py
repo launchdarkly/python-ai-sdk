@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import logging
@@ -235,7 +236,9 @@ class TestRows:
         with pytest.raises(ValueError):
             await _resolve(skip_shadows=True)
         with pytest.raises(ValueError):
-            await _resolve(run_timeout_s=0)
+            await _resolve(run_timeout_seconds=0)
+        with pytest.raises(ValueError, match="shadow_timeout_seconds"):
+            await _resolve(shadow_timeout_seconds=float("inf"))
 
 
 class TestDrift:
@@ -352,6 +355,48 @@ class TestTrack:
         assert _names(client).count("$ld:ai:generation:error") == 1
         (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
         assert root.status.status_code == StatusCode.ERROR
+        assert root.attributes["error.type"] == "ConnectionError"
+        (chat,) = _by_name(exporter.get_finished_spans(), "chat ")
+        assert chat.attributes["error.type"] == "ConnectionError"
+
+    async def test_a_provider_status_is_recorded(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        _client(_variation())
+
+        class ProviderError(Exception):
+            status_code = 429
+
+        def call() -> Any:
+            raise ProviderError("slow down")
+
+        with pytest.raises(ProviderError):
+            await (await _resolve()).track(call)
+        (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        assert root.attributes["error.type"] == "ProviderError"
+        assert root.attributes["http.response.status_code"] == 429
+
+    async def test_a_cancelled_call_is_tracked_as_cancelled_at_once(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        resolved = await _resolve()
+        started = asyncio.Event()
+
+        async def call() -> Any:
+            started.set()
+            await asyncio.sleep(10)
+
+        task = asyncio.create_task(resolved.track(call))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        names = _names(client)
+        assert names.count("$ld:ai:generation:error") == 1
+        assert "$ld:ai:generation:success" not in names
+        (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        assert root.attributes["error.type"] == "cancelled"
 
     async def test_each_track_is_its_own_run(self) -> None:
         client = _client(_variation())

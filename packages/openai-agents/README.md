@@ -116,7 +116,23 @@ result = await Runner.run(agent, question)
 - **Another variation** returns a copy with its instructions, model and model settings (merged field by field, the variation winning). When the variation has `tools`, it selects your function tools by name and its descriptions replace theirs; a variation tool your agent lacks is built from `tool_handlers=`, or dropped with a warning. Name, handoffs, guardrails, output type, hosted tools and hooks stay yours. `max_turns` is a `Runner.run` argument, so it is not applied.
 - **Off, missing, unreachable, invalid, or a provider other than OpenAI** returns your own agent, untracked, logged once.
 
-Each run of the copy is one AI run with the handler's span tree. Your own `agent.hooks` still fire, first. The Agents SDK tells an agent's hooks about success, not failure, so a run that never ends successfully is ended as an error (`error.type = run_unfinished`) after `run_timeout_s` (600 by default), when the copy is released, or at `shutdown()`. Judges and sampled shadows run in the background after a successful run; this package's handler is used for OpenAI, and `handlers=` adds others.
+Each run of the copy is one AI run with the handler's span tree. Your own `agent.hooks` still fire, first. Judges and sampled shadows run in the background after a successful run; this package's handler is used for OpenAI, and `handlers=` adds others.
+
+**Errors are reported as they happen.** The Agents SDK tells an agent's hooks about success and not about failure, so the copy carries observers where failures happen:
+
+- **Model calls.** The copy's model is wrapped. A failed call ends its `chat` span ERROR with `error.type` set to the exception's class and `http.response.status_code` when the provider returned one. When no retry follows, under your model settings' `retry`, the run ends at once with `$ld:ai:generation:error` and the same `error.type` on the root. A retry that then succeeds is a success, with one ERROR `chat` span per failed attempt. A cancelled call ends the run with `error.type = cancelled`.
+- **Tools.** A tool error your tool's failure function answers (the default) ends that `execute_tool` span ERROR with `error.type = tool_error` and no result, and the run goes on. A tool error that escapes (`failure_error_function=None`) fails the run with the error's class.
+- **Guardrails.** A tripwire of the agent's own input or output guardrails fails the run (`InputGuardrailTripwireTriggered` or `OutputGuardrailTripwireTriggered`). Success waits for the agent's output guardrails, so a tripped run is never counted as a success.
+- **Anything else** (max turns, an error in your own hooks, a `RunConfig` guardrail) ends the run with `error.type = run_unfinished`: a streamed run when its task ends, and any run when the Runner releases the run's context, after `run_timeout_seconds` (600 by default), when the copy is released, at `shutdown()`, or at process exit.
+
+The copy carries a `Model` object, and the Runner does not pass a model object through `RunConfig(model_provider=...)`. So `resolve_openai_agent` resolves the agent's model name itself, through `model_provider=` (the Agents SDK's `MultiProvider` by default). Pass the provider your `RunConfig` uses when it is another one. An agent with no model gets the provider's default model, and the implicit GPT-5 model settings still apply. A `RunConfig(model=...)` override replaces the copy's model; wrap it to keep its errors exact:
+
+```python
+from launchdarkly_ai_openai_agents import wrap_model, wrap_model_provider
+
+RunConfig(model="gpt-5", model_provider=wrap_model_provider(my_provider))
+RunConfig(model=wrap_model(my_model))
+```
 
 Graphs: `to_openai_agents(definition, {"agents": {"triage": triage_agent}, "linked_variations": {"triage": "code"}})` builds those nodes from your agents, with the graph's edges as their handoffs. Offline evaluations: `create_openai_agents_handler(agent=python_bot)` runs each row on a copy of your agent with the row's config applied by the same mapping.
 

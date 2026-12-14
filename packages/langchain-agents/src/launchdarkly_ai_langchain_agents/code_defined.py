@@ -105,9 +105,9 @@ async def resolve_langchain_prompt(
     on_judge_task: Callable[[JudgeTask], Any] | None = None,
     skip_shadows: bool = False,
     on_shadow_task: Callable[[ShadowTask], Any] | None = None,
-    shadow_timeout_s: float = 30.0,
+    shadow_timeout_seconds: float = 30.0,
     capture_content: bool | None = None,
-    run_timeout_s: float = 600.0,
+    run_timeout_seconds: float = 600.0,
 ) -> LangChainResolvedPrompt:
     """Resolves the code's LangChain system *prompt* (a string or a message list) and
     chat *model* against AI Config *key*.
@@ -125,7 +125,7 @@ async def resolve_langchain_prompt(
 
     The variation's tools are not applied: the application binds its own. Each run that
     receives ``callbacks`` is tracked as one AI run, and the variation's judges, then its
-    sampled shadows, run in the background after it succeeds. *run_timeout_s* is
+    sampled shadows, run in the background after it succeeds. *run_timeout_seconds* is
     accepted for parity with the other forms; LangChain reports failures exactly.
 
     Never raises for a LaunchDarkly condition; raises ``ValueError`` for an empty
@@ -140,9 +140,9 @@ async def resolve_langchain_prompt(
         on_judge_task=on_judge_task,
         skip_shadows=skip_shadows,
         on_shadow_task=on_shadow_task,
-        shadow_timeout_s=shadow_timeout_s,
+        shadow_timeout_seconds=shadow_timeout_seconds,
         capture_content=capture_content,
-        run_timeout_s=run_timeout_s,
+        run_timeout_seconds=run_timeout_seconds,
     )
     fallback = LangChainResolvedPrompt(prompt=prompt, model=model)
     resolution = await _resolve(key, context, linked_variation, options)

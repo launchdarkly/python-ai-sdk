@@ -12,6 +12,7 @@ import dataclasses
 import gc
 import json
 import logging
+import os
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -591,7 +592,7 @@ class TestEndOfRunFallback:
     async def test_timeout(
         self, tmp_path: Path, exporter: InMemorySpanExporter
     ) -> None:
-        client, _ = await self._started(tmp_path, run_timeout_s=0.05)
+        client, _ = await self._started(tmp_path, run_timeout_seconds=0.05)
         await asyncio.sleep(0.1)
         self._assert_one_error(client, exporter)
         await shutdown()
@@ -714,7 +715,7 @@ class TestJudgesAndShadows:
         calls: list[Any] = []
         handler = _recording("JudgeProvider", "messages", "{}", calls)
         session = Session(
-            await _resolve(handlers=[handler], run_timeout_s=0.02), tmp_path
+            await _resolve(handlers=[handler], run_timeout_seconds=0.02), tmp_path
         )
         await session.prompt("hi")
         await asyncio.sleep(0.05)
@@ -779,3 +780,92 @@ class TestOwnership:
         options = _code_options()
         assert await _resolve(options) is options
         assert _names(client) == []
+
+
+# ─── StopFailure (§10.6) ──────────────────────────────────────────
+
+
+class TestStopFailure:
+    def test_the_hook_is_registered_under_the_cli_event_name(self) -> None:
+        """Pins the event name Claude Code uses. The Python SDK's ``HookEvent`` does
+        not list it, so nothing else checks the spelling."""
+        from launchdarkly_ai_claude_agents.code_defined import STOP_FAILURE
+
+        assert STOP_FAILURE == "StopFailure"
+
+    async def test_the_copy_carries_the_hook(self) -> None:
+        _client(_variation())
+        options = await _resolve()
+        (matcher,) = options.hooks["StopFailure"]
+        assert len(matcher.hooks) == 1
+
+    async def test_an_api_error_fails_the_run_at_once(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await session.prompt("what is 2+3?")
+        session.write(_assistant("msg_1", _text("Let me add.")))
+        await session._ours("StopFailure")(
+            session._input(
+                "StopFailure",
+                error="rate_limit",
+                error_details="429 Too Many Requests",
+            ),
+            None,
+            {},
+        )
+        names = _names(client)
+        assert names.count("$ld:ai:generation:error") == 1
+        assert names.count("$ld:ai:duration:total") == 1
+        assert "$ld:ai:generation:success" not in names
+        (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        assert root.status.status_code.name == "ERROR"
+        assert root.attributes["error.type"] == "rate_limit"
+        assert root.status.description == "429 Too Many Requests"
+        # The turn it completed is counted.
+        assert len(_by_name(exporter.get_finished_spans(), "chat ")) == 1
+        await shutdown()
+        assert _names(client).count("$ld:ai:generation:error") == 1
+
+    async def test_a_later_stop_does_not_end_it_again(self, tmp_path: Path) -> None:
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await session.prompt("hi")
+        await session._ours("StopFailure")(
+            session._input("StopFailure", error="server_error"), None, {}
+        )
+        await session.stop("late")
+        await _settle()
+        assert "$ld:ai:generation:success" not in _names(client)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("LD_LIVE_CLAUDE_STOP_FAILURE"),
+    reason="live check against the bundled Claude Code; set LD_LIVE_CLAUDE_STOP_FAILURE=1",
+)
+async def test_live_cli_fires_stop_failure_for_an_auth_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exporter: InMemorySpanExporter
+) -> None:
+    """Runs the bundled Claude Code with an invalid API key, so no credentials are
+    needed: the CLI must fire ``StopFailure`` with ``authentication_failed``, which
+    pins the hook per CLI version."""
+    from claude_agent_sdk import query
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-invalid-for-a-test")
+    client = _client(_variation())
+    options = await _resolve(
+        ClaudeAgentOptions(cwd=str(tmp_path), max_turns=1, setting_sources=[])
+    )
+    try:
+        async for _message in query(prompt="hi", options=options):
+            pass
+    except Exception:
+        pass
+    await _settle()
+    errors = [
+        data for name, data, _ in _events(client) if name == "$ld:ai:generation:error"
+    ]
+    assert len(errors) == 1
+    (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+    assert root.attributes["error.type"] == "authentication_failed"

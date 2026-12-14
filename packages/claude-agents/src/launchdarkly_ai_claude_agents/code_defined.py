@@ -16,8 +16,14 @@ Measured against the pinned Agent SDK (bundled Claude Code 2.1.316): when ``Stop
 the transcript does not yet hold the run's final model turn, which the CLI writes after
 the hook returns. So the run is not ended inside the hook: a background task re-reads
 the transcript until the final turn (the ``last_assistant_message`` the hook reports) is
-there, for up to :data:`_TRANSCRIPT_SETTLE_S`, and then ends the run. A run that never
-reaches ``Stop`` is ended by the core's end-of-run fallback.
+there, for up to :data:`_TRANSCRIPT_SETTLE_S`, and then ends the run.
+
+``StopFailure`` is the failure signal: Claude Code fires it when a turn ends in an API
+error, with an ``error`` code and ``error_details``, and the run fails at once with that
+code as ``error.type``. The Python SDK's ``HookEvent`` type does not list it, but the
+SDK passes every event name in ``hooks`` through to Claude Code. A run that ends
+neither way, such as one whose process dies, is ended by the core's end-of-run
+fallback.
 """
 
 from __future__ import annotations
@@ -103,9 +109,9 @@ async def resolve_claude_agent_options(
     on_judge_task: Callable[[JudgeTask], Any] | None = None,
     skip_shadows: bool = False,
     on_shadow_task: Callable[[ShadowTask], Any] | None = None,
-    shadow_timeout_s: float = 30.0,
+    shadow_timeout_seconds: float = 30.0,
     capture_content: bool | None = None,
-    run_timeout_s: float = 600.0,
+    run_timeout_seconds: float = 600.0,
 ) -> ClaudeAgentOptions:
     """Resolves the code's Claude Agent SDK *options* against AI Config *key*.
 
@@ -129,6 +135,15 @@ async def resolve_claude_agent_options(
     ``skip_judges=True`` / ``skip_shadows=True`` each task goes to *on_judge_task* /
     *on_shadow_task* instead.
 
+    **Errors.** A turn that ends in an API error fires Claude Code's ``StopFailure``
+    hook, and the run fails at once: ``$ld:ai:generation:error``, with the root span
+    ERROR and ``error.type`` set to Claude Code's error code (``rate_limit``,
+    ``authentication_failed``, ``server_error``, ``billing_error`` and so on). A failed
+    tool call ends its span ERROR. A run that ends neither by ``Stop`` nor by
+    ``StopFailure`` is ended as an error (``error.type`` ``run_unfinished``) after
+    *run_timeout_seconds*, when the options copy is released, at ``shutdown()``, or at
+    process exit.
+
     The options passed in are never mutated. Never raises for a LaunchDarkly
     condition; raises ``ValueError`` for an empty *linked_variation* or a skip flag
     without its callback.
@@ -142,9 +157,9 @@ async def resolve_claude_agent_options(
         on_judge_task=on_judge_task,
         skip_shadows=skip_shadows,
         on_shadow_task=on_shadow_task,
-        shadow_timeout_s=shadow_timeout_s,
+        shadow_timeout_seconds=shadow_timeout_seconds,
         capture_content=capture_content,
-        run_timeout_s=run_timeout_s,
+        run_timeout_seconds=run_timeout_seconds,
     )
     resolution = await _resolve(key, context, linked_variation, opts)
     if not resolution.tracked:
@@ -270,6 +285,10 @@ def _bare_tool_name(name: str) -> str:
     return name
 
 
+#: The Claude Code hook event for a turn that ended in an API error.
+STOP_FAILURE = "StopFailure"
+
+
 class _RunState:
     def __init__(
         self, run: _Run, session_id: str, prompt: str | None, offset: int
@@ -317,6 +336,10 @@ class _ResolvedClaudeHooks:
             ("PostToolUse", self._post_tool_use),
             ("PostToolUseFailure", self._post_tool_use_failure),
             ("Stop", self._stop),
+            # Not in the Python SDK's ``HookEvent``, but the SDK forwards any event
+            # name to Claude Code, which fires ``StopFailure`` when a turn ends in an
+            # API error (checked against bundled Claude Code 2.1.316).
+            (STOP_FAILURE, self._stop_failure),
         ):
             merged.setdefault(event, []).append(HookMatcher(hooks=[hook]))  # type: ignore[list-item]
         return merged
@@ -441,6 +464,35 @@ class _ResolvedClaudeHooks:
             )
         except Exception:
             logger.warning("Code-defined tracking failed in Stop", exc_info=True)
+        return {}
+
+    async def _stop_failure(
+        self, input_data: Any, tool_use_id: str | None, context: Any
+    ) -> dict[str, Any]:
+        """Claude Code's ``StopFailure``: the turn ended in an API error. The run fails
+        at once, with ``error.type`` set to Claude Code's error code (such as
+        ``rate_limit``, ``authentication_failed`` or ``server_error``) and the turns it
+        completed counted."""
+        try:
+            state = self._runs.pop(_hook_key(input_data), None)
+            if state is None or state.run.ended:
+                return {}
+            run = state.run
+            try:
+                consumed = self._consumed.setdefault(state.session_id, set())
+                entries = _read_entries(input_data.get("transcript_path"), state.offset)
+                self._emit_turns(state, entries, consumed)
+            except Exception:
+                logger.debug("Could not read a failed run's transcript", exc_info=True)
+            code = input_data.get("error")
+            code = code if isinstance(code, str) and code else "unknown"
+            details = input_data.get("error_details")
+            run.fail(
+                error_type=code,
+                message=details if isinstance(details, str) and details else code,
+            )
+        except Exception:
+            logger.warning("Code-defined tracking failed in StopFailure", exc_info=True)
         return {}
 
     async def _finish_from_transcript(
