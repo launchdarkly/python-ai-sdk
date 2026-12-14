@@ -10,6 +10,8 @@ OpenAI handler for `launchdarkly-ai-server` using the **OpenAI Agents SDK** (`op
 pip install "launchdarkly-ai-server[ld]" launchdarkly-ai-openai-agents
 ```
 
+Needs `openai-agents` 0.18.1 or later, below 0.25. pip installs a matching version.
+
 Set `OPENAI_API_KEY` in your environment (the OpenAI SDK reads it automatically).
 
 ## Usage

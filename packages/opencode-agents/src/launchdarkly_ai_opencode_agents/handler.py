@@ -10,6 +10,7 @@ yields ``chunk`` then ``done``.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import secrets
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Mapping
@@ -43,7 +44,6 @@ from launchdarkly_ai_server.utils import model_parameters, number_or_zero
 from ._version import PACKAGE_NAME, __version__
 from .process import Command, OpenCodeServe, serve_from
 from .server import (
-    MESSAGE_TIMEOUT_SECONDS,
     ModelResolver,
     default_model,
     disconnect_mcp_bridge,
@@ -124,6 +124,7 @@ class _Reducer:
         capture_content: bool,
         session_id: str,
         config: AiConfigRep,
+        bedrock_request_model: str | None,
         parent: Any,
         open_tool_spans: dict[str, Any],
         open_model_spans: dict[str, Any],
@@ -134,6 +135,7 @@ class _Reducer:
         self._capture = capture_content
         self._session_id = session_id
         self._config = config
+        self._bedrock_request_model = bedrock_request_model
         self._parent = parent
         self._tool_spans = open_tool_spans
         self._model_spans = open_model_spans
@@ -437,7 +439,8 @@ class _Reducer:
             opened.extend(started)
             opened.extend(self._emitter.tool_end(call_id, arguments=state.get("input")))
         if status == "error":
-            self._close_tool_span(call_id, failed=True, result=None)
+            error = state.get("error") if self._capture else None
+            self._close_tool_span(call_id, failed=True, result=error)
             opened.extend(self._emitter.tool_result(call_id, failed=True))
         else:
             output = state.get("output")
@@ -468,10 +471,11 @@ class _Reducer:
         span = self._tool_spans.pop(call_id, None)
         if span is None:
             return
+        set_tool_call_content_attributes(span, self._capture, result=result)
         if failed:
+            span.set_attribute("error.type", "tool_error")
             fail_span(span, OpenCodeSessionError(f"tool call {call_id} failed"))
             return
-        set_tool_call_content_attributes(span, self._capture, result=result)
         succeed_span(span)
 
     def _message(self, info: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -493,7 +497,9 @@ class _Reducer:
                     and message_id not in self._closed_chat_ids
                 ):
                     self._model_spans[message_id] = start_model_span(
-                        self._config, self._parent
+                        self._config,
+                        self._parent,
+                        bedrock_request_model=self._bedrock_request_model,
                     )
                 # A reserved id is not an open AG-UI message. Only text that
                 # TurnEmitter has already yielded can take a parent or be split.
@@ -538,7 +544,13 @@ class _Reducer:
         span = self._model_spans.pop(message_id, None)
         if span is None:
             return
-        finish_model_span(span, self._config, _message_usage(tokens))
+        # OpenCode assistant modelID is selected before Bedrock inference.
+        finish_model_span(
+            span,
+            self._config,
+            _message_usage(tokens),
+            include_response_model=self._bedrock_request_model is None,
+        )
 
     def _add_usage(self, tokens: Mapping[str, Any]) -> None:
         self._saw_usage = True
@@ -653,6 +665,7 @@ def create_opencode_handler(
     model: ModelResolver | None = None,
     agent: str | None = None,
     command: Command = None,
+    message_timeout_seconds: float | None = None,
 ) -> ProviderHandler:
     """Return a handler that starts ``opencode serve`` for each call.
 
@@ -672,7 +685,11 @@ def create_opencode_handler(
     the context, one call starts and stops its own process. A judge routed
     here runs as a full OpenCode agent: the server's tools, in *cwd*, apply to
     the judge prompt too. This package does not offer a tool-less judge agent.
-    *model* overrides provider and model selection.
+    *model* overrides provider and model selection. *message_timeout_seconds*
+    sets the synchronous message POST read timeout. It must be finite and
+    positive, and defaults to 600 seconds when omitted or ``None``. Set it to
+    at least the caller's turn budget and enforce that budget around the
+    stream. This option does not control the SSE or MCP bridge timeout.
     """
     bound = serve_from(cwd=cwd, config=config, env=env, command=command)
     report_usage("opencode-agents.createOpenCodeHandler", PACKAGE_NAME, __version__)
@@ -681,6 +698,7 @@ def create_opencode_handler(
         capture_content=capture_content,
         model=model or default_model,
         agent=agent,
+        message_timeout_seconds=message_timeout_seconds,
     )
 
 
@@ -705,6 +723,7 @@ def opencode_agents(
         )
     model = kwargs.pop("model", None)
     agent = kwargs.pop("agent", None)
+    message_timeout_seconds = kwargs.pop("message_timeout_seconds", None)
     return _config(
         key=config_key,
         handler=OpenCodeHandler(
@@ -712,6 +731,7 @@ def opencode_agents(
             capture_content=capture_content,
             model=model or default_model,
             agent=agent,
+            message_timeout_seconds=message_timeout_seconds,
         ),
         **kwargs,
     ).invoke(user_input, context, variables, history)
@@ -823,6 +843,9 @@ def _build_tool_ruleset(offered_names: list[str]) -> list[dict[str, str]]:
     return ruleset
 
 
+_MCP_BRIDGE_TIMEOUT_MS = 600_000
+
+
 class OpenCodeHandler(ProviderHandler):
     """Handler whose async context owns one ``opencode serve`` process."""
 
@@ -833,7 +856,13 @@ class OpenCodeHandler(ProviderHandler):
         capture_content: bool | None,
         model: ModelResolver,
         agent: str | None,
+        message_timeout_seconds: float | None = None,
     ) -> None:
+        if message_timeout_seconds is not None and (
+            not math.isfinite(message_timeout_seconds) or message_timeout_seconds <= 0
+        ):
+            raise ValueError("message_timeout_seconds must be finite and positive")
+        self._message_timeout_seconds = message_timeout_seconds
         self._serve = serve
         self._model = model
         self._agent = agent
@@ -892,7 +921,14 @@ class OpenCodeHandler(ProviderHandler):
         history: list[dict[str, Any]] | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         capture = effective_capture_content(self._capture_content_override)
-        span = start_root_span(config, variables or {}, capture_content=capture)
+        provider_id, model_id = self._model(config if isinstance(config, dict) else {})
+        bedrock_request_model = model_id if provider_id == "amazon-bedrock" else None
+        span = start_root_span(
+            config,
+            variables or {},
+            capture_content=capture,
+            bedrock_request_model=bedrock_request_model,
+        )
         parent = parent_context_of(span)
         ended: set[int] = set()
         open_tool_spans: dict[str, Any] = {}
@@ -902,7 +938,6 @@ class OpenCodeHandler(ProviderHandler):
         # does not see it, so the finally would otherwise stamp
         # launchdarkly.stream.abandoned. cancelled wins in end_span_once.
         cancelled = False
-        provider_id, model_id = self._model(config if isinstance(config, dict) else {})
         system = _system_text(config, variables)
         prompt = _user_prompt(config, user_input, history, variables)
         plan = _plan_tools(config, tool_handlers)
@@ -950,7 +985,7 @@ class OpenCodeHandler(ProviderHandler):
                     name=bridge_name,
                     url=f"{bridge.base_url}/mcp/{run_id}",
                     token=bridge.token,
-                    timeout_ms=int(MESSAGE_TIMEOUT_SECONDS * 1000),
+                    timeout_ms=_MCP_BRIDGE_TIMEOUT_MS,
                 )
                 for key in plan.callables:
                     composed = bridge_tool_name(bridge_name, key)
@@ -968,6 +1003,7 @@ class OpenCodeHandler(ProviderHandler):
                     provider_id=provider_id,
                     model_id=model_id,
                     agent=self._agent,
+                    message_timeout_seconds=self._message_timeout_seconds,
                     capture=capture,
                     parameters=select_forwarded_parameters(
                         model_parameters(config), _PROMPT_FORWARDED_KEYS
@@ -993,6 +1029,7 @@ class OpenCodeHandler(ProviderHandler):
                 span,
                 config,
                 add_cached_tokens_to_input(usage) if usage is not None else SpanUsage(),
+                include_response_model=bedrock_request_model is None,
             )
             mark_ok(span)
             done: dict[str, Any] = {"type": "done", "output": output}
@@ -1063,6 +1100,7 @@ async def _reduce_session(
     model_id: str,
     agent: str | None,
     capture: bool,
+    message_timeout_seconds: float | None,
     parameters: Mapping[str, Any],
     permission: list[dict[str, str]] | None,
     config: AiConfigRep,
@@ -1072,7 +1110,7 @@ async def _reduce_session(
     tool_display_names: Mapping[str, str],
     tool_native_stubs: Mapping[str, Callable[[], None]],
 ) -> AsyncGenerator[dict[str, Any], None]:
-    """Reduce the session ``POST /session`` created. The reducer is unchanged."""
+    """Reduce events from the session created by ``POST /session``."""
     session_ids: list[str] = []
     reducer: _Reducer | None = None
     async with aclosing(
@@ -1087,6 +1125,7 @@ async def _reduce_session(
             agent=agent,
             session_ids=session_ids,
             permission=permission,
+            message_timeout_seconds=message_timeout_seconds,
         )
     ) as raw_events:
         async for raw in raw_events:
@@ -1095,6 +1134,9 @@ async def _reduce_session(
                     capture_content=capture,
                     session_id=session_ids[0],
                     config=config,
+                    bedrock_request_model=model_id
+                    if provider_id == "amazon-bedrock"
+                    else None,
                     parent=parent,
                     open_tool_spans=open_tool_spans,
                     open_model_spans=open_model_spans,

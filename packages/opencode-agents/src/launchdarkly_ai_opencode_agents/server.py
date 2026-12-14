@@ -77,6 +77,7 @@ async def session_events(
     agent: str | None,
     session_ids: list[str],
     permission: list[dict[str, str]] | None = None,
+    message_timeout_seconds: float | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Open one session and yield its bus events.
 
@@ -97,7 +98,7 @@ async def session_events(
     """
     http = httpx.AsyncClient(
         auth=(SERVER_USERNAME, password),
-        timeout=httpx.Timeout(HTTP_TIMEOUT_SECONDS, read=MESSAGE_TIMEOUT_SECONDS),
+        timeout=HTTP_TIMEOUT_SECONDS,
     )
     base = base_url.rstrip("/")
     post: asyncio.Task[httpx.Response] | None = None
@@ -134,7 +135,12 @@ async def session_events(
                 http.post(
                     f"{base}/session/{session_id}/message",
                     json=body,
-                    timeout=MESSAGE_TIMEOUT_SECONDS,
+                    timeout=httpx.Timeout(
+                        HTTP_TIMEOUT_SECONDS,
+                        read=MESSAGE_TIMEOUT_SECONDS
+                        if message_timeout_seconds is None
+                        else message_timeout_seconds,
+                    ),
                 )
             )
             async for event in _read_until_done(sse, post, session_id):
