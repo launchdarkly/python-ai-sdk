@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1745,3 +1745,192 @@ class TestNodeToolsFailClosed:
             },
         )
         assert [t.name for t in tools] == ["safe"]
+
+
+class TestNativeGraphFailedAndCancelledNodes:
+    """A failed or cancelled native graph run ends each node entry still open with
+    ``$ld:ai:generation:error`` under that entry's run id, plus the tokens it had
+    spent, and fails the graph span and graph events, the same as ``config()``."""
+
+    _ROOT_LEAF: ClassVar[dict[str, Any]] = {
+        "root": {
+            "key": "root",
+            "config": {"model": {"name": "gpt-4o"}, "instructions": "root"},
+            "meta": {},
+            "edges": [{"source_key": "root", "target_key": "leaf"}],
+            "is_terminal": False,
+        },
+        "leaf": {
+            "key": "leaf",
+            "config": {"model": {"name": "gpt-4o"}, "instructions": "leaf"},
+            "meta": {},
+            "edges": [],
+            "is_terminal": True,
+        },
+    }
+
+    @staticmethod
+    def _llm_response(input_tokens: int, output_tokens: int) -> Any:
+        response = MagicMock()
+        response.usage.input_tokens = input_tokens
+        response.usage.output_tokens = output_tokens
+        return response
+
+    async def _run(self, fire_hooks: Callable[[Any, Any, Any], Awaitable[Any]]) -> None:
+        """Runs root -> leaf with a run that calls ``fire_hooks(hooks, root, leaf)``,
+        which raises, and re-raises it. Leaves the (event, data, value) triples and the
+        graph span on ``self._last``."""
+        fake_trace, exporter, end_spies = _recording_trace()
+        calls: list[tuple[str, Any, Any]] = []
+        client = MagicMock()
+        client.track = MagicMock(
+            side_effect=lambda evt, ctx, data, val: calls.append((evt, data, val))
+        )
+        agents_mock = _make_agents_mock(_make_run_result("done"))
+
+        async def _run(agent: Any, text: str, hooks: Any = None, **kw: Any) -> Any:
+            root_agent = MagicMock()
+            root_agent.name = "root"
+            leaf_agent = MagicMock()
+            leaf_agent.name = "leaf"
+            return await fire_hooks(hooks, root_agent, leaf_agent)
+
+        agents_mock.Runner.run = _run
+        graph_def = _make_graph_def(
+            nodes=self._ROOT_LEAF,
+            edges=[{"source_key": "root", "target_key": "leaf"}],
+        )
+        with (
+            patch(
+                "importlib.import_module",
+                side_effect=lambda n: agents_mock if n == "agents" else __import__(n),
+            ),
+            patch.object(_openai_ng, "trace", fake_trace),
+            patch.object(_openai_ng, "_HAS_OTEL", True),
+            patch.object(_openai_ng, "get_client", return_value=client),
+        ):
+            raised: BaseException | None = None
+            try:
+                await to_openai_agents(
+                    _make_def_promise(graph_def),
+                    opts={"context": {"kind": "user", "key": "u1"}},
+                ).invoke("hi")
+            except BaseException as exc:
+                raised = exc
+        assert [spy.call_count for spy in end_spies] == [1]
+        (span,) = [
+            s for s in exporter.get_finished_spans() if s.name == "launchdarkly.graph"
+        ]
+        self._last = (calls, span)
+        assert raised is not None
+        raise raised
+
+    @staticmethod
+    def _by_node(calls: list[tuple[str, Any, Any]], key: str) -> list[tuple[str, Any]]:
+        return [
+            (e, v)
+            for e, d, v in calls
+            if not e.startswith("$ld:ai:graph:") and d["configKey"] == key
+        ]
+
+    async def test_a_later_node_failure_fails_only_that_node(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        class RateLimitError(Exception):
+            status_code = 429
+
+        async def fire(hooks: Any, root: Any, leaf: Any) -> Any:
+            await hooks.on_agent_start(None, root)
+            await hooks.on_llm_end(None, root, self._llm_response(4, 1))
+            await hooks.on_handoff(None, root, leaf)
+            await hooks.on_agent_start(None, leaf)
+            await hooks.on_llm_end(None, leaf, self._llm_response(7, 3))
+            raise RateLimitError("slow down")
+
+        with pytest.raises(RateLimitError):
+            await self._run(fire)
+        calls, span = self._last
+        assert self._by_node(calls, "root") == [("$ld:ai:generation:success", 1)]
+        assert self._by_node(calls, "leaf") == [
+            ("$ld:ai:generation:error", 1),
+            ("$ld:ai:tokens:total", 10),
+            ("$ld:ai:tokens:input", 7),
+            ("$ld:ai:tokens:output", 3),
+        ]
+        leaf_ids = {
+            d["runId"]
+            for e, d, _ in calls
+            if d.get("configKey") == "leaf" and not e.startswith("$ld:ai:graph:")
+        }
+        assert len(leaf_ids) == 1
+        graph_events = [e for e, _, _ in calls if e.startswith("$ld:ai:graph:")]
+        assert graph_events[-2:] == [
+            "$ld:ai:graph:duration:total",
+            "$ld:ai:graph:invocation_failure",
+        ]
+        assert graph_events.count("$ld:ai:graph:invocation_failure") == 1
+        assert span.status.status_code is StatusCode.ERROR
+        assert span.attributes["error.type"] == "RateLimitError"
+        assert span.attributes["http.response.status_code"] == 429
+
+    async def test_a_failure_before_any_usage_sends_no_tokens(self) -> None:
+        async def fire(hooks: Any, root: Any, leaf: Any) -> Any:
+            await hooks.on_agent_start(None, root)
+            raise RuntimeError("first call failed")
+
+        with pytest.raises(RuntimeError):
+            await self._run(fire)
+        calls, span = self._last
+        assert self._by_node(calls, "root") == [("$ld:ai:generation:error", 1)]
+        assert span.attributes["error.type"] == "RuntimeError"
+        assert [e.name for e in span.events].count("exception") == 1
+
+    async def test_a_cancelled_run_is_a_failure_and_still_raises(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        async def fire(hooks: Any, root: Any, leaf: Any) -> Any:
+            await hooks.on_agent_start(None, root)
+            await hooks.on_llm_end(None, root, self._llm_response(2, 2))
+            raise asyncio.CancelledError()
+
+        with pytest.raises(asyncio.CancelledError):
+            await self._run(fire)
+        calls, span = self._last
+        assert self._by_node(calls, "root") == [
+            ("$ld:ai:generation:error", 1),
+            ("$ld:ai:tokens:total", 4),
+            ("$ld:ai:tokens:input", 2),
+            ("$ld:ai:tokens:output", 2),
+        ]
+        graph_events = [e for e, _, _ in calls if e.startswith("$ld:ai:graph:")]
+        assert graph_events.count("$ld:ai:graph:invocation_failure") == 1
+        assert graph_events.count("$ld:ai:graph:duration:total") == 1
+        assert "$ld:ai:graph:invocation_success" not in graph_events
+        assert span.status.status_code is StatusCode.ERROR
+        assert span.attributes["error.type"] == "cancelled"
+        assert span.attributes["launchdarkly.run.cancelled"] is True
+        assert [e.name for e in span.events].count("exception") == 0
+
+    async def test_a_setup_failure_ends_no_node(self) -> None:
+        # The run never started, so no node entry was open.
+        calls: list[tuple[str, Any]] = []
+        client = MagicMock()
+        client.track = MagicMock(
+            side_effect=lambda evt, ctx, data, val: calls.append((evt, data))
+        )
+        agents_mock = _make_agents_mock(_make_run_result("done"))
+        agents_mock.Agent = MagicMock(side_effect=ValueError("bad agent"))
+        with (
+            patch(
+                "importlib.import_module",
+                side_effect=lambda n: agents_mock if n == "agents" else __import__(n),
+            ),
+            patch.object(_openai_ng, "get_client", return_value=client),
+            pytest.raises(ValueError),
+        ):
+            await to_openai_agents(
+                _make_def_promise(_make_graph_def()),
+                opts={"context": {"kind": "user", "key": "u1"}},
+            ).invoke("hi")
+        assert "$ld:ai:generation:error" not in [e for e, _ in calls]
+        assert [e for e, _ in calls].count("$ld:ai:graph:invocation_failure") == 1

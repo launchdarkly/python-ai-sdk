@@ -33,6 +33,7 @@ from launchdarkly_ai_server import (
     SpanUsage,
     _config,
     _create_handler,
+    _report_spent_usage,
     compose_history,
     content_to_text,
     create_run_usage,
@@ -579,9 +580,9 @@ class _SpanningHooks(_RunHooksBase):
     def abandon_open_spans(self, ended: set[int], cancelled: bool = False) -> None:
         """Ends every span this run has open, for stream abandonment.
 
-        Unlike :meth:`close_open_spans`, nothing failed: a consumer stopping early is normal.
-        ``end_span_once`` leaves each span at ``UNSET`` and marks ``launchdarkly.stream.abandoned``,
-        rather than recording an exception and setting ``ERROR``.
+        Unlike :meth:`close_open_spans`, no exception is recorded: ``end_span_once`` sets each span
+        ``ERROR`` with ``error.type`` ``cancelled`` and ``launchdarkly.run.cancelled``, plus
+        ``launchdarkly.stream.abandoned`` when the consumer stopped reading.
         """
         for span in self.open_tool_spans.values():
             end_span_once(span, ended, abandoned=True, cancelled=cancelled)
@@ -618,8 +619,9 @@ def _write_failed_run_usage(
     config: AiConfigRep,
     error: BaseException,
     run_usage: RunUsage,
-) -> None:
-    """Writes what a failed run spent onto the root, without counting it twice.
+) -> SpanUsage | None:
+    """Writes what a failed run spent onto the root, without counting it twice, and returns it
+    (``None`` when nothing was spent) so the caller can report it to ``config()``.
 
     Two sources describe the same spend, and they overlap. The run hooks add each turn as it
     finishes, so by the time the run raises they already hold every completed turn. The exception
@@ -641,8 +643,11 @@ def _write_failed_run_usage(
     # nothing, which is the one claim this function's docstring says it must not make.
     if spent is not None and (spent.input or spent.output):
         finish_root_span(span, config, spent)
-    elif run_usage.reported:
+        return spent
+    if run_usage.reported:
         finish_root_span(span, config, run_usage.total)
+        return run_usage.total
+    return None
 
 
 def _run_aggregate_usage(run_result: Any) -> SpanUsage | None:
@@ -745,6 +750,8 @@ def _create_openai_agents_handler(
 
         run_usage = create_run_usage()
         hooks = _SpanningHooks(config, parent, capture_content, run_usage)
+        # What a failed run spent, from the SDK's aggregate when the error carries one.
+        failed_spend: SpanUsage | None = None
         try:
             agent, prompt, instructions = _build_agent_and_prompt(
                 config, user_input, th, vs, history, code_agent
@@ -785,7 +792,7 @@ def _create_openai_agents_handler(
             }
         except Exception as exc:
             hooks.close_open_spans(exc)
-            _write_failed_run_usage(span, config, exc, run_usage)
+            failed_spend = _write_failed_run_usage(span, config, exc, run_usage)
             fail_span(span, exc)
             open_root_span = None
             raise
@@ -800,6 +807,11 @@ def _create_openai_agents_handler(
                 # The turns that completed were billed, the same reason the failure path reports
                 # them.
                 finish_root_span(open_root_span, config, run_usage.total)
+            # config() tracks these tokens only when the run failed or was cancelled.
+            if failed_spend is not None:
+                _report_spent_usage(vs, failed_spend)
+            elif run_usage.reported:
+                _report_spent_usage(vs, run_usage.total)
             end_unfinished_spans(open_root_span)
 
     def _stream_impl(
@@ -877,6 +889,7 @@ async def _stream_gen(
     # Whether the vendor's stream ran to the end. Tracked separately from the span, because the
     # teardown below has to cancel the Runner on an install with no spans at all.
     stream_completed = False
+    failed_spend: SpanUsage | None = None
 
     # Distinguishes the two teardown reasons. A consumer that stops reading abandoned the
     # stream; a CancelledError means something cancelled the run, usually a timeout, and the
@@ -951,7 +964,7 @@ async def _stream_gen(
         raise
     except Exception as exc:
         hooks.close_open_spans(exc)
-        _write_failed_run_usage(span, config, exc, run_usage)
+        failed_spend = _write_failed_run_usage(span, config, exc, run_usage)
         fail_span(span, exc, ended)
         for rich in _take_finished_tools(hooks):
             yield rich
@@ -979,6 +992,11 @@ async def _stream_gen(
             hooks.abandon_open_spans(ended, cancelled=cancelled)
             if run_usage.reported:
                 finish_root_span(span, config, run_usage.total)
+        # config() tracks these tokens only when the run failed, was cancelled or was abandoned.
+        if failed_spend is not None:
+            _report_spent_usage(variables, failed_spend)
+        elif run_usage.reported:
+            _report_spent_usage(variables, run_usage.total)
         end_span_once(span, ended, abandoned=True, cancelled=cancelled)
 
 

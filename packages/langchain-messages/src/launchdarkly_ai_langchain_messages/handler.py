@@ -17,6 +17,7 @@ from launchdarkly_ai_server import (
     SpanUsage,
     _config,
     _create_handler,
+    _report_spent_usage,
     compose_history,
     create_run_usage,
     end_span_once,
@@ -972,8 +973,7 @@ async def _run_structured_turn(
         raise
     finally:
         # Not an `except`: the whole point is the unwind an `except Exception` cannot see. A
-        # cancelled turn still leaves its span exportable, marked and left at UNSET, because
-        # nothing failed. The caller went away.
+        # cancelled turn still leaves its span exportable, ended ERROR with error.type cancelled.
         end_unfinished_spans(open_model_span)
     return parsed
 
@@ -1292,8 +1292,8 @@ def _create_langchain_messages_handler(
                     conversation_messages.extend(tool_results)
             finally:
                 # Not an `except`: the whole point is the unwind an `except Exception` cannot see. A
-                # cancelled turn still leaves its spans exportable, marked and left at UNSET,
-                # because nothing failed. The caller went away.
+                # cancelled turn still leaves its spans exportable, ended ERROR with error.type
+                # cancelled.
                 end_unfinished_spans(open_tool_span, open_model_span)
 
             # Behind the flag, because set_output_content_attributes is a no-op without it and
@@ -1341,6 +1341,9 @@ def _create_langchain_messages_handler(
                 # The turns that completed were billed, the same reason the failure path reports
                 # them.
                 finish_root_span(open_root_span, config, run_usage.total)
+            if run_usage.reported:
+                # config() tracks these tokens only when the run failed or was cancelled.
+                _report_spent_usage(vs, run_usage.total)
             end_unfinished_spans(open_root_span)
 
     def _stream_impl(
@@ -1776,9 +1779,8 @@ async def _stream_gen(
         # A no-op on the success and failure paths, because both already ended their spans through
         # `ended` and already drove `chunk_stream` to completion. On abandonment this is the only
         # chance to close the tree, to close LangChain's own generator, and to report what the
-        # completed turns already cost. An abandoned span is left UNSET rather than ERROR: stopping
-        # early is a normal thing for a consumer to do, and LaunchDarkly's own metrics record
-        # neither a success nor an error for it, so ERROR would put two dashboards in disagreement.
+        # completed turns already cost. An abandoned or cancelled span ends ERROR with error.type
+        # cancelled, matching the $ld:ai:generation:error config() tracks for the same run.
         # Spans first, and the vendor generator after. aclose() can raise, and doing it first would
         # take the whole teardown with it: the root would never end, never export, and the run would
         # vanish from AI Config Monitoring along with the feature_flag event this block exists to
@@ -1791,6 +1793,10 @@ async def _stream_gen(
             end_span_once(open_model_span, ended, abandoned=True, cancelled=cancelled)
         if span is not None and id(span) not in ended and run_usage.reported:
             finish_root_span(span, config, run_usage.total)
+        if run_usage.reported:
+            # config() tracks these tokens only when the run failed, was cancelled or was
+            # abandoned.
+            _report_spent_usage(variables, run_usage.total)
         end_span_once(span, ended, abandoned=True, cancelled=cancelled)
         if open_chunk_stream is not None:
             try:

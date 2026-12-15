@@ -42,6 +42,7 @@ from launchdarkly_ai_server import (
     SpanMessagePart,
     _config,
     _create_handler,
+    _report_spent_usage,
     compose_history,
     content_to_text,
     end_span_once,
@@ -272,6 +273,19 @@ def _native_tool_aliases(
     return aliases
 
 
+def _spent_usage(
+    result_usage: dict[str, Any] | None, inference: InferenceSpans
+) -> dict[str, Any] | None:
+    """The run's spend so far: the CLI's run-level total once a result message arrived, else
+    the per-response sum when any response reported usage, else ``None``. Raw Anthropic usage,
+    which :func:`~launchdarkly_ai_server._report_spent_usage` folds once, as on success."""
+    if result_usage is not None:
+        return result_usage
+    if inference.run_usage["reported"]:
+        return dict(inference.run_usage["total"])
+    return None
+
+
 def _is_coroutine(fn: Any) -> bool:
     return asyncio.iscoroutinefunction(fn)
 
@@ -301,13 +315,13 @@ def _build_hooks(native_tool_map: dict[str, Any]) -> dict[str, Any] | None:
 
 
 ToolTelemetry = Callable[[BaseException], None]
-#: Ends every open tool span without failing it, for the abandonment path.
+#: Ends every open tool span as cancelled, for the abandonment path.
 #: Takes the ended-tracker and whether the unwind was a cancellation rather than a consumer
-#: stopping early, so a cancelled run marks launchdarkly.run.cancelled on its tool spans too.
+#: stopping early; both end ERROR with error.type cancelled and launchdarkly.run.cancelled.
 AbandonTelemetry = Callable[..., None]
-#: Ends every open tool span without failing it, for a task.cancel() the blocking path cannot
-#: see coming. Distinct from AbandonTelemetry: that one marks a span abandoned mid-stream, this
-#: one marks it launchdarkly.run.cancelled, via the same shared helper the root's own finally uses.
+#: Ends every open tool span as cancelled, for a task.cancel() the blocking path cannot
+#: see coming. Distinct from AbandonTelemetry: that one also marks a span abandoned mid-stream,
+#: this one uses the same shared helper the root's own finally uses.
 CancelTelemetry = Callable[[], None]
 
 
@@ -327,8 +341,8 @@ def build_tool_hooks(
     Returns ``(hooks, close_open_spans, abandon_open_spans, cancel_open_spans)``.
     ``close_open_spans`` fails every span this run still has open, for the path where the SDK
     throws mid-tool-call and no ``PostToolUse*`` hook ever fires. ``cancel_open_spans`` is the same
-    idea for a ``task.cancel()``: nothing failed, so it ends each span still open through
-    :func:`~launchdarkly_ai_server.end_unfinished_spans` instead of failing it.
+    idea for a ``task.cancel()``: it ends each span still open through
+    :func:`~launchdarkly_ai_server.end_unfinished_spans`, ERROR with ``error.type`` ``cancelled``.
     """
     tool_spans: dict[str, Any] = {}
 
@@ -422,10 +436,10 @@ def build_tool_hooks(
     def abandon_open_spans(ended: set[int], cancelled: bool = False) -> None:
         """Ends every tool span still open, for stream abandonment.
 
-        Unlike :func:`close_open_spans`, nothing failed: a consumer stopping early is normal, so
-        each span is left UNSET and marked ``launchdarkly.stream.abandoned``. Matches what the
-        openai-agents and langchain-agents handlers do on the same path, so one abandoned run does
-        not read as an error in one SDK and a clean stop in another.
+        Unlike :func:`close_open_spans`, the run was cancelled rather than failed by an
+        exception: each span ends ERROR with ``error.type`` ``cancelled``, and a consumer that
+        stopped reading also gets ``launchdarkly.stream.abandoned``. Matches what the openai-agents
+        and langchain-agents handlers do on the same path.
         """
         for span in list(tool_spans.values()):
             end_span_once(span, ended, abandoned=True, cancelled=cancelled)
@@ -435,9 +449,8 @@ def build_tool_hooks(
         """Ends every tool span still open, for the blocking path's unwind on a task.cancel().
 
         ``asyncio.CancelledError`` is a ``BaseException``, so it walks past ``close_open_spans``'s
-        caller too. Nothing failed here either: the caller went away, the same reasoning
-        :func:`abandon_open_spans` applies, using the shared helper so a cancelled run's tool spans
-        agree with its root about ``launchdarkly.run.cancelled``.
+        caller too. Uses the shared helper so a cancelled run's tool spans agree with its root:
+        ERROR, ``error.type`` ``cancelled``, ``launchdarkly.run.cancelled``.
         """
         end_unfinished_spans(*tool_spans.values())
         tool_spans.clear()
@@ -888,6 +901,9 @@ def _create_claude_agents_handler(
         # Set wherever the root's usage is written, so the failure path can tell whether the CLI
         # already reported an authoritative run-level total and must not overwrite it.
         root_usage_written = False
+        # The CLI's run-level total once a result message arrived, which a failed result still
+        # carries. Reported to config() as the run's spend when the run does not succeed.
+        result_usage: dict[str, Any] | None = None
         gen: AsyncIterator[Any] | None = None
         prepared: QueryPreparation | None = None
         try:
@@ -953,6 +969,7 @@ def _create_claude_agents_handler(
                         # The CLI's own run-level total is authoritative, so the except clause below
                         # must not overwrite it with the summed-per-response figure.
                         root_usage_written = True
+                        result_usage = raw_usage
                         _raise_if_run_failed(message)
                         result_text = (
                             message.result
@@ -1027,6 +1044,8 @@ def _create_claude_agents_handler(
                     finish_root_span(
                         open_root_span, config, inference.run_usage["total"]
                     )
+                # config() tracks these tokens only when the run failed or was cancelled.
+                _report_spent_usage(vs, _spent_usage(result_usage, inference))
                 end_unfinished_spans(open_root_span)
             finally:
                 # Last, after the span tree is closed, and in its own finally so a raise above
@@ -1141,6 +1160,7 @@ async def _stream_gen(
     tool_telemetry: ToolTelemetry | None = None
     abandon_tool_spans: AbandonTelemetry | None = None
     root_usage_written = False
+    result_usage: dict[str, Any] | None = None
     ended: set[int] = set()
     gen: AsyncIterator[Any] | None = None
 
@@ -1237,6 +1257,7 @@ async def _stream_gen(
                 raw_usage: dict[str, Any] = dict(message.usage or {})
                 finish_root_span(span, config, raw_usage)
                 root_usage_written = True
+                result_usage = raw_usage
                 _raise_if_run_failed(message)
                 final_output = (
                     message.result if message.result is not None else full_output
@@ -1320,12 +1341,15 @@ async def _stream_gen(
             # close the tree, including any tool span whose PostToolUse hook never fired, and the
             # only chance to report what the responses that did arrive cost.
             if id(span) not in ended:
-                # Abandonment, not failure: UNSET plus the abandoned marker, the same as the model
-                # span and the root get just below.
+                # Cancelled, the same as the model span and the root get just below: ERROR with
+                # error.type cancelled, plus the abandoned marker when the consumer stopped reading.
                 if abandon_tool_spans is not None:
                     abandon_tool_spans(ended, cancelled=cancelled)
                 if not root_usage_written and inference.run_usage["reported"]:
                     finish_root_span(span, config, inference.run_usage["total"])
+            # config() tracks these tokens only when the run failed, was cancelled or was
+            # abandoned.
+            _report_spent_usage(variables, _spent_usage(result_usage, inference))
             end_span_once(span, ended, abandoned=True, cancelled=cancelled)
         finally:
             # In their own finally, so a raise closing the spans still closes the vendor's

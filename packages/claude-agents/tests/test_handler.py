@@ -1245,7 +1245,7 @@ class TestStreaming:
         assert root().status.status_code == StatusCode.ERROR
         assert root().attributes["gen_ai.usage.input_tokens"] == 10
 
-    async def test_abandoned_stream_ends_every_span_unset(
+    async def test_abandoned_stream_ends_every_span_as_cancelled(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         async def _slow_query(**_kwargs: Any) -> AsyncIterator[Any]:
@@ -1263,8 +1263,12 @@ class TestStreaming:
         assert first["type"] == "TEXT_MESSAGE_START"
         await gen.aclose()
 
-        assert root().status.status_code == StatusCode.UNSET
+        # A caller that stops reading cancelled the run: config() tracks
+        # $ld:ai:generation:error for it, so the root says ERROR with error.type cancelled.
+        assert root().status.status_code == StatusCode.ERROR
         assert root().attributes.get("launchdarkly.stream.abandoned") is True
+        assert root().attributes.get("launchdarkly.run.cancelled") is True
+        assert root().attributes.get("error.type") == "cancelled"
         for s in spans():
             assert s.end_time is not None
 
@@ -2686,19 +2690,16 @@ class TestHostOptionsAndBuiltinToolSet:
         assert opts.tools == ["Read"]
 
 
-class TestAbandonedToolSpansAreNotErrors:
-    """An abandoned stream leaves an open tool span UNSET, not ERROR.
+class TestAbandonedToolSpansAreCancelled:
+    """An abandoned stream ends an open tool span as cancelled, not as a recorded exception.
 
-    The streaming teardown reached close_open_spans, which records an exception and sets ERROR. That
-    is right for a failure and wrong for abandonment: a consumer stopping early is normal, and the
-    root and chat spans on the same path are left UNSET with launchdarkly.stream.abandoned. A tool
-    span whose PostToolUse hook never fired therefore reported an error nobody had.
-
-    The openai-agents and langchain-agents handlers already used the UNSET path here, so this also
-    closes a three-way disagreement about what one abandoned run looks like.
+    The streaming teardown once reached close_open_spans, which records an exception. Abandonment
+    is a cancellation instead: the root, chat and tool spans on the same path all end ERROR with
+    error.type cancelled, launchdarkly.run.cancelled and launchdarkly.stream.abandoned, with no
+    exception event. The openai-agents and langchain-agents handlers do the same.
     """
 
-    async def test_a_tool_span_open_at_abandonment_is_unset_and_marked(
+    async def test_a_tool_span_open_at_abandonment_is_cancelled_and_marked(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         async def _query_that_opens_a_tool(**kwargs: Any) -> AsyncIterator[Any]:
@@ -2737,9 +2738,10 @@ class TestAbandonedToolSpansAreNotErrors:
         tools = [s for s in spans() if s.name.startswith("execute_tool ")]
         assert len(tools) == 1, [s.name for s in spans()]
         assert tools[0].end_time is not None, "the tool span leaked"
-        assert tools[0].status.status_code == StatusCode.UNSET
+        assert tools[0].status.status_code == StatusCode.ERROR
         assert tools[0].events == ()
         assert tools[0].attributes.get("launchdarkly.stream.abandoned") is True
+        assert tools[0].attributes.get("error.type") == "cancelled"
 
     async def test_a_cancelled_stream_says_cancelled_not_abandoned(
         self, monkeypatch: pytest.MonkeyPatch
@@ -2928,11 +2930,10 @@ class TestCancellationEndsEverySpan:
         assert [s.name for s in spans()] == ["invoke_agent"]
         assert all(s.end_time is not None for s in spans())
 
-    async def test_a_cancelled_run_reports_unset_not_error(
+    async def test_a_cancelled_run_is_a_cancelled_failure(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Nothing failed. The caller went away. ERROR would disagree with LaunchDarkly's own
-        # metrics, which record neither a success nor an error for a run that never finished.
+        # A cancelled run is a failed run: config() tracks $ld:ai:generation:error for it.
         import asyncio
 
         async def _never_returns(**_kwargs: Any) -> AsyncIterator[Any]:
@@ -2950,8 +2951,127 @@ class TestCancellationEndsEverySpan:
             await task
 
         for span in spans():
-            assert span.status.status_code == StatusCode.UNSET
+            assert span.status.status_code == StatusCode.ERROR
+            assert span.attributes.get("error.type") == "cancelled"
             assert span.attributes.get("launchdarkly.run.cancelled") is True
+
+
+def _totals(sink: dict[str, Any]) -> dict[str, int]:
+    """The three parsed totals a spent-usage sink holds, without the cache breakdown."""
+    return {k: sink["usage"][k] for k in ("input", "output", "total")}
+
+
+class TestFailedAndCancelledRunsReportWhatTheySpent:
+    """A failed or cancelled run reports the tokens its completed responses spent, both on the
+    root and to config() through _report_spent_usage, and its root carries error.type."""
+
+    @staticmethod
+    def _sink_variables() -> tuple[dict[str, Any], dict[str, Any]]:
+        from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY
+
+        sink: dict[str, Any] = {}
+        return sink, {_SPENT_USAGE_KEY: sink}
+
+    async def test_a_second_turn_failure_reports_the_first_turn(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class RateLimitError(Exception):
+            status_code = 429
+
+        async def _query(**_kwargs: Any) -> AsyncIterator[Any]:
+            yield assistant_message(
+                input_tokens=10, output_tokens=2, message_id="req_1"
+            )
+            raise RateLimitError("slow down")
+
+        monkeypatch.setattr(handler_mod, "query", _query)
+        sink, variables = self._sink_variables()
+        with pytest.raises(RateLimitError):
+            await create_claude_agents_handler()(BASE_CONFIG, "q", {}, variables)
+        assert _totals(sink) == {"input": 10, "output": 2, "total": 12}
+        assert root().attributes["gen_ai.usage.input_tokens"] == 10
+        assert root().attributes["error.type"] == "RateLimitError"
+        assert root().attributes["http.response.status_code"] == 429
+
+    async def test_a_failed_result_reports_the_clis_own_total(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            handler_mod,
+            "query",
+            _fake_query(
+                [
+                    assistant_message(input_tokens=10, output_tokens=2),
+                    result_message(
+                        subtype="error_during_execution",
+                        input_tokens=30,
+                        output_tokens=7,
+                        errors=["boom"],
+                    ),
+                ]
+            ),
+        )
+        sink, variables = self._sink_variables()
+        with pytest.raises(RuntimeError, match="error_during_execution"):
+            await create_claude_agents_handler()(BASE_CONFIG, "q", {}, variables)
+        assert _totals(sink) == {"input": 30, "output": 7, "total": 37}
+
+    async def test_a_first_turn_failure_reports_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def _query(**_kwargs: Any) -> AsyncIterator[Any]:
+            raise ValueError("bad")
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(handler_mod, "query", _query)
+        sink, variables = self._sink_variables()
+        with pytest.raises(ValueError):
+            await create_claude_agents_handler()(BASE_CONFIG, "q", {}, variables)
+        assert sink == {}
+        assert root().attributes["error.type"] == "ValueError"
+        assert "gen_ai.usage.input_tokens" not in root().attributes
+
+    async def test_a_run_cancelled_after_its_first_turn_reports_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import asyncio
+
+        async def _query(**_kwargs: Any) -> AsyncIterator[Any]:
+            yield assistant_message(input_tokens=7, output_tokens=2, message_id="req_1")
+            await asyncio.sleep(3600)
+            yield result_message("done")  # pragma: no cover
+
+        monkeypatch.setattr(handler_mod, "query", _query)
+        sink, variables = self._sink_variables()
+        task = asyncio.create_task(
+            create_claude_agents_handler()(BASE_CONFIG, "q", {}, variables)
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert _totals(sink) == {"input": 7, "output": 2, "total": 9}
+        assert root().attributes["gen_ai.usage.input_tokens"] == 7
+        assert root().attributes["error.type"] == "cancelled"
+
+    async def test_an_abandoned_stream_reports_the_turns_it_completed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def _query(**_kwargs: Any) -> AsyncIterator[Any]:
+            yield assistant_message(input_tokens=4, output_tokens=6, message_id="req_1")
+            yield stream_event("chunk-1")
+            yield result_message("done")
+
+        monkeypatch.setattr(handler_mod, "query", _query)
+        sink, variables = self._sink_variables()
+        gen = await create_claude_agents_handler().stream(
+            BASE_CONFIG, "q", {}, variables
+        )
+        assert (await gen.__anext__())["type"] == "TEXT_MESSAGE_START"
+        await gen.aclose()
+        assert _totals(sink) == {"input": 4, "output": 6, "total": 10}
+        assert root().attributes["error.type"] == "cancelled"
+        assert root().attributes["gen_ai.usage.input_tokens"] == 4
 
 
 class TestToolSpanSurvivesAContentFailure:

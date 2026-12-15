@@ -80,9 +80,12 @@ from .types import (
     VariationMeta,
 )
 from .utils import (
+    CANCELLED_ERROR_TYPE,
     RunUsage,
     SpanUsage,
+    _set_error_attributes,
     add_cached_tokens_to_input,
+    error_type_of,
     model_parameters,
     number_or_zero,
     parse_template,
@@ -116,8 +119,9 @@ TRACER_NAME = "@launchdarkly/ai-server"
 #: ``error.type`` on a run the end-of-run fallback ended.
 RUN_UNFINISHED = "run_unfinished"
 
-#: ``error.type`` on a run, or a model call, that was cancelled.
-CANCELLED = "cancelled"
+#: ``error.type`` on a run, or a model call, that was cancelled (the value
+#: ``config()`` and every handler write).
+CANCELLED = CANCELLED_ERROR_TYPE
 
 #: Set ``True`` on every span a cancellation ends (§1.8).
 CANCELLED_ATTRIBUTE = "launchdarkly.run.cancelled"
@@ -127,26 +131,9 @@ TOOL_ERROR = "tool_error"
 
 
 def _error_type(error: BaseException | None) -> str:
-    """The ``error.type`` of *error*: ``cancelled`` for a cancellation, else its class
-    name, the value the evaluation runner writes on a failed call."""
-    if error is None:
-        return RUN_UNFINISHED
-    if isinstance(error, asyncio.CancelledError):
-        return CANCELLED
-    return type(error).__name__
-
-
-def _status_code(error: BaseException | None) -> int | None:
-    """The HTTP status a provider error carries, when it has one."""
-    for name in ("status_code", "status"):
-        value = getattr(error, name, None)
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
-    response = getattr(error, "response", None)
-    value = getattr(response, "status_code", None)
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    return None
+    """The ``error.type`` of *error*, as ``config()`` derives it (``cancelled`` for a
+    cancellation, else the class name); ``run_unfinished`` when there is none."""
+    return RUN_UNFINISHED if error is None else error_type_of(error)
 
 
 def _mark_error(
@@ -158,21 +145,19 @@ def _mark_error(
     end: bool = True,
 ) -> None:
     """Sets *span* ERROR with ``error.type`` (and the HTTP status, when the error has
-    one), records the exception, and ends it unless *end* is ``False``."""
+    one) through the handlers' shared ``_set_error_attributes``, records the
+    exception, and ends it unless *end* is ``False``."""
     if span is None:
         return
     try:
         if error is not None:
             span.record_exception(error)
         kind = error_type or _error_type(error)
-        span.set_attribute("error.type", kind)
+        _set_error_attributes(span, error, error_type=kind)
         if kind == CANCELLED:
             span.set_attribute(CANCELLED_ATTRIBUTE, True)
-        status = _status_code(error)
-        if status is not None:
-            span.set_attribute("http.response.status_code", status)
         description = message if message is not None else str(error or "")
-        span.set_status(StatusCode.ERROR, description or (error_type or ""))
+        span.set_status(StatusCode.ERROR, description or kind)
         if end:
             span.end()
     except Exception:

@@ -59,10 +59,12 @@ from launchdarkly_ai_server import (
     tool_result_string,
 )
 from launchdarkly_ai_server.code_defined import (
+    TOOL_ERROR,
     _cannot_run,
     _CannotRun,
     _check_drift,
     _config_instructions,
+    _mark_error,
     _options,
     _resolve,
     _Run,
@@ -477,7 +479,8 @@ class _ResolvedClaudeHooks:
         if span is None:
             return
         if error is not None:
-            fail_span(span, RuntimeError(error))
+            # ERROR with ``tool_error`` and no result (§1.5).
+            _mark_error(span, RuntimeError(error), error_type=TOOL_ERROR)
             return
         try:
             set_tool_call_content_attributes(span, run.capture, result=result)

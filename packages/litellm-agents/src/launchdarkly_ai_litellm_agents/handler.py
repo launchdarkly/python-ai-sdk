@@ -23,6 +23,8 @@ from launchdarkly_ai_server import (
     SpanUsage,
     _config,
     _create_handler,
+    _report_spent_usage,
+    _set_error_attributes,
     content_to_text,
     end_span_once,
     image_block_to_url,
@@ -375,6 +377,7 @@ def _succeed(span: Any, ended: set[int]) -> None:
 
 def _fail(span: Any, error: BaseException, ended: set[int]) -> None:
     span.record_exception(error)
+    _set_error_attributes(span, error)
     span.set_status(StatusCode.ERROR, str(error))
     end_span_once(span, ended)
 
@@ -643,7 +646,16 @@ def _create_litellm_agents_handler(
             _fail(span, exc, ended)
             raise
         finally:
+            # A no-op once the success or failure path ended the root. On a cancellation every
+            # open span ends ERROR with error.type cancelled, and the root still reports what the
+            # completed turns were billed for.
             hooks.close_open(cancelled=True)
+            if hooks.usage_reported:
+                if id(span) not in ended:
+                    span.set_attribute("gen_ai.response.model", model_name)
+                    set_usage_span_attributes(span, hooks.total)
+                # config() tracks these tokens only when the run failed or was cancelled.
+                _report_spent_usage(values, hooks.total)
             end_span_once(span, ended, cancelled=True)
 
     def stream(
@@ -747,7 +759,12 @@ async def _stream(
                 streamed.cancel()
             except Exception:
                 pass
+        # Abandoned or cancelled: every open span ends ERROR with error.type cancelled.
         hooks.close_open(abandoned=not completed, cancelled=cancelled)
+        if hooks.usage_reported:
+            # config() tracks these tokens only when the run failed, was cancelled or was
+            # abandoned.
+            _report_spent_usage(variables, hooks.total)
         if not completed:
             if hooks.usage_reported:
                 span.set_attribute(
