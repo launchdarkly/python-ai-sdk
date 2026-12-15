@@ -103,6 +103,18 @@ def _reset() -> Iterator[None]:
     lifecycle_module._reset_for_testing()
 
 
+#: The real bound of the max-turns transcript wait, before the fixture below shortens
+#: it. ``test_the_real_two_second_bound`` runs with it.
+REAL_MAX_TURNS_SETTLE_S = module._MAX_TURNS_SETTLE_S
+
+
+@pytest.fixture(autouse=True)
+def _short_max_turns_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most runs here write a tool's response after its hook, or never, so the
+    max-turns check would wait out its full bound; a short one keeps the suite fast."""
+    monkeypatch.setattr(module, "_MAX_TURNS_SETTLE_S", 0.2)
+
+
 @pytest.fixture
 def exporter(monkeypatch: pytest.MonkeyPatch) -> InMemorySpanExporter:
     spans = InMemorySpanExporter()
@@ -919,6 +931,35 @@ class TestMaxTurns:
         await _settle()
         assert _names(client).count("$ld:ai:generation:error") == 1
         assert _root_of(exporter).attributes["error.type"] == "error_max_turns"
+
+    async def test_the_real_two_second_bound(
+        self,
+        tmp_path: Path,
+        exporter: InMemorySpanExporter,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """With the shipped bound, a response written 1.5 s after its tool's hook is
+        still read, and a check whose response never arrives gives up after 2 s."""
+        assert REAL_MAX_TURNS_SETTLE_S == 2.0
+        monkeypatch.setattr(module, "_MAX_TURNS_SETTLE_S", REAL_MAX_TURNS_SETTLE_S)
+        client = _client(_variation())
+        session = Session(await _resolve(_code_options(max_turns=1)), tmp_path)
+        await session.prompt("read")
+        started = time.monotonic()
+        await session.tool("Read", "tu1", {}, "ok")
+        await asyncio.sleep(1.5)
+        session.write(_assistant("msg_1", _tool_use("tu1", "Read", {})))
+        await _settle()
+        assert _root_of(exporter).attributes["error.type"] == "error_max_turns"
+
+        client = _client(_variation())
+        other = Session(await _resolve(_code_options(max_turns=1)), tmp_path, "s2")
+        await other.prompt("read")
+        started = time.monotonic()
+        await other.tool("Read", "tu9", {}, "ok")
+        await _settle()
+        assert 2.0 <= time.monotonic() - started < 2.5
+        assert "$ld:ai:generation:error" not in _names(client)
 
     async def test_turns_below_the_limit_leave_the_run_open(
         self, tmp_path: Path
