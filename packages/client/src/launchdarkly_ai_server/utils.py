@@ -1141,3 +1141,20 @@ def is_function_tool(handler: Any, name: str) -> TypeGuard[Callable[..., Any]]:
             )
         return False
     return callable(handler)
+
+
+def _resolve_output_format_response(
+    raw_response: Any, output_format: dict[str, Any] | None
+) -> Any:
+    """
+    Attempts to parse JSON from *raw_response* when ``output_format`` is set.
+    Returns the parsed dict when successful, or the raw string when the model
+    did not produce valid JSON (best-effort — agents and streaming responses
+    cannot guarantee structured output).
+    """
+    if not output_format:
+        return raw_response if raw_response is not None else ""
+    if not isinstance(raw_response, str):
+        return raw_response
+    parsed = parse_json_with_possible_fences(raw_response)
+    return parsed if parsed is not None else raw_response

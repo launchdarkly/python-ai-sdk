@@ -100,11 +100,8 @@ Every third-party floor sits on the release line CI tests: the same major as the
 <!-- experimental-features:start (generated; do not edit by hand) -->
 ## Experimental features
 
-These features are experimental. Their names and behavior may change in a minor release, and every change is listed under **Experimental** in the changelog.
+No features are experimental at the moment. An experimental feature's names and behavior may change in a minor release, and every change is listed under **Experimental** in the changelog.
 
-| Feature | What it does | Import from | Changelog scope |
-| --- | --- | --- | --- |
-| [Shadow requests](packages/client/README.md#shadow-requests-experimental) | Run another AI Config variation in the background on the same input and report it as its own metrics, without changing the response. | `launchdarkly_ai_server.experimental.shadow_requests` | `shadow-requests` |
 <!-- experimental-features:end -->
 
 ## Quick Start
@@ -177,6 +174,8 @@ asyncio.run(main())
 | `litellm_agents` | `launchdarkly-ai-litellm-agents` | `openai-agents[litellm]` | OpenAI Agents via LiteLLM |
 | `vercel_messages` | `launchdarkly-ai-vercel-messages` | `ai` | Vercel AI SDK stream runtime |
 | `vercel_agents` | `launchdarkly-ai-vercel-agents` | `ai` | Native Vercel `ai.Agent` |
+
+A convenience function runs shadow requests like `config()` does, but it brings only its own provider's handler, so a shadow on another provider runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
 
 ---
 
