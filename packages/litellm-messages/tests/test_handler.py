@@ -1075,7 +1075,7 @@ def _good_bad_completion() -> AsyncMock:
 
 class TestFailedToolSpanErrorType:
     """TELEMETRY-CONTRACT.md sections 4 and 6: an ERROR tool span carries `error.type`
-    `tool_error` and no result; an OK or cancelled one carries no `error.type`.
+    `tool_error` and no result; an OK one carries no `error.type`, and a cancelled one is `cancelled`.
 
     The blocking and streaming paths share ``_execute_tools``, its one tool failure site."""
 

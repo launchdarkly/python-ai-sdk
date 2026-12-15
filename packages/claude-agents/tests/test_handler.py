@@ -2741,6 +2741,7 @@ class TestAbandonedToolSpansAreCancelled:
         assert tools[0].status.status_code == StatusCode.ERROR
         assert tools[0].events == ()
         assert tools[0].attributes.get("launchdarkly.stream.abandoned") is True
+        assert tools[0].attributes.get("launchdarkly.run.cancelled") is True
         assert tools[0].attributes.get("error.type") == "cancelled"
 
     async def test_a_cancelled_stream_says_cancelled_not_abandoned(
@@ -3529,7 +3530,7 @@ class TestFailedToolSpanErrorType:
         assert tool.attributes["launchdarkly.stream.abandoned"] is True
 
     async def test_a_tool_that_failed_and_a_cancelled_run_end_cancelled(self) -> None:
-        # Cancellation wins over tool_error when both apply (TESTING.md section 1.5).
+        # Cancellation wins over tool_error when both apply.
         import asyncio
 
         from launchdarkly_ai_claude_agents.handler import build_tool_hooks

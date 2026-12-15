@@ -697,7 +697,7 @@ def _tool_calling_runtime(ai_runtime: MagicMock, *names: str) -> None:
 
 class TestFailedToolSpanErrorType:
     """TELEMETRY-CONTRACT.md sections 4 and 6: an ERROR tool span carries `error.type`
-    `tool_error` and no result; an OK or cancelled one carries no `error.type`."""
+    `tool_error` and no result; an OK one carries no `error.type`, and a cancelled one is `cancelled`."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("path", ["invoke", "stream"])

@@ -4401,7 +4401,7 @@ def _good_bad_llm() -> MagicMock:
 
 class TestFailedToolSpanErrorType:
     """TELEMETRY-CONTRACT.md sections 4 and 6: an ERROR tool span carries `error.type`
-    `tool_error` and no result; an OK or cancelled one carries no `error.type`."""
+    `tool_error` and no result; an OK one carries no `error.type`, and a cancelled one is `cancelled`."""
 
     @pytest.mark.parametrize("path", ["invoke", "stream"])
     async def test_marks_only_the_failed_call(self, path: str) -> None:

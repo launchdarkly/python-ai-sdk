@@ -3610,8 +3610,8 @@ class TestFailedToolSpanErrorType:
     async def test_teardown_and_unrecordable_results_are_marked(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # An ordinary run failure (not a cancellation) leaves its open call `tool_error`
-        # (TESTING.md section 1.5). A cancelled run is the next test.
+        # An ordinary run failure (not a cancellation) leaves its open call `tool_error`.
+        # A cancelled run is the next test.
         from opentelemetry.trace import StatusCode
 
         monkeypatch.setattr(
@@ -3658,7 +3658,7 @@ class TestFailedToolSpanErrorType:
 
     @pytest.mark.asyncio
     async def test_a_tool_that_failed_and_a_cancelled_run_end_cancelled(self) -> None:
-        # Cancellation wins over tool_error when both apply (TESTING.md section 1.5).
+        # Cancellation wins over tool_error when both apply.
         import asyncio
 
         from opentelemetry.trace import StatusCode

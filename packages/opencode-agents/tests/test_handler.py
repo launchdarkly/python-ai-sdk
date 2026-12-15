@@ -1027,7 +1027,7 @@ async def test_run_failing_with_a_tool_call_open_labels_the_span_tool_error(
     assert [event.name for event in tool.events] == ["exception"]
     assert "gen_ai.tool.call.result" not in tool.attributes
     # The open model span fails too, but it is not a tool failure: it carries the error's own
-    # class name (TESTING.md section 3.10a), never `tool_error`.
+    # class name, never `tool_error`.
     (chat,) = [span for span in spans if span.name.startswith("chat ")]
     assert chat.status.status_code == StatusCode.ERROR
     assert chat.attributes["error.type"] == "OpenCodeSessionError"
@@ -1062,7 +1062,7 @@ async def test_abandoned_tool_span_ends_cancelled(
 async def test_a_cancelled_run_with_a_tool_call_open_ends_the_span_cancelled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Cancellation wins over tool_error when both apply (TESTING.md section 1.5): the same
+    # Cancellation wins over tool_error when both apply: the same
     # teardown that labels a failed run's open call `tool_error` labels a cancelled run's
     # `cancelled`.
     import asyncio
