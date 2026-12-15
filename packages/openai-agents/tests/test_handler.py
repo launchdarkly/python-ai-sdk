@@ -39,25 +39,6 @@ from tests.never_forwarded import NEVER_FORWARDED_BAG, find_leaks
 # ---------------------------------------------------------------------------
 
 
-def _encoder_refuses(kind: type) -> Any:
-    """Make the tool payload encoder raise on ``kind``, alone or as a dict value.
-
-    The encoder never raises on its own (it falls back to ``str``, ``repr``, then the type name),
-    so a test of what happens when the content write fails has to force the failure.
-    """
-    import launchdarkly_ai_server.content as content_mod
-
-    original = content_mod._stringify_tool_value
-
-    def _refuse(value: Any) -> str:
-        values = value.values() if isinstance(value, dict) else (value,)
-        if any(isinstance(v, kind) for v in values):
-            raise TypeError("not renderable")
-        return original(value)
-
-    return patch.object(content_mod, "_stringify_tool_value", _refuse)
-
-
 class FakeFunctionTool:
     def __init__(self, **kw: Any) -> None:
         self.name = kw["name"]
@@ -2576,12 +2557,24 @@ class TestToolSpanSurvivesAContentFailure:
                 ],
             },
         ]
+        # The encoder never raises on its own, so force the failure in the span write itself. That
+        # write runs after on_tool_end pops the span; failing the provider text instead would raise
+        # while the span is still tracked, and close_open_spans would end it for us.
+        real_write = handler_mod.set_tool_call_content_attributes
+
+        def _write_refuses(span: Any, capture: bool, **kwargs: Any) -> None:
+            if isinstance(kwargs.get("result"), Unserialisable):
+                raise TypeError("not renderable")
+            real_write(span, capture, **kwargs)
+
         ctx, rec = _recording()
         agents_mod = _fake_agents_module(run=_make_run(turns))
         with (
             ctx,
             _patched_agents(agents_mod),
-            _encoder_refuses(Unserialisable),
+            patch.object(
+                handler_mod, "set_tool_call_content_attributes", _write_refuses
+            ),
             pytest.raises(TypeError),
         ):
             await create_openai_agents_handler(capture_content=True)(
