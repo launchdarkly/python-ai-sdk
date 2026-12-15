@@ -22,7 +22,9 @@ from launchdarkly_ai_server import (
     image_block_to_url,
     is_function_tool,
     parse_template,
+    report_spent_usage,
     report_usage,
+    set_error_attributes,
     set_input_content_attributes,
     set_ld_span_attributes,
     set_model_identity_attributes,
@@ -381,6 +383,7 @@ def _succeed_span(span: Any, ended: set[int]) -> None:
 
 def _fail_span(span: Any, error: BaseException, ended: set[int]) -> None:
     span.record_exception(error)
+    set_error_attributes(span, error)
     span.set_status(StatusCode.ERROR, str(error))
     end_span_once(span, ended)
 
@@ -625,8 +628,19 @@ def _create_litellm_messages_handler(
             _fail_span(root, exc, ended)
             raise
         finally:
+            # A no-op once the success or failure path ended the root. On a cancellation it
+            # ends every span ERROR with error.type cancelled, and the root still reports what
+            # the completed turns were billed for.
             if open_model is not None:
                 end_span_once(open_model, ended, cancelled=True)
+            if usage_reported:
+                if id(root) not in ended:
+                    root.set_attribute(
+                        "gen_ai.response.model", _model_name(config_value)
+                    )
+                    set_usage_span_attributes(root, total)
+                # config() tracks these tokens only when the run failed or was cancelled.
+                report_spent_usage(values, total)
             end_span_once(root, ended, cancelled=True)
 
     def stream(
@@ -815,7 +829,12 @@ async def _stream(
                 await provider_stream.aclose()
             except Exception:
                 pass
+        if usage_reported:
+            # config() tracks these tokens only when the run failed, was cancelled or was
+            # abandoned.
+            report_spent_usage(variables, total)
         if not completed:
+            # Abandoned or cancelled: every open span ends ERROR with error.type cancelled.
             if open_model is not None:
                 end_span_once(open_model, ended, abandoned=True, cancelled=cancelled)
             if usage_reported:

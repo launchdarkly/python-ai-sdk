@@ -1688,7 +1688,7 @@ class TestStreamingTelemetry:
         assert [s.ended for s in rec.spans] == [1] * len(rec.spans)
 
     @pytest.mark.asyncio
-    async def test_an_abandoned_stream_is_marked_but_not_failed(self) -> None:
+    async def test_an_abandoned_stream_is_a_cancelled_failure(self) -> None:
         from opentelemetry.trace import StatusCode
 
         ctx, rec = _recording()
@@ -1701,7 +1701,9 @@ class TestStreamingTelemetry:
                 break
             await gen.aclose()
         assert rec.root.attributes["launchdarkly.stream.abandoned"] is True
-        assert StatusCode.ERROR not in rec.root.statuses
+        assert rec.root.attributes["launchdarkly.run.cancelled"] is True
+        assert rec.root.attributes["error.type"] == "cancelled"
+        assert StatusCode.ERROR in rec.root.statuses
         assert rec.root.exceptions == []
 
     @pytest.mark.asyncio
@@ -1976,7 +1978,7 @@ class TestAbandonOpenSpans:
         handler.tool_spans["run-2"] = tool
         return bundle, chat, tool
 
-    def test_marks_open_spans_abandoned_and_leaves_them_unset(self) -> None:
+    def test_marks_open_spans_abandoned_as_cancelled_failures(self) -> None:
         from opentelemetry.trace import StatusCode
 
         bundle, chat, tool = self._handler_with_open_spans()
@@ -1984,7 +1986,9 @@ class TestAbandonOpenSpans:
         for span in (chat, tool):
             assert span.ended == 1
             assert span.attributes["launchdarkly.stream.abandoned"] is True
-            assert StatusCode.ERROR not in span.statuses
+            assert span.attributes["launchdarkly.run.cancelled"] is True
+            assert span.attributes["error.type"] == "cancelled"
+            assert StatusCode.ERROR in span.statuses
             assert span.exceptions == []
 
     def test_close_open_spans_still_fails_them_for_a_real_error(self) -> None:
@@ -2354,10 +2358,11 @@ class TestCancellationEndsEverySpan:
         assert all(s.ended == 1 for s in rec.spans)
 
     @pytest.mark.asyncio
-    async def test_a_cancelled_run_reports_unset_not_error(self) -> None:
-        # Nothing failed. The caller went away. ERROR would disagree with LaunchDarkly's own
-        # metrics, which record neither a success nor an error for a run that never finished.
+    async def test_a_cancelled_run_is_a_cancelled_failure(self) -> None:
+        # A cancelled run is a failed run: config() tracks $ld:ai:generation:error for it.
         import asyncio
+
+        from opentelemetry.trace import StatusCode
 
         ctx, rec = _recording()
         llm = _FakeToolModel(hang=True)
@@ -2372,8 +2377,108 @@ class TestCancellationEndsEverySpan:
                 await task
 
         for span in rec.spans:
-            assert span.statuses == []
+            assert span.statuses == [StatusCode.ERROR]
+            assert span.attributes["error.type"] == "cancelled"
             assert span.attributes["launchdarkly.run.cancelled"] is True
+
+
+class _HangsAfterFirstTurn(_FakeToolModel):
+    async def _agenerate(self, *a: Any, **k: Any) -> Any:
+        import asyncio
+
+        if self.calls >= 1:
+            await asyncio.sleep(3600)
+        return await super()._agenerate(*a, **k)
+
+
+class TestFailedAndCancelledRunsReportWhatTheySpent:
+    """A failed or cancelled run reports the tokens its completed turns spent, both on the
+    root and to config() through report_spent_usage, and its root carries error.type."""
+
+    @staticmethod
+    def _sink_variables() -> tuple[dict[str, Any], dict[str, Any]]:
+        from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY
+
+        sink: dict[str, Any] = {}
+        return sink, {_SPENT_USAGE_KEY: sink}
+
+    @staticmethod
+    def _first_turn() -> Any:
+        return _ai_message(
+            "",
+            input_tokens=10,
+            output_tokens=5,
+            tool_calls=[{"name": "search", "args": {"q": "x"}, "id": "call_1"}],
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_second_turn_failure_reports_the_first_turn(self) -> None:
+        class RateLimitError(Exception):
+            status_code = 429
+
+        ctx, rec = _recording()
+        llm = _FakeToolModel(
+            replies=[self._first_turn()],
+            fail_after=1,
+            fail_with=RateLimitError("slow down"),
+        )
+        sink, variables = self._sink_variables()
+        with ctx, pytest.raises(RateLimitError):
+            await create_langchain_agents_handler(llm)(
+                TOOL_CONFIG, "q", {"search": AsyncMock(return_value="r")}, variables
+            )
+        assert sink["usage"] == {"input": 10, "output": 5, "total": 15}
+        assert rec.root.attributes["gen_ai.usage.input_tokens"] == 10
+        assert rec.root.attributes["error.type"] == "RateLimitError"
+        assert rec.root.attributes["http.response.status_code"] == 429
+
+    @pytest.mark.asyncio
+    async def test_a_first_turn_failure_reports_nothing(self) -> None:
+        ctx, rec = _recording()
+        llm = _FakeToolModel(replies=[], fail_after=0, fail_with=ValueError("bad"))
+        sink, variables = self._sink_variables()
+        with ctx, pytest.raises(ValueError):
+            await create_langchain_agents_handler(llm)(BASE_CONFIG, "q", {}, variables)
+        assert sink == {}
+        assert rec.root.attributes["error.type"] == "ValueError"
+
+    @pytest.mark.asyncio
+    async def test_a_run_cancelled_after_its_first_turn_reports_it(self) -> None:
+        import asyncio
+
+        ctx, rec = _recording()
+        llm = _HangsAfterFirstTurn(replies=[self._first_turn()])
+        sink, variables = self._sink_variables()
+        with ctx:
+            task = asyncio.create_task(
+                create_langchain_agents_handler(llm)(
+                    TOOL_CONFIG, "q", {"search": AsyncMock(return_value="r")}, variables
+                )
+            )
+            await asyncio.sleep(0.1)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert sink["usage"] == {"input": 10, "output": 5, "total": 15}
+        assert rec.root.attributes["gen_ai.usage.input_tokens"] == 10
+        assert rec.root.attributes["error.type"] == "cancelled"
+
+    @pytest.mark.asyncio
+    async def test_an_abandoned_stream_reports_the_turns_it_completed(self) -> None:
+        ctx, rec = _recording()
+        llm = _FakeToolModel(
+            replies=[_ai_message("hi", input_tokens=4, output_tokens=6)]
+        )
+        sink, variables = self._sink_variables()
+        with ctx:
+            gen = await create_langchain_agents_handler(llm).stream(
+                BASE_CONFIG, "q", {}, variables
+            )
+            async for _ in gen:
+                break
+            await gen.aclose()
+        assert sink["usage"] == {"input": 4, "output": 6, "total": 10}
+        assert rec.root.attributes["error.type"] == "cancelled"
 
 
 class TestCancelledStreamSaysCancelled:

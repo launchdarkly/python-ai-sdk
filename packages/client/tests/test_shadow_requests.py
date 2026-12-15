@@ -1213,6 +1213,91 @@ async def _invoke_judged(
     return response, a, b, judge
 
 
+class TestShadowFailureTracking:
+    """Shadows follow config()'s failure rules through the same path, under
+    ``$ld:ai-shadow:`` keys: a failed, timed-out or cancelled shadow tracks its error and
+    duration once, plus the tokens its handler had already spent."""
+
+    @staticmethod
+    def _spending(
+        *, error: BaseException | None = None, sleep_s: float = 0
+    ) -> ProviderHandler:
+        async def fn(
+            cfg: Any, user_input: Any, tools: Any, variables: Any, history: Any = None
+        ) -> dict[str, Any]:
+            try:
+                if sleep_s:
+                    await asyncio.sleep(sleep_s)
+                if error is not None:
+                    raise error
+            finally:
+                launchdarkly_ai_server.report_spent_usage(
+                    variables, {"input_tokens": 6, "output_tokens": 3}
+                )
+            return {
+                "output": "shadow",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            }
+
+        return ProviderHandler(fn=fn, provides_for=("ShadowProvider", "messages"))  # type: ignore[arg-type]
+
+    @staticmethod
+    def _shadow_names(client: MagicMock) -> list[str]:
+        return [e[0] for e in _shadow_events(client)]
+
+    def _assert_spent(self, client: MagicMock) -> None:
+        events = {
+            c[0][0]: c[0][3]
+            for c in client.track.call_args_list
+            if c[0][0].startswith("$ld:ai-shadow:tokens:")
+        }
+        assert events == {
+            "$ld:ai-shadow:tokens:total": 9,
+            "$ld:ai-shadow:tokens:input": 6,
+            "$ld:ai-shadow:tokens:output": 3,
+        }
+        names = self._shadow_names(client)
+        for key in events:
+            assert names.count(key) == 1
+
+    async def test_a_failed_shadow_sends_the_tokens_it_spent(self) -> None:
+        client = _make_client(_variation_a())
+        task = await _deferred_task(client)
+        served = _real_events(client)
+        result = await run_shadow(
+            task, [self._spending(error=RuntimeError("second turn"))]
+        )
+        names = self._shadow_names(client)
+        assert result.error == "second turn"
+        assert names.count("$ld:ai-shadow:generation:error") == 1
+        assert names.count("$ld:ai-shadow:duration:total") == 1
+        self._assert_spent(client)
+        assert _real_events(client) == served
+
+    async def test_a_timed_out_shadow_sends_the_tokens_it_spent(self) -> None:
+        client = _make_client(_variation_a())
+        task = dataclasses.replace(await _deferred_task(client), timeout_s=0.05)
+        result = await run_shadow(task, [self._spending(sleep_s=1)])
+        names = self._shadow_names(client)
+        assert result.error == "timeout"
+        assert names.count("$ld:ai-shadow:generation:error") == 1
+        self._assert_spent(client)
+
+    async def test_a_cancelled_shadow_is_a_failure(self) -> None:
+        client = _make_client(_variation_a())
+        task = await _deferred_task(client)
+        running = asyncio.create_task(run_shadow(task, [self._spending(sleep_s=5)]))
+        await asyncio.sleep(0.01)
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        names = self._shadow_names(client)
+        assert names.count("$ld:ai-shadow:generation:error") == 1
+        assert names.count("$ld:ai-shadow:duration:total") == 1
+        self._assert_spent(client)
+        assert "$ld:ai:generation:error" not in [n for n, _ in _real_events(client)]
+
+
 class TestJudges:
     async def test_judge_scores_the_shadow_response(self) -> None:
         client, _ = _judged_client()

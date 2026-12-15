@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from opentelemetry.trace import StatusCode
 from pydantic import BaseModel
 
 import launchdarkly_ai_vercel_agents.graph as graph_mod
@@ -442,6 +443,8 @@ class TestNativeAgent:
             await create_vercel_agents_handler()(CONFIG, "hello")
         for span in (root, model):
             span.set_attribute.assert_any_call("launchdarkly.run.cancelled", True)
+            span.set_attribute.assert_any_call("error.type", "cancelled")
+            span.set_status.assert_any_call(StatusCode.ERROR, "cancelled")
             span.end.assert_called_once()
             span.record_exception.assert_not_called()
 
@@ -461,10 +464,128 @@ class TestNativeAgent:
                 pass
         for span in (root, model):
             span.set_attribute.assert_any_call("launchdarkly.run.cancelled", True)
+            span.set_attribute.assert_any_call("error.type", "cancelled")
+            span.set_status.assert_any_call(StatusCode.ERROR, "cancelled")
             assert "launchdarkly.stream.abandoned" not in [
                 call.args[0] for call in span.set_attribute.call_args_list
             ]
             span.end.assert_called_once()
+
+
+def _turn_end(input_tokens: int, output_tokens: int) -> Any:
+    return SimpleNamespace(
+        kind="stream_end",
+        usage=SimpleNamespace(input_tokens=input_tokens, output_tokens=output_tokens),
+    )
+
+
+class _FailingStream(AgentStream):
+    """Yields its events, then raises *error* where the next event would be."""
+
+    def __init__(self, events: list[Any], error: BaseException) -> None:
+        super().__init__(events)
+        self._error = error
+
+    async def __anext__(self) -> Any:
+        if not self.events:
+            raise self._error
+        return await super().__anext__()
+
+
+def _sink() -> tuple[dict[str, Any], dict[str, Any]]:
+    from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY
+
+    sink: dict[str, Any] = {}
+    return sink, {_SPENT_USAGE_KEY: sink}
+
+
+class TestFailedAndCancelledRunsReportWhatTheySpent:
+    """A failed, cancelled or abandoned run reports the tokens its finished turns spent,
+    on the root and to config() through report_spent_usage."""
+
+    @pytest.mark.asyncio
+    async def test_a_second_turn_failure_reports_the_first_turn(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        class RateLimitError(Exception):
+            status_code = 429
+
+        ai_runtime.Agent.return_value.run.return_value = _FailingStream(
+            [_turn_end(10, 5)], RateLimitError("slow down")
+        )
+        sink, variables = _sink()
+        root = MagicMock()
+        with (
+            patch.object(handler_mod, "start_root_span", return_value=root),
+            pytest.raises(RateLimitError),
+        ):
+            await create_vercel_agents_handler()(CONFIG, "hi", None, variables)
+        assert sink["usage"] == {"input": 10, "output": 5, "total": 15}
+        root.set_attribute.assert_any_call("gen_ai.usage.input_tokens", 10)
+        root.set_attribute.assert_any_call("error.type", "RateLimitError")
+        root.set_attribute.assert_any_call("http.response.status_code", 429)
+
+    @pytest.mark.asyncio
+    async def test_a_first_turn_failure_reports_nothing(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        ai_runtime.Agent.return_value.run.return_value = _FailingStream(
+            [], ValueError("bad")
+        )
+        sink, variables = _sink()
+        root = MagicMock()
+        with (
+            patch.object(handler_mod, "start_root_span", return_value=root),
+            pytest.raises(ValueError),
+        ):
+            await create_vercel_agents_handler()(CONFIG, "hi", None, variables)
+        assert sink == {}
+        root.set_attribute.assert_any_call("error.type", "ValueError")
+        assert "gen_ai.usage.input_tokens" not in [
+            c.args[0] for c in root.set_attribute.call_args_list
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_run_cancelled_after_its_first_turn_reports_it(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        ai_runtime.Agent.return_value.run.return_value = _FailingStream(
+            [_turn_end(7, 2)], asyncio.CancelledError()
+        )
+        sink, variables = _sink()
+        root = MagicMock()
+        with (
+            patch.object(handler_mod, "start_root_span", return_value=root),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await create_vercel_agents_handler()(CONFIG, "hi", None, variables)
+        assert sink["usage"] == {"input": 7, "output": 2, "total": 9}
+        root.set_attribute.assert_any_call("gen_ai.usage.input_tokens", 7)
+        root.set_attribute.assert_any_call("error.type", "cancelled")
+        root.end.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_an_abandoned_stream_reports_the_turns_it_completed(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        ai_runtime.Agent.return_value.run.return_value = AgentStream(
+            [_turn_end(4, 6), TextDelta("a"), TextDelta("b")]
+        )
+        sink, variables = _sink()
+        root = MagicMock()
+        with patch.object(handler_mod, "start_root_span", return_value=root):
+            stream = await create_vercel_agents_handler().stream(
+                CONFIG, "hi", None, variables
+            )
+            async for _event in stream:
+                break
+            await stream.aclose()
+        assert sink["usage"] == {"input": 4, "output": 6, "total": 10}
+        root.set_attribute.assert_any_call("launchdarkly.stream.abandoned", True)
+        root.set_attribute.assert_any_call("launchdarkly.run.cancelled", True)
+        root.set_attribute.assert_any_call("error.type", "cancelled")
+        root.set_status.assert_any_call(StatusCode.ERROR, "cancelled")
+        root.end.assert_called_once()
 
 
 class _CancelledContext:

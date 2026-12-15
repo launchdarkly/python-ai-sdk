@@ -295,6 +295,7 @@ Registry  [class]
   handlers: list[ProviderHandler]  [property]
   register(*, handlers: list[ProviderHandler] | None = None, tools: Mapping[str, Callable[..., Any] | NativeTool] | None = None) -> None
   tools: dict[str, Callable[..., Any] | NativeTool]  [property]
+report_spent_usage(variables: Mapping[str, Any] | None, usage: Mapping[str, Any] | SpanUsage | None) -> None
 report_usage(helper: str, package_name: str | None = None, package_version: str | None = None) -> None
 resolve_graph(key: str, *, context: LDContext, handlers: list[ProviderHandler] | None = None, tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None, registry: Any = None) -> GraphDefinition  [async]
 resolve_handlers(registry: Registry | None, local_handlers: list[ProviderHandler] | None) -> list[ProviderHandler] | None
@@ -332,6 +333,7 @@ SDKOptions  [class, @dataclass(frozen=True)]
   __post_init__() -> None
   capture_content: bool = True
 set_conversation_id_if_absent(span: Any, conversation: str) -> None
+set_error_attributes(span: Any, error: BaseException | None, *, error_type: str | None = None) -> None
 set_input_content_attributes(span: Any, capture: bool, *, system_instructions: str | None = None, messages: list[SpanMessage] | None = None, tool_definitions: list[ToolDefinitionInput] | None = None) -> None
 set_ld_span_attributes(span: Any, variables: dict[str, Any] | None, *, capture_content: bool | None = None) -> None
 set_model_identity_attributes(span: Any, provider_name: str, request_model: str, legacy_system: str | None = None) -> None

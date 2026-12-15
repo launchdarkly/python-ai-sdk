@@ -97,6 +97,9 @@ able to tell from the trace which path ran.
 | `launchdarkly.environment.id` | `TrackData.environmentId`, only when present. The same value as the event's `feature_flag.set.id`, and still written when the event is left off, as on a shadow's root, so AI Config Monitoring can scope shadow traces to an environment | `set_ld_span_attributes` |
 | `context.contextKeys.<kind>` | raw per-kind context key, only when `variables.ldContext` has a usable identity | `set_ld_span_attributes` |
 | `launchdarkly.stream.abandoned` | `True`, only when abandoned | `end_span_once` |
+| `launchdarkly.run.cancelled` | `True`, only when cancelled or abandoned | `end_span_once`, `end_unfinished_spans` |
+| `error.type` | on failure only: the exception's class name, or `cancelled` for a cancelled or abandoned run | `set_error_attributes`, `end_span_once`, `end_unfinished_spans` |
+| `http.response.status_code` | on failure only, when the error carries an HTTP status | `set_error_attributes` |
 | `gen_ai.evaluation.name` | judge config key, judge roots only | `with_judge_evaluation`, see section 4a |
 | `gen_ai.evaluation.score.value` | numeric score, judge roots only | `with_judge_evaluation`, see section 4a |
 | `gen_ai.evaluation.explanation` | judge reasoning, judge roots only, gated by section 7 | `with_judge_evaluation`, see section 4a |
@@ -365,11 +368,28 @@ leaves the attribute off instead of asserting that the turn finished for no reas
 
 ### A turn or tool that raises
 
-Record the exception on the innermost open span, set its status to ERROR with the exception
-message, and end it. Then do the same to the root, but write the run's usage to the root first.
+Record the exception on the innermost open span, set `error.type` through
+`set_error_attributes` (the exception's class name, plus `http.response.status_code` when the error
+carries one), set its status to ERROR with the exception message, and end it. Then do the same to
+the root, but write the run's usage to the root first.
 
 Partial spend survives a failed run. That is the whole point of tracking whether any turn reported
-usage.
+usage. When any turn reported usage, also pass the run total to
+`report_spent_usage(variables, total)`, on this path and on the cancelled and abandoned paths
+below. `config()` reads it only when the call did not succeed, and sends the `$ld:ai:tokens:*`
+events once, after `$ld:ai:generation:error` and `$ld:ai:duration:total`. Pass the raw usage bag
+the success path returns, so `parse_usage` applies the same cache rule, or a `SpanUsage` whose
+input already includes the cache. A run that reported no usage reports nothing, and `config()`
+then sends no token events.
+
+### A cancelled run
+
+`asyncio.CancelledError` is a `BaseException`, so a timeout or `task.cancel()` walks past every
+`except Exception`. End whatever it left open from a `finally` with `end_unfinished_spans`. A
+cancelled run is a failed run: each span ends ERROR with `error.type` `cancelled` and
+`launchdarkly.run.cancelled` set to `True`, the root carries the usage the run had spent, and
+`config()` tracks `$ld:ai:generation:error` and `$ld:ai:duration:total` once. The
+`CancelledError` still propagates.
 
 ### The reported flag
 
@@ -393,8 +413,10 @@ A consumer that breaks out of the iteration, or throws inside the loop body, mak
 run its cleanup without ever entering the error path.
 
 Wrap each streaming generator in `try/finally`. End every span the run opened through
-`end_span_once`, which ends a span at most once and marks `launchdarkly.stream.abandoned` as
-`True`.
+`end_span_once`, which ends a span at most once. With `abandoned=True` it marks
+`launchdarkly.stream.abandoned` and `launchdarkly.run.cancelled` as `True` and sets ERROR with
+`error.type` `cancelled`. With `cancelled=True` (a `CancelledError` reached the generator) it does
+the same without the abandoned marker.
 
 `except Exception` does not catch this in Python. `GeneratorExit` inherits from `BaseException`.
 This is the single most likely thing to get wrong in the port.
@@ -424,10 +446,15 @@ The LangChain pair use `astream`. Whether their cleanup needs anything beyond `t
 not established. Check it while you are in each file, and say what you found rather than assuming
 it is fine.
 
-Leave an abandoned span at UNSET status. Do not set ERROR. Stopping early is a normal thing for a
-consumer to do, such as rendering enough of a response and moving on. Nothing failed. Marking it
-ERROR would also disagree with LaunchDarkly's own metrics, which record neither a success nor an
-error for an abandoned stream, so two dashboards would describe the same run differently.
+An abandoned stream is a failure. A caller that stops iterating, closes, or cancels the stream
+cancelled the run, so `config()` tracks `$ld:ai:generation:error` and `$ld:ai:duration:total`
+once, plus the tokens the handler reported through `report_spent_usage`, and the spans say the
+same thing: ERROR with `error.type` `cancelled`. A stream the caller closes after it received
+`done` succeeded and stays successful.
+
+`graph()` is not covered yet. Its own `launchdarkly.graph` span keeps the earlier teardown, marked
+and left UNSET, and graph nodes and judges track only an `Exception` as a failure, with no token
+events.
 
 ---
 

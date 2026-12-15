@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -15,7 +16,9 @@ from launchdarkly_ai_server import (
     NativeTool,
     ProviderHandler,
     _create_handler,
+    report_spent_usage,
     report_usage,
+    set_error_attributes,
     set_input_content_attributes,
     set_ld_span_attributes,
     set_model_identity_attributes,
@@ -127,6 +130,9 @@ def create_typesafe_handler(*, capture_content: bool | None = None) -> ProviderH
                 True,
                 messages=[text_message("user", json.dumps(state))],
             )
+        # The spend of a call that returned, read before anything that can raise, so a later
+        # failure still reports it to config().
+        spent: SpanUsage | None = None
         try:
             async with AsyncTypeSafeClient() as client:
                 response = await client.system_one(
@@ -137,6 +143,10 @@ def create_typesafe_handler(*, capture_content: bool | None = None) -> ProviderH
                     },
                     model=model_name or None,
                 )
+            usage = _usage_of(getattr(response, "usage", None))
+            spent = SpanUsage(
+                input=usage["input_tokens"], output=usage["output_tokens"]
+            )
             results = []
             for question in questions:
                 answer = _answer_for(response, question["key"])
@@ -149,12 +159,8 @@ def create_typesafe_handler(*, capture_content: bool | None = None) -> ProviderH
                     }
                 )
             output = typesafe_output(results)
-            usage = _usage_of(getattr(response, "usage", None))
-            span_usage = SpanUsage(
-                input=usage["input_tokens"], output=usage["output_tokens"]
-            )
-            set_usage_span_attributes(chat, span_usage)
-            set_usage_span_attributes(root, span_usage)
+            set_usage_span_attributes(chat, spent)
+            set_usage_span_attributes(root, spent)
             if capture:
                 set_output_content_attributes(
                     chat, True, [text_message("assistant", output)]
@@ -162,13 +168,29 @@ def create_typesafe_handler(*, capture_content: bool | None = None) -> ProviderH
             chat.set_status(Status(StatusCode.OK))
             root.set_status(Status(StatusCode.OK))
             return {"output": output, "usage": usage}
+        except asyncio.CancelledError as exc:
+            # A cancelled call is a failed call: config() tracks $ld:ai:generation:error for it.
+            for span in (chat, root):
+                span.set_attribute("launchdarkly.run.cancelled", True)
+                set_error_attributes(span, exc)
+                span.set_status(Status(StatusCode.ERROR, "cancelled"))
+            if spent is not None:
+                set_usage_span_attributes(root, spent)
+            raise
         except Exception as exc:
             chat.record_exception(exc)
             root.record_exception(exc)
+            set_error_attributes(chat, exc)
+            set_error_attributes(root, exc)
             chat.set_status(Status(StatusCode.ERROR, str(exc)))
             root.set_status(Status(StatusCode.ERROR, str(exc)))
+            if spent is not None:
+                set_usage_span_attributes(root, spent)
             raise
         finally:
+            if spent is not None:
+                # config() tracks these tokens only when the call failed or was cancelled.
+                report_spent_usage(variables, spent)
             chat.end()
             root.end()
 

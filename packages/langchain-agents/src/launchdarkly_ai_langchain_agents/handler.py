@@ -30,6 +30,7 @@ from launchdarkly_ai_server import (
     lang_chain_span_messages,
     lang_chain_span_usage,
     parse_template,
+    report_spent_usage,
     report_usage,
     set_input_content_attributes,
     set_output_content_attributes,
@@ -999,6 +1000,9 @@ def _create_langchain_agents_handler(
                 # The turns that completed were billed, the same reason the failure path reports
                 # them.
                 finish_root_span(open_root_span, config, span_callbacks.run_usage.total)
+            if span_callbacks.run_usage.reported:
+                # config() tracks these tokens only when the run failed or was cancelled.
+                report_spent_usage(vs, span_callbacks.run_usage.total)
             end_unfinished_spans(open_root_span)
 
     def _stream_impl(
@@ -1187,13 +1191,16 @@ async def _stream_gen(
         # A no-op on the success and failure paths, because both already ended their spans through
         # `ended`. On abandonment it is the only chance to close the tree, including any chat or
         # tool span whose LangChain end callback never fired, and to report what the completed
-        # turns already cost. An abandoned span is left UNSET rather than ERROR: stopping early is
-        # a normal thing for a consumer to do, and LaunchDarkly's own metrics record neither a
-        # success nor an error for it.
+        # turns already cost. An abandoned or cancelled span ends ERROR with error.type cancelled,
+        # matching the $ld:ai:generation:error config() tracks for the same run.
         if span is not None and id(span) not in ended:
             span_callbacks.abandon_open_spans(ended, cancelled=cancelled)
             if span_callbacks.run_usage.reported:
                 finish_root_span(span, config, span_callbacks.run_usage.total)
+        if span_callbacks.run_usage.reported:
+            # config() tracks these tokens only when the run failed, was cancelled or was
+            # abandoned.
+            report_spent_usage(variables, span_callbacks.run_usage.total)
         end_span_once(span, ended, abandoned=True, cancelled=cancelled)
 
 

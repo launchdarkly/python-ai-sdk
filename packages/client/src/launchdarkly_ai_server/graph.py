@@ -119,7 +119,7 @@ async def _build_graph(
 ) -> tuple[GraphDefinition, TrackData, Callable[..., Any], Any]:
     from .judges import run_judges
     from .lifecycle import extract_variation, get_client
-    from .tracking import _try_get_environment_id, execute_and_track
+    from .tracking import _execute_and_track, _try_get_environment_id
 
     result = await _fetch_graph_variation(key, context)
     # Convert once so all inner track() calls use an ldclient.Context object.
@@ -244,7 +244,7 @@ async def _build_graph(
         from_node: GraphNode | None = opts.get("from")
 
         try:
-            result = await execute_and_track(
+            result = await _execute_and_track(
                 config_key=node.key,
                 evaluated_value=node_values.get(node.key),
                 config=node.config,
@@ -256,6 +256,7 @@ async def _build_graph(
                 variables=opts.get("variables"),
                 graph_key=key,
                 history=opts.get("history"),
+                cancel_and_spent=False,
             )
             response = (
                 result["response"]
@@ -422,7 +423,7 @@ async def _build_graph(
         merged_tool_handlers = {**(tool_handlers or {}), **handoff_handlers}
 
         try:
-            result = await execute_and_track(
+            result = await _execute_and_track(
                 config_key=node.key,
                 evaluated_value=node_values.get(node.key),
                 config=routed_config,
@@ -434,6 +435,7 @@ async def _build_graph(
                 variables=opts.get("variables"),
                 graph_key=key,
                 history=opts.get("history"),
+                cancel_and_spent=False,
             )
             response = (
                 result["response"]
@@ -502,7 +504,7 @@ async def _build_graph(
         opts: dict[str, Any] | None = None,
         outcome: dict[str, Any] | None = None,
     ) -> AsyncGenerator[GraphStreamEvent, None]:
-        from .tracking import execute_and_stream
+        from .tracking import _execute_and_stream
 
         opts = opts or {}
         handlers: list[ProviderHandler] = options.get("handlers") or []
@@ -538,7 +540,7 @@ async def _build_graph(
             }
 
             projector = StableProjector()
-            async for event in execute_and_stream(
+            async for event in _execute_and_stream(
                 config_key=node.key,
                 evaluated_value=node_values.get(node.key),
                 config=node.config,
@@ -550,6 +552,7 @@ async def _build_graph(
                 variables=opts.get("variables"),
                 graph_key=key,
                 history=opts.get("history"),
+                cancel_and_spent=False,
             ):
                 for stable in projector.feed(event):
                     yield {
@@ -628,7 +631,7 @@ async def _build_graph(
         opts: dict[str, Any] | None = None,
         outcome: dict[str, Any] | None = None,
     ) -> AsyncGenerator[GraphStreamEvent, None]:
-        from .tracking import execute_and_stream
+        from .tracking import _execute_and_stream
 
         opts = opts or {}
         handlers: list[ProviderHandler] = options.get("handlers") or []
@@ -683,7 +686,7 @@ async def _build_graph(
             merged_tool_handlers = {**(tool_handlers or {}), **handoff_handlers}
 
             projector = StableProjector()
-            async for event in execute_and_stream(
+            async for event in _execute_and_stream(
                 config_key=node.key,
                 evaluated_value=node_values.get(node.key),
                 config=routed_config,
@@ -695,6 +698,7 @@ async def _build_graph(
                 variables=opts.get("variables"),
                 graph_key=key,
                 history=opts.get("history"),
+                cancel_and_spent=False,
             ):
                 for stable in projector.feed(event):
                     yield {
@@ -1342,7 +1346,16 @@ class GraphInstance:
             end_span_once(span, ended)
             raise
         finally:
-            end_span_once(span, ended, abandoned=True, cancelled=cancelled)
+            # The graph span keeps its own teardown: marked and left UNSET, because graph()
+            # tracks no failure for a cancelled or abandoned run. Only config() reports one.
+            if span is not None and id(span) not in ended:
+                span.set_attribute(
+                    "launchdarkly.run.cancelled"
+                    if cancelled
+                    else "launchdarkly.stream.abandoned",
+                    True,
+                )
+            end_span_once(span, ended)
 
 
 class _InternalGraphInstance(GraphInstance):

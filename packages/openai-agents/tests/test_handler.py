@@ -1308,10 +1308,11 @@ class TestCancellationEndsEverySpan:
         assert rec.names[1].startswith("chat ")
         assert all(s.ended == 1 for s in rec.spans)
 
-    async def test_a_cancelled_run_reports_unset_not_error(self) -> None:
-        # Nothing failed. The caller went away. ERROR would disagree with LaunchDarkly's own
-        # metrics, which record neither a success nor an error for a run that never finished.
+    async def test_a_cancelled_run_is_a_cancelled_failure(self) -> None:
+        # A cancelled run is a failed run: config() tracks $ld:ai:generation:error for it.
         import asyncio
+
+        from opentelemetry.trace import StatusCode
 
         async def never_returns(
             agent: Any, prompt: str, hooks: Any = None, **kw: Any
@@ -1331,8 +1332,119 @@ class TestCancellationEndsEverySpan:
                 await task
 
         for span in rec.spans:
-            assert span.statuses == []
+            assert span.statuses == [StatusCode.ERROR]
+            assert span.attributes["error.type"] == "cancelled"
             assert span.attributes["launchdarkly.run.cancelled"] is True
+
+
+class TestFailedAndCancelledRunsReportWhatTheySpent:
+    """A failed or cancelled run reports the tokens its completed turns spent, both on the
+    root and to config() through report_spent_usage, and its root carries error.type."""
+
+    @staticmethod
+    def _sink_variables() -> tuple[dict[str, Any], dict[str, Any]]:
+        from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY
+
+        sink: dict[str, Any] = {}
+        return sink, {_SPENT_USAGE_KEY: sink}
+
+    async def test_a_second_turn_failure_reports_the_first_turn(self) -> None:
+        class RateLimitError(Exception):
+            status_code = 429
+
+        turns = [
+            {"output": _text_output("a"), "usage": _usage(10, 5)},
+            {"error": RateLimitError("slow down")},
+        ]
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        agents_mod = _fake_agents_module(run=_make_run(turns))
+        with ctx, _patched_agents(agents_mod), pytest.raises(RateLimitError):
+            await create_openai_agents_handler()(CONFIG, "q", {}, variables)
+        assert sink["usage"] == {"input": 10, "output": 5, "total": 15}
+        assert rec.root.attributes["gen_ai.usage.input_tokens"] == 10
+        assert rec.root.attributes["error.type"] == "RateLimitError"
+        assert rec.root.attributes["http.response.status_code"] == 429
+        assert rec.named("chat ")[1].attributes["error.type"] == "RateLimitError"
+
+    async def test_the_sdk_aggregate_on_the_error_is_what_is_reported(self) -> None:
+        aggregate = SimpleNamespace(input_tokens=30, output_tokens=9)
+        error = RuntimeError("max turns")
+        error.run_data = SimpleNamespace(  # type: ignore[attr-defined]
+            context_wrapper=SimpleNamespace(usage=aggregate)
+        )
+        turns = [
+            {"output": _text_output("a"), "usage": _usage(10, 5)},
+            {"error": error},
+        ]
+        sink, variables = self._sink_variables()
+        ctx, _rec = _recording()
+        agents_mod = _fake_agents_module(run=_make_run(turns))
+        with ctx, _patched_agents(agents_mod), pytest.raises(RuntimeError):
+            await create_openai_agents_handler()(CONFIG, "q", {}, variables)
+        assert sink["usage"] == {"input": 30, "output": 9, "total": 39}
+
+    async def test_a_first_turn_failure_reports_nothing(self) -> None:
+        turns = [{"error": ValueError("bad request")}]
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        agents_mod = _fake_agents_module(run=_make_run(turns))
+        with ctx, _patched_agents(agents_mod), pytest.raises(ValueError):
+            await create_openai_agents_handler()(CONFIG, "q", {}, variables)
+        assert sink == {}
+        assert rec.root.attributes["error.type"] == "ValueError"
+        assert "gen_ai.usage.input_tokens" not in rec.root.attributes
+
+    async def test_a_run_cancelled_after_its_first_turn_reports_it(self) -> None:
+        import asyncio
+
+        async def run(agent: Any, prompt: str, hooks: Any = None, **kw: Any) -> Any:
+            await _drive_turns(
+                hooks,
+                agent,
+                prompt,
+                [{"output": _text_output("a"), "usage": _usage(7, 2)}],
+            )
+            await hooks.on_llm_start(MagicMock(), agent, agent.instructions, prompt)
+            await asyncio.sleep(3600)
+
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        agents_mod = _fake_agents_module(run=run)
+        with ctx, _patched_agents(agents_mod):
+            task = asyncio.create_task(
+                create_openai_agents_handler()(CONFIG, "q", {}, variables)
+            )
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert sink["usage"] == {"input": 7, "output": 2, "total": 9}
+        assert rec.root.attributes["gen_ai.usage.input_tokens"] == 7
+        assert rec.root.attributes["error.type"] == "cancelled"
+
+    async def test_an_abandoned_stream_reports_the_turns_it_completed(self) -> None:
+        turns = [
+            {"deltas": ["a"], "output": _text_output("a"), "usage": _usage(4, 6)},
+            {"deltas": ["b", "c"], "output": _text_output("bc")},
+        ]
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        agents_mod = _fake_agents_module(run_streamed=_make_run_streamed(turns, "bc"))
+        with ctx, _patched_agents(agents_mod):
+            gen = await create_openai_agents_handler().stream(
+                CONFIG, "q", {}, variables
+            )
+            seen = 0
+            async for event in gen:
+                if event.get("type") == "TEXT_MESSAGE_CONTENT":
+                    seen += 1
+                    if seen == 2:
+                        break
+            await gen.aclose()
+        assert sink["usage"] == {"input": 4, "output": 6, "total": 10}
+        assert rec.root.attributes["gen_ai.usage.input_tokens"] == 4
+        assert rec.root.attributes["error.type"] == "cancelled"
 
 
 # ---------------------------------------------------------------------------
@@ -1657,7 +1769,7 @@ class TestStreaming:
                 pass
         assert [s.ended for s in rec.spans] == [1] * len(rec.spans)
 
-    async def test_an_abandoned_stream_ends_every_span_but_stays_unset(self) -> None:
+    async def test_an_abandoned_stream_ends_every_span_as_cancelled(self) -> None:
         from opentelemetry.trace import StatusCode
 
         ctx, rec = _recording()
@@ -1677,12 +1789,16 @@ class TestStreaming:
             await gen.aclose()
 
         assert [s.ended for s in rec.spans] == [1] * len(rec.spans)
+        # A caller that stops reading cancelled the run: config() tracks
+        # $ld:ai:generation:error for it, so every open span ends ERROR with error.type cancelled.
         assert rec.root.attributes["launchdarkly.stream.abandoned"] is True
-        assert StatusCode.ERROR not in rec.root.statuses
+        assert rec.root.attributes["launchdarkly.run.cancelled"] is True
+        assert rec.root.attributes["error.type"] == "cancelled"
+        assert StatusCode.ERROR in rec.root.statuses
         assert rec.root.exceptions == []
-        # The chat span left open by the abandoned turn is also ended cleanly, not failed.
         chat = rec.named("chat ")[0]
-        assert StatusCode.ERROR not in chat.statuses
+        assert StatusCode.ERROR in chat.statuses
+        assert chat.attributes["error.type"] == "cancelled"
         # Cancelling the vendor's own run is the other half of teardown: ending our span does not
         # stop the Runner's background task from spending more tokens.
         assert streamed_holder["streamed"].cancelled is True

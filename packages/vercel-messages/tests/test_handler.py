@@ -13,6 +13,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from opentelemetry.trace import StatusCode
 
 import launchdarkly_ai_vercel_messages.handler as handler_mod
 import launchdarkly_ai_vercel_messages.spans as spans_mod
@@ -670,6 +671,8 @@ class TestUsageAndStreaming:
             await create_vercel_messages_handler()(CONFIG, "hello")
         for span in (root, model):
             span.set_attribute.assert_any_call("launchdarkly.run.cancelled", True)
+            span.set_attribute.assert_any_call("error.type", "cancelled")
+            span.set_status.assert_any_call(StatusCode.ERROR, "cancelled")
             span.end.assert_called_once()
             span.record_exception.assert_not_called()
 
@@ -689,6 +692,8 @@ class TestUsageAndStreaming:
                 pass
         for span in (root, model):
             span.set_attribute.assert_any_call("launchdarkly.run.cancelled", True)
+            span.set_attribute.assert_any_call("error.type", "cancelled")
+            span.set_status.assert_any_call(StatusCode.ERROR, "cancelled")
             assert "launchdarkly.stream.abandoned" not in [
                 call.args[0] for call in span.set_attribute.call_args_list
             ]
@@ -718,6 +723,140 @@ class TestUsageAndStreaming:
         assert attributes["gen_ai.system"] == "anthropic"
         assert attributes["gen_ai.provider.name"] == "anthropic"
         assert attributes["gen_ai.request.model"] == "anthropic/claude-sonnet-4"
+
+
+_TOOL_CONFIG: dict[str, Any] = {
+    **CONFIG,
+    "tools": {"weather": {"description": "Get weather", "parameters": {}}},
+}
+_CALL = SimpleNamespace(tool_call_id="tc-1", tool_name="weather", tool_args={})
+
+
+class _RaisingContext:
+    def __init__(self, error: BaseException) -> None:
+        self._error = error
+
+    async def __aenter__(self) -> None:
+        raise self._error
+
+    async def __aexit__(self, *_args: Any) -> None:
+        return None
+
+
+def _sink() -> tuple[dict[str, Any], dict[str, Any]]:
+    from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY
+
+    sink: dict[str, Any] = {}
+    return sink, {_SPENT_USAGE_KEY: sink}
+
+
+def _attr_names(span: MagicMock) -> list[str]:
+    return [c.args[0] for c in span.set_attribute.call_args_list]
+
+
+class TestFailedAndCancelledRunsReportWhatTheySpent:
+    """A failed, cancelled or abandoned run reports the tokens its finished turns spent,
+    on the root and to config() through report_spent_usage."""
+
+    @pytest.mark.asyncio
+    async def test_a_second_turn_failure_reports_the_first_turn(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        class RateLimitError(Exception):
+            status_code = 429
+
+        ai_runtime.stream.side_effect = [
+            FakeStream(text="", tool_calls=[_CALL], input_tokens=10, output_tokens=4),
+            _RaisingContext(RateLimitError("slow down")),
+        ]
+        sink, variables = _sink()
+        root = MagicMock()
+        with (
+            patch.object(handler_mod, "start_root_span", return_value=root),
+            pytest.raises(RateLimitError),
+        ):
+            await create_vercel_messages_handler()(
+                _TOOL_CONFIG,
+                "hi",
+                {"weather": AsyncMock(return_value="sun")},
+                variables,
+            )
+        assert sink["usage"] == {"input": 10, "output": 4, "total": 14}
+        root.set_attribute.assert_any_call("gen_ai.usage.input_tokens", 10)
+        root.set_attribute.assert_any_call("error.type", "RateLimitError")
+        root.set_attribute.assert_any_call("http.response.status_code", 429)
+
+    @pytest.mark.asyncio
+    async def test_a_first_turn_failure_reports_nothing(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        ai_runtime.stream.return_value = _RaisingContext(ValueError("bad"))
+        sink, variables = _sink()
+        root = MagicMock()
+        with (
+            patch.object(handler_mod, "start_root_span", return_value=root),
+            pytest.raises(ValueError),
+        ):
+            await create_vercel_messages_handler()(CONFIG, "hi", None, variables)
+        assert sink == {}
+        root.set_attribute.assert_any_call("error.type", "ValueError")
+        assert "gen_ai.usage.input_tokens" not in _attr_names(root)
+
+    @pytest.mark.asyncio
+    async def test_a_run_cancelled_after_its_first_turn_reports_it(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        ai_runtime.stream.side_effect = [
+            FakeStream(text="", tool_calls=[_CALL], input_tokens=7, output_tokens=2),
+            _CancelledContext(),
+        ]
+        sink, variables = _sink()
+        root = MagicMock()
+        with (
+            patch.object(handler_mod, "start_root_span", return_value=root),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await create_vercel_messages_handler()(
+                _TOOL_CONFIG,
+                "hi",
+                {"weather": AsyncMock(return_value="sun")},
+                variables,
+            )
+        assert sink["usage"] == {"input": 7, "output": 2, "total": 9}
+        root.set_attribute.assert_any_call("gen_ai.usage.input_tokens", 7)
+        root.set_attribute.assert_any_call("error.type", "cancelled")
+        root.end.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_an_abandoned_stream_reports_the_turns_it_completed(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        ai_runtime.stream.side_effect = [
+            FakeStream(text="", tool_calls=[_CALL], input_tokens=4, output_tokens=6),
+            FakeStream([TextDelta("a"), TextDelta("b")]),
+        ]
+        sink, variables = _sink()
+        root = MagicMock()
+        with patch.object(handler_mod, "start_root_span", return_value=root):
+            stream = await create_vercel_messages_handler().stream(
+                _TOOL_CONFIG,
+                "hi",
+                {"weather": AsyncMock(return_value="sun")},
+                variables,
+            )
+            seen = 0
+            async for event in stream:
+                if event.get("type") == "chunk" and event.get("text") == "a":
+                    seen += 1
+                    break
+            await stream.aclose()
+        assert seen == 1
+        assert sink["usage"] == {"input": 4, "output": 6, "total": 10}
+        root.set_attribute.assert_any_call("launchdarkly.stream.abandoned", True)
+        root.set_attribute.assert_any_call("launchdarkly.run.cancelled", True)
+        root.set_attribute.assert_any_call("error.type", "cancelled")
+        root.set_status.assert_any_call(StatusCode.ERROR, "cancelled")
+        root.end.assert_called_once()
 
 
 class _CancelledContext:

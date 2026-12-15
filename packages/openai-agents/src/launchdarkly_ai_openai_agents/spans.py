@@ -28,6 +28,7 @@ from launchdarkly_ai_server import (
     SpanUsage,
     ToolDefinitionInput,
     number_or_zero,
+    set_error_attributes,
     set_ld_span_attributes,
     set_model_identity_attributes,
     set_usage_span_attributes,
@@ -176,7 +177,8 @@ def mark_ok(span: Any) -> None:
 
 
 def fail_span(span: Any, error: BaseException, tracker: set[int] | None = None) -> None:
-    """Records the exception, sets ERROR, and ends the span.
+    """Records the exception, sets ERROR with ``error.type`` (and the HTTP status, when the error
+    has one), and ends the span.
 
     *tracker* is passed only from the streaming path, where a ``finally`` may race this to the
     same span; elsewhere there is exactly one end and the tracker is unnecessary.
@@ -184,6 +186,7 @@ def fail_span(span: Any, error: BaseException, tracker: set[int] | None = None) 
     if span is None:
         return
     span.record_exception(error)
+    set_error_attributes(span, error)
     span.set_status(SpanStatusCode.ERROR, str(error))
     if tracker is not None:
         from launchdarkly_ai_server import end_span_once

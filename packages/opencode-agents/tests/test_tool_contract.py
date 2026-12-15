@@ -39,6 +39,7 @@ from launchdarkly_ai_opencode_agents import (
     OpenCodeApplyPatch,
     OpenCodeBash,
     OpenCodeEdit,
+    OpenCodeSessionError,
     OpenCodeSkill,
     OpenCodeWebFetch,
     OpenCodeWrite,
@@ -84,6 +85,13 @@ VARIATION: dict[str, Any] = {
     "instructions": "Be brief.",
     "_ldMeta": {"enabled": True, "variationKey": "v1", "version": 1, "mode": "agent"},
 }
+
+
+def _sink() -> tuple[dict[str, Any], dict[str, Any]]:
+    from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY
+
+    sink: dict[str, Any] = {}
+    return sink, {_SPENT_USAGE_KEY: sink}
 
 
 def bus(kind: str, **properties: Any) -> dict[str, Any]:
@@ -813,12 +821,16 @@ class TestToolSpans:
         chat_spans = [s for s in tracer.spans if s.name.startswith("chat ")]
         assert len(chat_spans) == 1
         assert chat_spans[0].attributes.get("launchdarkly.run.cancelled") is True
+        assert chat_spans[0].attributes.get("error.type") == "cancelled"
+        assert chat_spans[0].status == SpanStatusCode.ERROR
         assert "launchdarkly.stream.abandoned" not in chat_spans[0].attributes
         roots = [s for s in tracer.spans if s.name == "invoke_agent"]
         assert roots[0].attributes.get("launchdarkly.run.cancelled") is True
+        assert roots[0].attributes.get("error.type") == "cancelled"
+        assert roots[0].status == SpanStatusCode.ERROR
         assert "launchdarkly.stream.abandoned" not in roots[0].attributes
 
-    async def test_abandoning_the_stream_marks_open_spans_abandoned_not_failed(
+    async def test_abandoning_the_stream_fails_open_spans_as_cancelled(
         self, monkeypatch: pytest.MonkeyPatch, mock_ld_client: MagicMock
     ) -> None:
         tracer = self._tracer(monkeypatch)
@@ -841,4 +853,124 @@ class TestToolSpans:
         span = tool_spans[0]
         assert span.ended == 1
         assert span.attributes.get("launchdarkly.stream.abandoned") is True
+        assert span.attributes.get("launchdarkly.run.cancelled") is True
+        assert span.attributes.get("error.type") == "cancelled"
+        assert span.status == SpanStatusCode.ERROR
         assert span.exceptions == []
+        roots = [s for s in tracer.spans if s.name == "invoke_agent"]
+        assert roots[0].attributes.get("launchdarkly.stream.abandoned") is True
+        assert roots[0].attributes.get("error.type") == "cancelled"
+        assert roots[0].status == SpanStatusCode.ERROR
+        assert roots[0].ended == 1
+
+    async def test_a_failure_after_a_completed_message_reports_its_tokens(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tracer = self._tracer(monkeypatch)
+        sink, variables = _sink()
+        handler, _script = playing(
+            [
+                assistant_open("m1"),
+                assistant_completed("m1", tokens={"input": 10, "output": 5}),
+                bus("session.error", error={"name": "ProviderError"}),
+            ]
+        )
+        with pytest.raises(OpenCodeSessionError):
+            await _drain(await handler.stream({}, "hi", None, variables))
+        assert sink["usage"] == {"input": 10, "output": 5, "total": 15}
+        root = next(s for s in tracer.spans if s.name == "invoke_agent")
+        assert root.attributes["gen_ai.usage.input_tokens"] == 10
+        assert root.attributes["error.type"] == "OpenCodeSessionError"
+        assert root.status == SpanStatusCode.ERROR
+
+    async def test_a_failure_before_any_message_completes_reports_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tracer = self._tracer(monkeypatch)
+        sink, variables = _sink()
+        handler, _script = playing(
+            [
+                assistant_open("m1"),
+                bus("session.error", error={"name": "ProviderError"}),
+            ]
+        )
+        with pytest.raises(OpenCodeSessionError):
+            await _drain(await handler.stream({}, "hi", None, variables))
+        assert sink == {}
+        root = next(s for s in tracer.spans if s.name == "invoke_agent")
+        assert "gen_ai.usage.input_tokens" not in root.attributes
+
+    async def test_a_rejected_message_carries_its_http_status(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from launchdarkly_ai_opencode_agents.spans import fail_span
+
+        tracer = self._tracer(monkeypatch)
+        span = tracer.start_span("invoke_agent")
+        fail_span(span, OpenCodeHTTPError("POST /session -> 400", status_code=400))
+        assert span.attributes["error.type"] == "OpenCodeHTTPError"
+        assert span.attributes["http.response.status_code"] == 400
+        assert span.status == SpanStatusCode.ERROR
+
+    async def test_an_abandoned_stream_reports_the_messages_it_completed(
+        self, monkeypatch: pytest.MonkeyPatch, mock_ld_client: MagicMock
+    ) -> None:
+        tracer = self._tracer(monkeypatch)
+        sink, variables = _sink()
+        handler, _script = playing(
+            [
+                assistant_open("m1"),
+                assistant_completed("m1", tokens={"input": 4, "output": 6}),
+                assistant_open("m2"),
+                tool_part("c1", "running", name="bash", raw_input={"command": "sleep"}),
+            ],
+        )
+        agen = (
+            await handler.stream(
+                _CONFIG_WITH_TOOLS,
+                "hi",
+                _wrapped({"run_shell": OpenCodeBash}),
+                variables,
+            )
+        ).__aiter__()
+        async for event in agen:
+            if event.get("type") == "TOOL_CALL_START":
+                break
+        await agen.aclose()
+        assert sink["usage"] == {"input": 4, "output": 6, "total": 10}
+        root = next(s for s in tracer.spans if s.name == "invoke_agent")
+        assert root.attributes["gen_ai.usage.input_tokens"] == 4
+        assert root.attributes["error.type"] == "cancelled"
+
+    async def test_a_cancelled_run_reports_the_messages_it_completed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import launchdarkly_ai_opencode_agents.handler as handler_mod
+
+        tracer = self._tracer(monkeypatch)
+        sink, variables = _sink()
+        reached = asyncio.Event()
+
+        async def hanging(created: Any, **_kwargs: Any) -> Any:
+            # One message completed, then the session hangs until cancelled.
+            created.usage = {"input_tokens": 7, "output_tokens": 2}
+            reached.set()
+            await asyncio.sleep(3600)
+            yield {}  # pragma: no cover
+
+        monkeypatch.setattr(handler_mod, "_reduce_session", hanging)
+        handler, _script = playing([])
+
+        async def consume() -> None:
+            await _drain(await handler.stream({}, "hi", None, variables))
+
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(reached.wait(), timeout=10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert sink["usage"] == {"input": 7, "output": 2, "total": 9}
+        root = next(s for s in tracer.spans if s.name == "invoke_agent")
+        assert root.attributes["gen_ai.usage.input_tokens"] == 7
+        assert root.attributes["error.type"] == "cancelled"
+        assert root.attributes["launchdarkly.run.cancelled"] is True
