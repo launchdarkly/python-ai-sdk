@@ -521,6 +521,19 @@ class _ResolvedClaudeHooks:
             else:
                 state.run.unfinished()
 
+    def _settle_denied(self, input_data: Any, tool_use_id: str | None) -> None:
+        """A denied call never runs, and Claude Code may fire no Post hook for it,
+        so it is settled here: the max-turns check must not wait for it."""
+        state = self._state(input_data)
+        if state is None:
+            return
+        use_id = str(input_data.get("tool_use_id") or tool_use_id or "")
+        state.settled.add(use_id)
+        if self._max_turns is not None:
+            _spawn(
+                self._check_max_turns(state, input_data.get("transcript_path"), use_id)
+            )
+
     async def _pre_tool_use(
         self, input_data: Any, tool_use_id: str | None, context: Any
     ) -> dict[str, Any]:
@@ -531,6 +544,7 @@ class _ResolvedClaudeHooks:
                 # MCP server's tools out of the model's tools, so the variation's
                 # selection is enforced here. The app's own hooks ran first, and a
                 # deny they return stands.
+                self._settle_denied(input_data, tool_use_id)
                 return _DENIED
         except Exception:
             logger.warning("Code-defined tool selection failed", exc_info=True)

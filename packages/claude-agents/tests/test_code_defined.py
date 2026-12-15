@@ -449,6 +449,33 @@ class TestRows:
         )
         assert seen == ["mcp__tools__lookup", "mcp__tools__other"]
 
+    async def test_a_denied_call_on_the_last_turn_still_ends_at_max_turns(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        """A denied call never runs and may get no Post hook, so it counts as
+        settled: the run still ends with ``error_max_turns``."""
+        client = _client(
+            _variation(
+                "b",
+                tools={"add": {"name": "add", "type": "function", "parameters": {}}},
+            )
+        )
+        session = Session(await _resolve(_code_options(max_turns=1)), tmp_path)
+        await session.prompt("go")
+        session.write(_assistant("msg_1", _tool_use("tu1", "mcp__tools__lookup", {})))
+        answer = await session._ours("PreToolUse")(
+            session._input(
+                "PreToolUse", tool_name="mcp__tools__lookup", tool_use_id="tu1"
+            ),
+            "tu1",
+            {},
+        )
+        assert answer["hookSpecificOutput"]["permissionDecision"] == "deny"
+        await _settle()
+        assert _names(client).count("$ld:ai:generation:error") == 1
+        (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        assert root.attributes["error.type"] == "error_max_turns"
+
     async def test_the_linked_variation_denies_nothing(self, tmp_path: Path) -> None:
         _client(
             _variation(
