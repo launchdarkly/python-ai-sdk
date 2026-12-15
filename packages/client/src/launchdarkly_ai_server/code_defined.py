@@ -183,10 +183,14 @@ def _mark_error(
 #: variation's.
 DRIFT_ATTRIBUTE = "launchdarkly.code.drift"
 
-#: How long after a run's success signal its judges and shadows start. A framework
-#: fires its end hook before its runner returns to the application, and no hook
-#: reports that return, so the work waits briefly on the loop instead of starting
-#: inside the runner's own unwinding so the result returns before any judge runs.
+#: How long after a run's success signal its judges and shadows start, for a form
+#: that does not hold its run (:meth:`_Run.hold_after_success`). OpenAI Agents holds
+#: its run until the Runner returns. For the prompt form (``track`` returning) and
+#: Claude (``Stop``, then the transcript read) the success signal is already the
+#: run's end, and the delay only keeps the work off the caller's own unwinding.
+#: LangChain reports nothing after the root chain's end callback, which it
+#: dispatches while ``ainvoke`` is still unwinding, so there the delay is all there
+#: is.
 _AFTER_RUN_DELAY_S = 0.01
 
 _DEFAULT_SHADOW_TIMEOUT_SECONDS = 30.0
@@ -298,7 +302,10 @@ async def _wait_for_background_for_testing() -> None:
     from .shadows import _wait_for_shadows_for_testing
 
     while _background:
-        await asyncio.gather(*list(_background), return_exceptions=True)
+        pending = [task for task in _background if not task.done()]
+        _background.difference_update(task for task in list(_background) if task.done())
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
     await _wait_for_shadows_for_testing()
 
 
@@ -745,8 +752,10 @@ class _Tracker:
         own_handler: ProviderHandler | None = None,
         tools_available: Sequence[str] = (),
         system_prompt: str | None = None,
+        after_success_delay_s: float = _AFTER_RUN_DELAY_S,
     ) -> None:
         self.resolution = resolution
+        self.after_success_delay_s = after_success_delay_s
         self.tracer_name = tracer_name
         self.provider = provider
         self.legacy_system = legacy_system
@@ -814,6 +823,8 @@ class _Run:
         #: turns the run completed here, so their usage and spans are reported. It
         #: must return promptly (the Claude form reads its transcript file once).
         self.before_end: Callable[[], None] | None = None
+        #: Set by :meth:`hold_after_success`: judges and shadows wait for it.
+        self._run_returned: asyncio.Event | None = None
         self._children: dict[str, Any] = {}
         self._tool_slots: dict[str, int] = {}
         self._invocations: list[ToolInvocation] = []
@@ -1116,8 +1127,34 @@ class _Run:
 
     # ── after success ──
 
+    def hold_after_success(self) -> None:
+        """Makes judges and shadows wait for :meth:`release_after_success`, for a
+        package that sees when the framework's runner really returns. Call it before
+        the run succeeds."""
+        if self._run_returned is None:
+            self._run_returned = asyncio.Event()
+
+    def release_after_success(self) -> None:
+        """The framework's runner is returning: judges and shadows may start. They
+        run on the loop, so they start only once the runner's caller next yields."""
+        if self._run_returned is not None:
+            self._run_returned.set()
+
+    async def _wait_for_runner(self) -> None:
+        held = self._run_returned
+        if held is None:
+            await asyncio.sleep(self.tracker.after_success_delay_s)
+            return
+        try:
+            # Bounded by the run's own timeout, in case the end signal never comes.
+            await asyncio.wait_for(
+                held.wait(), self.tracker.resolution.options.run_timeout_seconds
+            )
+        except TimeoutError:
+            logger.debug("A run's end signal never came; starting its judges")
+
     async def _after_success(self, output: Any, judge_output: bool) -> None:
-        await asyncio.sleep(_AFTER_RUN_DELAY_S)
+        await self._wait_for_runner()
         try:
             await self._judges(output, judge_output)
         except Exception:
@@ -1468,6 +1505,7 @@ def _tracker_for(
     own_handler: ProviderHandler | None = None,
     tools_available: Sequence[str] = (),
     system_prompt: str | None = None,
+    after_success_delay_s: float = _AFTER_RUN_DELAY_S,
 ) -> _Tracker:
     """The tracking for a tracked row, for a package's object form."""
     return _Tracker(
@@ -1478,6 +1516,7 @@ def _tracker_for(
         own_handler=own_handler,
         tools_available=tools_available,
         system_prompt=system_prompt,
+        after_success_delay_s=after_success_delay_s,
     )
 
 

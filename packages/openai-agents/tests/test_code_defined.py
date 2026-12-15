@@ -1056,6 +1056,73 @@ class TestJudges:
         assert scores and scores[0][1] == 0.9
         assert scores[0][0]["runId"] == success["runId"]
 
+    @pytest.mark.parametrize("streamed", [False, True])
+    async def test_no_judge_runs_before_the_runner_returns(
+        self, streamed: bool
+    ) -> None:
+        """The Runner does 50 ms of work after the copy's last hook (a RunConfig
+        output guardrail): a fixed delay would start the judge inside it, the
+        Runner's return does not."""
+        from agents import GuardrailFunctionOutput, output_guardrail
+
+        guarded: list[float] = []
+
+        @output_guardrail
+        async def slow(ctx: Any, agent: Any, output: Any) -> Any:
+            await asyncio.sleep(0.05)
+            guarded.append(time.monotonic())
+            return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+        _client(_judged_variation(), variations={"judge": JUDGE})
+        calls: list[float] = []
+        agent = await _resolve(handlers=[_judge_handler(calls)])
+        provider = ScriptedProvider()
+        _CURRENT[0] = provider
+        run_config = RunConfig(
+            model_provider=provider, tracing_disabled=True, output_guardrails=[slow]
+        )
+        if streamed:
+            result = Runner.run_streamed(agent, "hi", run_config=run_config)
+            async for _event in result.stream_events():
+                pass
+        else:
+            await Runner.run(agent, "hi", run_config=run_config)
+        returned = time.monotonic()
+        if not streamed:
+            assert calls == []
+        await _settle()
+        assert len(calls) == 1
+        # After the Runner's last work, and promptly once it ended.
+        assert calls[0] > guarded[0]
+        assert calls[0] - guarded[0] < 0.05
+        if not streamed:
+            assert calls[0] >= returned
+
+    async def test_after_a_handoff_the_judge_waits_for_the_whole_run(self) -> None:
+        """The copy hands off and its run succeeds, but the Runner goes on with the
+        other agent for 50 ms: the judge starts only once the Runner returns."""
+        _client(_judged_variation(), variations={"judge": JUDGE})
+        calls: list[float] = []
+        provider = ScriptedProvider()
+        other = Agent(name="b", instructions="B", model="fake-slow")
+        code = _code_agent(handoffs=[other])
+        agent = await _resolve(code, handlers=[_judge_handler(calls)])
+
+        original = provider.script
+
+        def script(model: str, input: Any) -> list[Any]:
+            if model == "fake-code":
+                return [_message("handing off"), _call("transfer_to_b", call_id="h1")]
+            return original(model, input)
+
+        provider.script = script  # type: ignore[method-assign]
+        provider.delay = 0.05
+        await Runner.run(agent, "hi", run_config=_run_config(provider))
+        returned = time.monotonic()
+        assert calls == []
+        await _settle()
+        assert len(calls) == 1 and calls[0] >= returned
+
     async def test_deferred_judges_hand_over_tasks_with_the_same_events(self) -> None:
         from launchdarkly_ai_server import run_judge
 

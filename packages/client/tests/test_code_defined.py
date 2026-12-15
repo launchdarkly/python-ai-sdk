@@ -590,6 +590,33 @@ class TestJudgesAndShadows:
         assert calls == []
 
 
+class TestRunEndGate:
+    async def test_a_held_run_waits_for_its_release(self) -> None:
+        _client(_variation())
+        run = (await _resolve())._tracker.start_run()
+        run.hold_after_success()
+        waiter = asyncio.create_task(run._wait_for_runner())
+        await asyncio.sleep(0.03)
+        assert not waiter.done()
+        run.release_after_success()
+        await asyncio.wait_for(waiter, 0.1)
+
+    async def test_a_held_run_is_bounded_by_its_timeout(self) -> None:
+        _client(_variation())
+        run = (await _resolve(run_timeout_seconds=0.05))._tracker.start_run()
+        run.hold_after_success()
+        started = time.monotonic()
+        await run._wait_for_runner()
+        assert 0.04 <= time.monotonic() - started < 0.5
+
+    async def test_an_unheld_run_waits_only_the_short_delay(self) -> None:
+        _client(_variation())
+        run = (await _resolve())._tracker.start_run()
+        started = time.monotonic()
+        await run._wait_for_runner()
+        assert time.monotonic() - started < 0.05
+
+
 class TestUsageAndShutdown:
     async def test_usage_reported_once_and_track_reports_nothing(self) -> None:
         client = _client(_variation())

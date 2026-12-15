@@ -412,6 +412,7 @@ class _RunState:
         #: The Runner's agent span for this run, whose finish ends the run
         #: (``runner_spans``), and what the Runner set on it.
         self.agent_span: Any = None
+        self.task_span: Any = None
         self.span_error_type: str | None = None
         self.span_error_message: str | None = None
         #: ``on_end`` fired; the run succeeds when the agent span finishes cleanly.

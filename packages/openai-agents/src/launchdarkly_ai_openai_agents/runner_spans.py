@@ -33,6 +33,9 @@ logger = logging.getLogger("launchdarkly_ai_openai_agents.runner_spans")
 #: Agent spans of tracked runs, by identity. Spans have ``__slots__`` and no weak
 #: references, so each entry holds its span and is removed when the run ends.
 _watched: dict[int, tuple[Any, _ResolvedAgentHooks, _RunState]] = {}
+#: Task spans (one per ``Runner.run``) whose finish releases the judges and shadows
+#: of the tracked runs inside it: the Runner finishes it last, just before it returns.
+_returns: dict[int, tuple[Any, list[Any]]] = {}
 _installed = False
 
 #: The ``SpanError`` message the Runner sets on the agent span at max turns.
@@ -84,12 +87,19 @@ def _wrap_finish(cls: Any) -> None:
         # change it, but this keeps the read next to the Runner's own frame.
         error = sys.exc_info()[1]
         original(self, reset_current)
+        returning = _returns.get(id(self))
+        if returning is not None and returning[0] is self:
+            del _returns[id(self)]
+            for run in returning[1]:
+                run.release_after_success()
         entry = _watched.get(id(self))
         if entry is None or entry[0] is not self:
             return
         del _watched[id(self)]
         try:
             entry[1]._agent_span_finished(entry[2], _runs_error(error))
+            if entry[2].task_span is None:
+                entry[2].run.release_after_success()
         except Exception:
             logger.warning("Code-defined tracking failed at a run's end", exc_info=True)
 
@@ -145,6 +155,13 @@ def watch(hooks: _ResolvedAgentHooks, state: _RunState, agent_name: str) -> None
         if isinstance(data, AgentSpanData) and data.name == agent_name:
             state.agent_span = span
             _watched[id(span)] = (span, hooks, state)
+            state.task_span = _task_span_above(span)
+            if state.task_span is not None:
+                entry = _returns.setdefault(id(state.task_span), (state.task_span, []))
+                entry[1].append(state.run)
+            # Judges and shadows wait for the Runner to return (``_returns``), or
+            # for the agent span when no task span was found.
+            state.run.hold_after_success()
             return
         token = getattr(span, "_prev_span_token", None)
         span = getattr(token, "old_value", None)
@@ -153,7 +170,25 @@ def watch(hooks: _ResolvedAgentHooks, state: _RunState, agent_name: str) -> None
             return
 
 
+def _task_span_above(span: Any) -> Any:
+    """The ``Runner.run`` task span the agent span runs in, if any."""
+    try:
+        from agents.tracing.span_data import TaskSpanData
+    except ImportError:  # pragma: no cover - defensive
+        return None
+    for _ in range(8):
+        token = getattr(span, "_prev_span_token", None)
+        span = getattr(token, "old_value", None)
+        if span is None or not hasattr(span, "span_data"):
+            return None
+        if isinstance(span.span_data, TaskSpanData):
+            return span
+    return None
+
+
 def unwatch(state: _RunState) -> None:
+    """Stops watching the run's agent span. Its task span stays watched: it
+    releases the run's judges and shadows when the Runner returns."""
     span = state.agent_span
     if span is None:
         return
