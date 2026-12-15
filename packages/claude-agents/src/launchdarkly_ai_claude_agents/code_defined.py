@@ -64,6 +64,8 @@ from launchdarkly_ai_server.code_defined import (
     _CannotRun,
     _check_drift,
     _config_instructions,
+    _defines_prompt,
+    _log_once,
     _mark_error,
     _options,
     _resolve,
@@ -170,18 +172,26 @@ async def resolve_claude_agent_options(
     if not resolution.tracked:
         return options
     try:
+        selection: _ToolSelection | None = None
         if resolution.source == "linked":
             resolution = _check_drift(
                 resolution, _code_prompt_text(options.system_prompt), options.model
             )
             changes: dict[str, Any] = {}
         else:
+            selection = await _tool_selection(
+                options,
+                resolution.config or {},
+                config_key=key,
+                variation_key=resolution.variation_key,
+            )
             changes = _variation_changes(
                 options,
                 resolution.config or {},
                 resolution.render_variables(),
                 config_key=key,
                 variation_key=resolution.variation_key,
+                selection=selection,
             )
     except _CannotRun as err:
         _cannot_run(resolution, str(err))
@@ -210,9 +220,7 @@ async def resolve_claude_agent_options(
         hooks = _ResolvedClaudeHooks(
             tracker,
             max_turns=changes.get("max_turns", options.max_turns),
-            deny=_unselected_tools(options, resolution.config or {})
-            if resolution.source != "linked"
-            else None,
+            deny=selection.denied if selection is not None else None,
         )
         changes["hooks"] = hooks.merged_into(options.hooks)
         copy = dataclasses.replace(options, **changes)
@@ -241,6 +249,7 @@ def _variation_changes(
     *,
     config_key: str,
     variation_key: str | None,
+    selection: _ToolSelection | None = None,
 ) -> dict[str, Any]:
     """The ``dataclasses.replace(options, **changes)`` arguments that apply *config*
     . Raises :class:`_CannotRun` for a provider other than Anthropic or Bedrock."""
@@ -252,7 +261,9 @@ def _variation_changes(
     text = _config_instructions(
         config, variables, config_key=config_key, variation_key=variation_key
     )
-    if text is not None:
+    if _defines_prompt(config):
+        # A variation that defines no prompt keeps the code's (§10.5).
+        text = text or ""
         code = options.system_prompt
         if isinstance(code, Mapping) and code.get("type") == "preset":
             changes["system_prompt"] = {**code, "append": text}
@@ -273,39 +284,8 @@ def _variation_changes(
         params["env"] = {**(options.env or {}), **params["env"]}
     changes.update(params)
 
-    config_tools = config.get("tools")
-    if isinstance(config_tools, Mapping):
-        keys = set(config_tools)
-
-        def selected(name: str) -> bool:
-            return name in keys or _bare_tool_name(name) in keys
-
-        allowed = list(options.allowed_tools or [])
-        code_tools = list(options.tools) if isinstance(options.tools, list) else []
-        changes["allowed_tools"] = [name for name in allowed if selected(name)]
-        # ``allowed_tools`` only pre-approves a tool; it stays offered to the model.
-        # So every code tool the variation does not select is also disallowed,
-        # which takes it out of the model's tools, and a code ``tools`` list (the
-        # built-in tools offered) is filtered the same way.
-        unselected = [name for name in [*allowed, *code_tools] if not selected(name)]
-        disallowed = list(options.disallowed_tools or [])
-        changes["disallowed_tools"] = disallowed + [
-            name for name in dict.fromkeys(unselected) if name not in disallowed
-        ]
-        if isinstance(options.tools, list):
-            changes["tools"] = [name for name in code_tools if selected(name)]
-        else:
-            # No list (unset, or a preset): Claude Code would offer its default
-            # built-in tools, which the selection could not otherwise remove. The
-            # built-ins offered become every selected name, also a default built-in
-            # the code never pre-approved (``Task``). A bare key can name a
-            # built-in and one of the code's MCP tools at once (``Read`` and
-            # ``mcp__x__Read``), so no key is left out: bundled Claude Code 2.1.316
-            # ignores a name in ``tools`` that is not a built-in. MCP tools come
-            # from the code's MCP servers, which are kept.
-            listed = [n for n in changes["allowed_tools"] if not n.startswith("mcp__")]
-            chosen = [str(k) for k in config_tools if not str(k).startswith("mcp__")]
-            changes["tools"] = list(dict.fromkeys([*listed, *chosen]))
+    if selection is not None:
+        changes.update(selection.changes())
     return changes
 
 
@@ -318,37 +298,195 @@ _DENIED: dict[str, Any] = {
 }
 
 
-def _unselected_tools(
-    options: ClaudeAgentOptions, config: AiConfigRep
-) -> Callable[[str], bool] | None:
-    """When the variation selects tools, a test for a tool call it did not select:
-    one of the code's listed tools, or any tool of the code's in-process SDK MCP
-    servers, outside the selection. ``None`` when the variation selects nothing."""
+def _qualified(name: str) -> tuple[str, str] | None:
+    """``(server, tool)`` of an ``mcp__<server>__<tool>`` name, or ``None``."""
+    if not name.startswith("mcp__"):
+        return None
+    server, sep, tool = name[len("mcp__") :].partition("__")
+    return (server, tool) if sep and server and tool else None
+
+
+async def _mcp_tools(options: ClaudeAgentOptions) -> dict[str, set[str]]:
+    """The code's MCP tools by short name: each short name with the qualified
+    ``mcp__<server>__<tool>`` names it has. Read from the tools of the code's
+    in-process SDK MCP servers (listed through the server, best effort) and from
+    every qualified name the code lists in ``allowed_tools``, ``tools`` or
+    ``disallowed_tools``."""
+    index: dict[str, set[str]] = {}
+
+    def add(qualified: str) -> None:
+        parts = _qualified(qualified)
+        if parts is not None:
+            index.setdefault(parts[1], set()).add(qualified)
+
+    for name in [
+        *(options.allowed_tools or []),
+        *(options.tools if isinstance(options.tools, list) else []),
+        *(options.disallowed_tools or []),
+    ]:
+        add(str(name))
+    servers = options.mcp_servers if isinstance(options.mcp_servers, Mapping) else {}
+    for server_name, server in servers.items():
+        if not (isinstance(server, Mapping) and server.get("type") == "sdk"):
+            continue
+        try:
+            import mcp.types as mcp_types
+
+            instance: Any = dict(server).get("instance")
+            handler = instance.request_handlers.get(mcp_types.ListToolsRequest)
+            if handler is None:
+                continue
+            listed = await handler(mcp_types.ListToolsRequest(method="tools/list"))
+            for tool in getattr(getattr(listed, "root", listed), "tools", []) or []:
+                add(f"mcp__{server_name}__{tool.name}")
+        except Exception:
+            logger.debug("Could not list the tools of MCP server %r", server_name)
+    return index
+
+
+class _ToolSelection:
+    """A variation's tool selection, applied to the code's Claude options.
+
+    A variation key selects a built-in by its name, and a custom tool on the code's
+    MCP servers by its short ``<tool>`` name or its qualified
+    ``mcp__<server>__<tool>`` name. A short name two servers define is ambiguous:
+    it selects neither, and only a qualified key does (logged once). When the code
+    enables skills, ``Skill`` stays selected, so a selection never turns skills
+    off."""
+
+    def __init__(
+        self,
+        options: ClaudeAgentOptions,
+        keys: set[str],
+        mcp_tools: dict[str, set[str]],
+        *,
+        config_key: str,
+        variation_key: str | None,
+    ) -> None:
+        self.options = options
+        self.keys = keys
+        self.mcp_tools = mcp_tools
+        self.skills = _offers_skill(options)
+        for key in sorted(keys):
+            if len(mcp_tools.get(key, ())) > 1:
+                _log_once(
+                    logging.WARNING,
+                    (config_key, "ambiguous_tool", variation_key, key),
+                    "Tool key %r of variation %r of AI Config %r names a tool on "
+                    "several MCP servers (%s); it selects none of them. Use the "
+                    "qualified mcp__<server>__<tool> key",
+                    key,
+                    variation_key,
+                    config_key,
+                    ", ".join(sorted(mcp_tools[key])),
+                )
+
+    def selected(self, name: str) -> bool:
+        if self.skills and (name == "Skill" or name.startswith("Skill(")):
+            return True
+        if name in self.keys:
+            return True
+        parts = _qualified(name)
+        if parts is None:
+            return False
+        short = parts[1]
+        if short not in self.keys:
+            return False
+        # The short key selects this tool only when no other server has one by
+        # that name.
+        return self.mcp_tools.get(short, {name}) <= {name}
+
+    def denied(self, name: str) -> bool:
+        """A tool call the selection refuses: any tool outside it that the code
+        offers, built-in or on its MCP servers."""
+        if self.selected(name):
+            return False
+        return name in self._known() or _qualified(name) is not None
+
+    def _known(self) -> set[str]:
+        return {
+            *(self.options.allowed_tools or []),
+            *(self.options.tools if isinstance(self.options.tools, list) else []),
+            *(q for names in self.mcp_tools.values() for q in names),
+        }
+
+    def changes(self) -> dict[str, Any]:
+        options = self.options
+        allowed = list(options.allowed_tools or [])
+        code_tools = list(options.tools) if isinstance(options.tools, list) else []
+        changes: dict[str, Any] = {
+            "allowed_tools": [name for name in allowed if self.selected(name)]
+        }
+        # ``allowed_tools`` only pre-approves a tool; it stays offered to the
+        # model. So every code tool the variation does not select is also
+        # disallowed, which takes a built-in or stdio tool out of the model's
+        # tools (an in-process SDK MCP tool stays offered, and the PreToolUse hook
+        # denies it). A code ``tools`` list (the built-ins offered) is filtered too.
+        mcp_names = [q for names in self.mcp_tools.values() for q in sorted(names)]
+        unselected = [
+            name
+            for name in dict.fromkeys([*allowed, *code_tools, *mcp_names])
+            if not self.selected(name)
+        ]
+        disallowed = list(options.disallowed_tools or [])
+        changes["disallowed_tools"] = disallowed + [
+            name for name in unselected if name not in disallowed
+        ]
+        if isinstance(options.tools, list):
+            changes["tools"] = [name for name in code_tools if self.selected(name)]
+        else:
+            # No list (unset, or a preset): Claude Code would offer its default
+            # built-in tools, which the selection could not otherwise remove. The
+            # built-ins offered become every selected name, also a default
+            # built-in the code never pre-approved (``Task``), and ``Skill`` when
+            # the code enables skills. A bare key can name a built-in and an MCP
+            # tool at once (``Read`` and ``mcp__x__Read``), so no bare key is left
+            # out: bundled Claude Code 2.1.316 ignores a name in ``tools`` that is
+            # not a built-in. MCP tools come from the code's MCP servers, kept.
+            listed = [n for n in changes["allowed_tools"] if _qualified(n) is None]
+            chosen = [k for k in sorted(self.keys) if _qualified(k) is None]
+            changes["tools"] = list(
+                dict.fromkeys(
+                    [
+                        *(n for n in listed if not n.startswith("Skill(")),
+                        *chosen,
+                        *(["Skill"] if self.skills else []),
+                    ]
+                )
+            )
+        return changes
+
+
+def _offers_skill(options: ClaudeAgentOptions) -> bool:
+    """Whether the code enables skills: ``skills`` set, or ``Skill`` listed."""
+    skills = getattr(options, "skills", None)
+    if skills == "all" or (isinstance(skills, list) and skills):
+        return True
+    listed = [
+        *(options.allowed_tools or []),
+        *(options.tools if isinstance(options.tools, list) else []),
+    ]
+    return any(name == "Skill" or str(name).startswith("Skill(") for name in listed)
+
+
+async def _tool_selection(
+    options: ClaudeAgentOptions,
+    config: AiConfigRep,
+    *,
+    config_key: str,
+    variation_key: str | None,
+) -> _ToolSelection | None:
+    """The served variation's tool selection, or ``None`` when it selects none."""
     config_tools = config.get("tools")
     if not isinstance(config_tools, Mapping):
         return None
-    keys = set(config_tools)
-
-    def selected(name: str) -> bool:
-        return name in keys or _bare_tool_name(name) in keys
-
-    listed = {
-        *(options.allowed_tools or []),
-        *(options.tools if isinstance(options.tools, list) else []),
-    }
-    servers = options.mcp_servers if isinstance(options.mcp_servers, Mapping) else {}
-    sdk_prefixes = tuple(
-        f"mcp__{name}__"
-        for name, server in servers.items()
-        if isinstance(server, Mapping) and server.get("type") == "sdk"
+    return _ToolSelection(
+        options,
+        {str(k) for k in config_tools},
+        await _mcp_tools(options),
+        config_key=config_key,
+        variation_key=variation_key,
     )
-
-    def denied(name: str) -> bool:
-        if selected(name):
-            return False
-        return name in listed or bool(sdk_prefixes and name.startswith(sdk_prefixes))
-
-    return denied
 
 
 def _bare_tool_name(name: str) -> str:

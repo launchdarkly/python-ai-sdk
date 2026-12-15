@@ -535,6 +535,24 @@ class TestRows:
         assert result.tools == ["Read", "Bash"]
         assert result.disallowed_tools == []
 
+    async def test_empty_instructions_with_messages_runs_the_messages(self) -> None:
+        _client(
+            _variation(
+                "b",
+                instructions="",
+                messages=[{"role": "system", "content": "From messages."}],
+            )
+        )
+        assert (await _resolve()).system_prompt == "From messages."
+
+    async def test_empty_instructions_and_no_messages_keeps_the_codes(self) -> None:
+        _client(
+            _variation(
+                "b", instructions="", classifiers=[{"key": "c", "type": "label"}]
+            )
+        )
+        assert (await _resolve()).system_prompt == CODE_PROMPT
+
     async def test_a_preset_prompt_keeps_the_preset_and_appends_the_text(self) -> None:
         _client(_variation("b", instructions="Extra."))
         preset = {"type": "preset", "preset": "claude_code"}
@@ -1333,3 +1351,97 @@ async def test_live_an_unselected_sdk_mcp_tool_is_denied(tmp_path: Path) -> None
     assert "mcp__tools__lookup" in offered
     assert ran == []
     assert denials
+
+
+# ─── tool keys and MCP servers (§10.5) ────────────────────────────
+
+
+def _server(name: str, *tools: str) -> Any:
+    from claude_agent_sdk import create_sdk_mcp_server, tool
+
+    def make(tool_name: str) -> Any:
+        @tool(tool_name, tool_name, {})
+        async def run(args: Any) -> Any:
+            return {"content": [{"type": "text", "text": tool_name}]}
+
+        return run
+
+    return create_sdk_mcp_server(name, tools=[make(t) for t in tools])
+
+
+def _selecting(*keys: str) -> dict[str, Any]:
+    return _variation(
+        "b",
+        tools={k: {"name": k, "type": "function", "parameters": {}} for k in keys},
+    )
+
+
+async def _deny_of(options: Any, tool_name: str, tmp_path: Path) -> bool:
+    session = Session(options, tmp_path)
+    await session.prompt("go")
+    answer = await session._ours("PreToolUse")(
+        session._input("PreToolUse", tool_name=tool_name, tool_use_id=tool_name),
+        tool_name,
+        {},
+    )
+    return bool(answer)
+
+
+class TestToolKeys:
+    async def test_a_short_key_selects_a_tool_on_an_sdk_mcp_server(
+        self, tmp_path: Path
+    ) -> None:
+        """The server's tools are read from the server itself, so a tool the code
+        never lists is still known: ``lookup`` is disallowed and denied."""
+        _client(_selecting("add"))
+        options = await _resolve(
+            _code_options(
+                allowed_tools=["mcp__tools__add"],
+                mcp_servers={"tools": _server("tools", "add", "lookup")},
+            )
+        )
+        assert options.allowed_tools == ["mcp__tools__add"]
+        assert "mcp__tools__lookup" in options.disallowed_tools
+        assert "mcp__tools__add" not in options.disallowed_tools
+        assert await _deny_of(options, "mcp__tools__lookup", tmp_path)
+        assert not await _deny_of(options, "mcp__tools__add", tmp_path)
+
+    async def test_an_ambiguous_short_key_selects_neither_and_logs_once(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        servers = {"a": _server("a", "add"), "b": _server("b", "add")}
+        _client(_selecting("add"))
+        with caplog.at_level(logging.WARNING):
+            options = await _resolve(_code_options(mcp_servers=servers))
+            await _resolve(_code_options(mcp_servers=servers))
+        assert {"mcp__a__add", "mcp__b__add"} <= set(options.disallowed_tools)
+        assert await _deny_of(options, "mcp__a__add", tmp_path)
+        assert await _deny_of(options, "mcp__b__add", tmp_path)
+        assert (
+            len([r for r in caplog.records if "several MCP servers" in r.message]) == 1
+        )
+
+    async def test_a_qualified_key_selects_one_servers_tool(
+        self, tmp_path: Path
+    ) -> None:
+        servers = {"a": _server("a", "add"), "b": _server("b", "add")}
+        _client(_selecting("mcp__a__add"))
+        options = await _resolve(_code_options(mcp_servers=servers))
+        assert "mcp__b__add" in options.disallowed_tools
+        assert "mcp__a__add" not in options.disallowed_tools
+        assert not await _deny_of(options, "mcp__a__add", tmp_path)
+        assert await _deny_of(options, "mcp__b__add", tmp_path)
+
+    @pytest.mark.parametrize(
+        "enable", [{"skills": "all"}, {"allowed_tools": ["Read", "Skill"]}]
+    )
+    async def test_a_tool_selection_keeps_skills_on(
+        self, enable: dict[str, Any], tmp_path: Path
+    ) -> None:
+        _client(_selecting("Read"))
+        options = await _resolve(_code_options(**enable))
+        assert "Skill" in options.tools
+        assert "Skill" not in options.disallowed_tools
+        if "allowed_tools" in enable:
+            assert "Skill" in options.allowed_tools
+        assert not await _deny_of(options, "Skill", tmp_path)

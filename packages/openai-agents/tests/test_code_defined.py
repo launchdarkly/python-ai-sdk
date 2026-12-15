@@ -664,6 +664,24 @@ class TestMapping:
         agent = _code_agent(tools=[add, multiply])
         assert _tool_names(await _resolve(agent)) == ["add", "multiply"]
 
+    async def test_empty_instructions_with_messages_runs_the_messages(self) -> None:
+        _client(
+            _variation(
+                "b",
+                instructions="",
+                messages=[{"role": "system", "content": "From messages."}],
+            )
+        )
+        assert (await _resolve()).instructions == "From messages."
+
+    async def test_empty_instructions_and_no_messages_keeps_the_codes(self) -> None:
+        _client(
+            _variation(
+                "b", instructions="", classifiers=[{"key": "c", "type": "label"}]
+            )
+        )
+        assert (await _resolve()).instructions == CODE_PROMPT
+
     async def test_unsupported_settings_are_dropped(self) -> None:
         _client(_variation("b", parameters={"store": True, "temperature": 0.1}))
         result = await _resolve()
@@ -1098,30 +1116,52 @@ class TestJudges:
         if not streamed:
             assert calls[0] >= returned
 
-    async def test_after_a_handoff_the_judge_waits_for_the_whole_run(self) -> None:
-        """The copy hands off and its run succeeds, but the Runner goes on with the
-        other agent for 50 ms: the judge starts only once the Runner returns."""
-        _client(_judged_variation(), variations={"judge": JUDGE})
-        calls: list[float] = []
+    @pytest.mark.parametrize("later_agent_raises", [False, True])
+    async def test_a_handoff_skips_judges_and_its_shadow_waits_for_the_whole_run(
+        self, later_agent_raises: bool
+    ) -> None:
+        """The copy's run ends at the handoff with no final output, so its judges are
+        skipped. The Runner goes on with the other agent for 50 ms (and, in one case,
+        that agent's call raises): the sampled shadow runs only once ``Runner.run``
+        has returned or raised."""
+        value = _shadowed_variation()
+        value["judgeConfiguration"] = {"judges": [{"key": "judge", "samplingRate": 1}]}
+        client = _client(value, variations={"judge": JUDGE})
+        judged: list[float] = []
+        shadowed: list[Any] = []
         provider = ScriptedProvider()
         other = Agent(name="b", instructions="B", model="fake-slow")
-        code = _code_agent(handoffs=[other])
-        agent = await _resolve(code, handlers=[_judge_handler(calls)])
-
+        agent = await _resolve(
+            _code_agent(handoffs=[other]),
+            handlers=[_judge_handler(judged), _shadow_handler(shadowed)],
+        )
         original = provider.script
 
         def script(model: str, input: Any) -> list[Any]:
             if model == "fake-code":
                 return [_message("handing off"), _call("transfer_to_b", call_id="h1")]
+            if later_agent_raises:
+                raise ValueError("the other agent failed")
             return original(model, input)
 
         provider.script = script  # type: ignore[method-assign]
         provider.delay = 0.05
-        await Runner.run(agent, "hi", run_config=_run_config(provider))
+        if later_agent_raises:
+            with pytest.raises(ValueError):
+                await Runner.run(
+                    agent, "the question", run_config=_run_config(provider)
+                )
+        else:
+            await Runner.run(agent, "the question", run_config=_run_config(provider))
         returned = time.monotonic()
-        assert calls == []
+        assert shadowed == []
         await _settle()
-        assert len(calls) == 1 and calls[0] >= returned
+        assert judged == []
+        assert len(shadowed) == 1 and shadowed[0][0] >= returned
+        assert shadowed[0][1] == "the question"
+        # The copy's own run succeeded at the handoff.
+        success = [d for n, d, _ in _events(client) if n == "$ld:ai:generation:success"]
+        assert len(success) == 1
 
     async def test_deferred_judges_hand_over_tasks_with_the_same_events(self) -> None:
         from launchdarkly_ai_server import run_judge
@@ -2334,36 +2374,69 @@ class TestReviewFindings:
             )
         _assert_failed(client, exporter, "OutputGuardrailTripwireTriggered")
 
-    async def test_without_the_runner_span_a_handoff_does_not_release_judges(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """With no ``Runner.run`` span to wait for, a handoff away is not the run's
-        end: the judges wait for the run's release (or its timeout), not for the
-        agent span's finish."""
+    async def _handoff_run(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        run: Any,
+        **resolve: Any,
+    ) -> tuple[list[Any], float]:
+        """A copy that hands off to an agent whose 50 ms call also drops every
+        reference to the copy and collects it (the copy released mid-run), with the
+        ``Runner.run`` task span hidden. Returns the shadow calls and the time the
+        call returned."""
         from launchdarkly_ai_openai_agents import runner_spans
 
         monkeypatch.setattr(runner_spans, "_task_span_above", lambda span: None)
-        _client(_judged_variation(), variations={"judge": JUDGE})
-        calls: list[float] = []
+        _client(_shadowed_variation())
+        calls: list[Any] = []
         provider = ScriptedProvider()
         other = Agent(name="b", instructions="B", model="fake-slow")
-        agent = await _resolve(
-            _code_agent(handoffs=[other]), handlers=[_judge_handler(calls)]
-        )
+        holder = [
+            await _resolve(
+                _code_agent(handoffs=[other]),
+                handlers=[_shadow_handler(calls)],
+                **resolve,
+            )
+        ]
         original = provider.script
 
         def script(model: str, input: Any) -> list[Any]:
             if model == "fake-code":
+                self.handed_off_at = time.monotonic()
                 return [_message("handing off"), _call("transfer_to_b", call_id="h1")]
+            holder.clear()
+            gc.collect()
             return original(model, input)
 
         provider.script = script  # type: ignore[method-assign]
         provider.delay = 0.05
-        result = await Runner.run(agent, "hi", run_config=_run_config(provider))
-        for _ in range(5):
-            await asyncio.sleep(0.01)
+        await run(holder[0], "hi", run_config=_run_config(provider))
+        return calls, time.monotonic()
+
+    async def test_a_wrapped_runner_call_holds_shadows_until_it_returns(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No task span, a handoff, and the copy released mid-run: nothing starts
+        before ``Runner.run`` returns, and the shadow starts once it has."""
+        calls, returned = await self._handoff_run(monkeypatch, Runner.run)
         assert calls == []
-        del result
-        await _release()
         await _settle()
-        assert len(calls) == 1
+        assert len(calls) == 1 and calls[0][0] >= returned
+
+    async def test_an_unwrapped_runner_holds_shadows_until_the_run_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An ``AgentRunner`` the app drives itself is not wrapped, and with the
+        task span hidden nothing says when it returned: the shadow waits for
+        ``run_timeout_seconds``, never less."""
+        from agents.run import AgentRunner
+
+        calls, returned = await self._handoff_run(
+            monkeypatch, AgentRunner().run, run_timeout_seconds=0.3
+        )
+        await asyncio.sleep(0.1)
+        assert calls == []
+        await _settle()
+        # The bound runs from the copy's success, at the handoff.
+        assert len(calls) == 1 and calls[0][0] - self.handed_off_at >= 0.29
+        assert calls[0][0] > returned

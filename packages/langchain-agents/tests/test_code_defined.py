@@ -190,6 +190,32 @@ class TestRows:
         assert result.prompt is CODE_PROMPT and result.model is model
         assert len(result.callbacks) == 1
 
+    async def test_empty_instructions_with_messages_runs_the_messages(self) -> None:
+        _client(
+            _variation(
+                "b",
+                instructions="",
+                model="gpt-4o-mini",
+                messages=[{"role": "system", "content": "From messages."}],
+            )
+        )
+        result = await _resolve(model=FakeModel())
+        assert result.prompt == "From messages."
+
+    async def test_empty_instructions_and_no_messages_keeps_the_codes_prompt(
+        self,
+    ) -> None:
+        _client(
+            _variation(
+                "b",
+                instructions="",
+                model="gpt-4o-mini",
+                classifiers=[{"key": "c", "type": "label"}],
+            )
+        )
+        result = await _resolve(model=FakeModel())
+        assert result.prompt is CODE_PROMPT
+
     async def test_another_variation_builds_its_model_and_renders_its_prompt(
         self,
     ) -> None:

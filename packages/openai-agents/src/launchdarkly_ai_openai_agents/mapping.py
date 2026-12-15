@@ -30,6 +30,7 @@ from launchdarkly_ai_server import (
 from launchdarkly_ai_server.code_defined import (
     _CannotRun,
     _config_instructions,
+    _defines_prompt,
     _log_once,
 )
 from launchdarkly_ai_server.utils import model_parameters
@@ -118,9 +119,10 @@ def _variation_changes(
     instructions = _config_instructions(
         config, variables, config_key=config_key, variation_key=variation_key
     )
-    if instructions is not None:
-        # A code callable is replaced by the variation's string.
-        changes["instructions"] = instructions
+    if _defines_prompt(config):
+        # A code callable is replaced by the variation's string. A variation that
+        # defines no prompt keeps the code's (§10.5).
+        changes["instructions"] = instructions or ""
 
     model = config.get("model") or {}
     model_name = model.get("name") if isinstance(model, Mapping) else None

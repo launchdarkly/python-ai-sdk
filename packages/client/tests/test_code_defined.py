@@ -687,6 +687,29 @@ class TestReviewFindings:
         assert result.prompt == code_prompt
         assert result.model == "gpt-other"
 
+    @pytest.mark.parametrize(
+        ("code_prompt", "served"),
+        [
+            (CODE_PROMPT, "From messages."),
+            (
+                [{"role": "system", "content": CODE_PROMPT}],
+                [{"role": "system", "content": "From messages."}],
+            ),
+        ],
+    )
+    async def test_empty_instructions_with_messages_runs_the_messages(
+        self, code_prompt: Any, served: Any
+    ) -> None:
+        _client(
+            _variation(
+                "b",
+                instructions="",
+                messages=[{"role": "system", "content": "From messages."}],
+            )
+        )
+        result = await _resolve(code_prompt)
+        assert result.prompt == served
+
     async def test_a_tracking_error_after_a_successful_call_keeps_the_success(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

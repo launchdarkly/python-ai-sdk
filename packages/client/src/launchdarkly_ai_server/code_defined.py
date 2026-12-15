@@ -642,17 +642,28 @@ def _served_messages(
     return result
 
 
+def _defines_prompt(config: Mapping[str, Any]) -> bool:
+    """Whether a variation defines a prompt: non-empty ``instructions``, or a
+    non-empty ``messages`` list. Only a variation that defines none keeps the code's
+    prompt (an empty ``instructions`` with messages runs the messages)."""
+    instructions = config.get("instructions")
+    messages = config.get("messages")
+    return (isinstance(instructions, str) and bool(instructions)) or (
+        isinstance(messages, list) and len(messages) > 0
+    )
+
+
 def _served_prompt(
     resolution: _Resolution, code_prompt: str | list[dict[str, Any]]
 ) -> str | list[dict[str, Any]]:
     """The served variation's prompt in the shape of *code_prompt*, or *code_prompt*
-    itself when the variation defines none: a copy replaces only what the variation
-    defines (§10.5), as the object forms keep the code's instructions."""
+    itself when the variation defines none (:func:`_defines_prompt`): a copy
+    replaces only what the variation defines (§10.5)."""
+    if not _defines_prompt(resolution.config or {}):
+        return code_prompt
     if isinstance(code_prompt, str):
-        served = _served_instructions(resolution)
-        return code_prompt if served is None else served
-    messages = _served_messages(resolution)
-    return messages if messages else code_prompt
+        return _served_instructions(resolution) or ""
+    return _served_messages(resolution)
 
 
 def _served_model(resolution: _Resolution) -> str | None:

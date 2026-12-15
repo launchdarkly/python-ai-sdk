@@ -20,6 +20,7 @@ unchanged. Only a span registered for a tracked run is acted on, by identity.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import sys
@@ -45,12 +46,103 @@ _MAX_TURNS_TYPE = "MaxTurnsExceeded"
 _AGENTS_DIR = ""
 
 
+class _Call:
+    """One wrapped ``Runner.run`` / ``run_streamed`` call, and the tracked runs in
+    it. Its runs' judges and shadows start when the call settles."""
+
+    def __init__(self) -> None:
+        self.runs: list[Any] = []
+        self.settled = False
+
+    def settle(self) -> None:
+        self.settled = True
+        for run in self.runs:
+            run.release_after_success()
+        self.runs.clear()
+
+
+#: The wrapped Runner call in flight. Hook tasks copy the context, so they all
+#: see the same call object.
+_CALL: contextvars.ContextVar[_Call | None] = contextvars.ContextVar(
+    "launchdarkly_runner_call", default=None
+)
+
+
+def join_call(run: Any) -> bool:
+    """Holds *run*'s judges and shadows until the wrapped Runner call it runs in
+    settles. ``False`` when it runs in no wrapped call."""
+    call = _CALL.get()
+    if call is None:
+        return False
+    run.hold_after_success()
+    if call.settled:
+        run.release_after_success()
+    else:
+        call.runs.append(run)
+    return True
+
+
+def _wrap_runner() -> None:
+    """Wraps ``Runner.run`` and ``Runner.run_streamed`` once, as the TypeScript SDK
+    does: each call is a scope whose end (return, raise, or the streamed run's task
+    finishing) releases the judges and shadows of the tracked runs in it."""
+    from agents import Runner
+
+    run_method = Runner.__dict__.get("run")
+    streamed_method = Runner.__dict__.get("run_streamed")
+    if getattr(run_method, "_launchdarkly_wrapped", False):
+        return
+    if not (
+        isinstance(run_method, classmethod) and isinstance(streamed_method, classmethod)
+    ):
+        logger.warning("Runner.run is not a classmethod; judges wait for their bound")
+        return
+    run_fn = run_method.__func__
+    streamed_fn = streamed_method.__func__
+
+    async def run(cls: Any, *args: Any, **kwargs: Any) -> Any:
+        call = _Call()
+        token = _CALL.set(call)
+        try:
+            return await run_fn(cls, *args, **kwargs)
+        finally:
+            _CALL.reset(token)
+            call.settle()
+
+    def run_streamed(cls: Any, *args: Any, **kwargs: Any) -> Any:
+        call = _Call()
+        token = _CALL.set(call)
+        try:
+            result = streamed_fn(cls, *args, **kwargs)
+        except BaseException:
+            call.settle()
+            raise
+        finally:
+            _CALL.reset(token)
+        task = getattr(result, "run_loop_task", None)
+        if task is None:
+            call.settle()
+        else:
+            task.add_done_callback(lambda _task: call.settle())
+        return result
+
+    for name, fn in (("run", run), ("run_streamed", run_streamed)):
+        method = classmethod(fn)
+        method._launchdarkly_wrapped = True  # type: ignore[attr-defined]
+        setattr(Runner, name, method)
+
+
 def install() -> None:
-    """Wraps the span classes' ``finish`` and the Runner's span error helper, once."""
+    """Wraps the span classes' ``finish``, the Runner's span error helper, and
+    ``Runner.run`` / ``run_streamed``, once."""
     global _installed, _AGENTS_DIR
     if _installed:
         return
     _installed = True
+    try:
+        _wrap_runner()
+    except Exception:
+        logger.warning("Could not wrap Runner.run", exc_info=True)
     try:
         import agents
         from agents.tracing.spans import NoOpSpan, SpanImpl
@@ -98,10 +190,6 @@ def _wrap_finish(cls: Any) -> None:
         del _watched[id(self)]
         try:
             entry[1]._agent_span_finished(entry[2], _runs_error(error))
-            if entry[2].task_span is None and not entry[2].handed_off:
-                # No ``Runner.run`` span: the agent span's finish is the run's end,
-                # unless the copy handed off and the Runner went on.
-                entry[2].run.release_after_success()
         except Exception:
             logger.warning("Code-defined tracking failed at a run's end", exc_info=True)
 
@@ -165,13 +253,18 @@ def watch(hooks: _ResolvedAgentHooks, state: _RunState, agent_name: str) -> None
         if isinstance(data, AgentSpanData) and data.name == agent_name:
             state.agent_span = span
             _watched[id(span)] = (span, hooks, state)
-            state.task_span = _task_span_above(span)
-            if state.task_span is not None:
-                entry = _returns.setdefault(id(state.task_span), (state.task_span, []))
-                entry[1].append(state.run)
-            # Judges and shadows wait for the Runner to return (``_returns``), or
-            # for the agent span when no task span was found.
-            state.run.hold_after_success()
+            if not state.scoped:
+                # Not inside a wrapped ``Runner.run`` call (an ``AgentRunner`` the
+                # app drives itself): the call's task span, finished just before
+                # it returns, releases the judges and shadows. With neither, they
+                # wait for ``run_timeout_seconds`` or ``shutdown()``.
+                state.task_span = _task_span_above(span)
+                if state.task_span is not None:
+                    entry = _returns.setdefault(
+                        id(state.task_span), (state.task_span, [])
+                    )
+                    entry[1].append(state.run)
+                state.run.hold_after_success()
             return
         token = getattr(span, "_prev_span_token", None)
         span = getattr(token, "old_value", None)

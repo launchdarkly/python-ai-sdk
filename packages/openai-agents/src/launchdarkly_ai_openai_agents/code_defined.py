@@ -414,6 +414,9 @@ class _RunState:
         self.agent_span: Any = None
         self.task_span: Any = None
         self.handed_off = False
+        #: Whether the run is inside a wrapped ``Runner.run`` call, whose end
+        #: releases its judges and shadows (``runner_spans``).
+        self.scoped = False
         self.span_error_type: str | None = None
         self.span_error_message: str | None = None
         #: ``on_end`` fired; the run succeeds when the agent span finishes cleanly.
@@ -466,9 +469,6 @@ class _ResolvedAgentHooks(_AgentHooksBase):
         self._runs: dict[int, _RunState] = {}
         self._copy: weakref.ReferenceType[Any] | None = None
         self._output_guardrails = 0
-        #: Runs that handed off with no ``Runner.run`` span to wait for, by key id:
-        #: their judges wait for the run's release or its timeout.
-        self._held: dict[int, _Run] = {}
 
     def bind(self, copy: Any) -> None:
         self._copy = weakref.ref(copy)
@@ -498,6 +498,8 @@ class _ResolvedAgentHooks(_AgentHooksBase):
                 return None
             state = _RunState(run, key)
             self._runs[id(key)] = state
+            # Judges and shadows wait for the ``Runner.run`` call this run is in.
+            state.scoped = runner_spans.join_call(run)
             try:
                 # The Runner drops the run's context when the run ends, also when it
                 # raises. A run still open then failed in a way no observer saw.
@@ -533,9 +535,6 @@ class _ResolvedAgentHooks(_AgentHooksBase):
 
     def _released(self, key_id: int) -> None:
         """The run's context was released with the run still open."""
-        held = self._held.pop(key_id, None)
-        if held is not None:
-            held.release_after_success()
         try:
             state = self._runs.get(key_id)
             if state is None or state.run.ended:
@@ -939,10 +938,9 @@ class _ResolvedAgentHooks(_AgentHooksBase):
                 # The Runner goes on with another agent, so the agent span's finish is
                 # not the run's end.
                 state.handed_off = True
-                if state.task_span is None and state.agent_span is not None:
-                    self._held[state.key_id] = state.run
-                state.run.succeed(
-                    state.last_output, judge_output=state.last_output is not None
-                )
+                # The copy's run ends at the handoff with no final output of its
+                # own, so its judges are skipped; its sampled shadows still run,
+                # once ``Runner.run`` returns.
+                state.run.succeed(None, judge_output=False)
         except Exception:
             logger.warning("Code-defined tracking failed in on_handoff", exc_info=True)
