@@ -219,7 +219,7 @@ requested name. See section 2a.
 | `gen_ai.tool.call.id` | provider's tool call id |
 | `gen_ai.tool.call.arguments` | gated. See section 7 |
 | `gen_ai.tool.call.result` | gated. See section 7 |
-| `error.type` | `tool_error`, on an ERROR span only. See section 6 |
+| `error.type` | `tool_error` or `cancelled`, on an ERROR span only. See section 6 |
 
 No usage attributes. A tool call spends no tokens.
 
@@ -374,12 +374,19 @@ Record the exception on the innermost open span, set `error.type` through
 carries one), set its status to ERROR with the exception message, and end it. Then do the same to
 the root, but write the run's usage to the root first.
 
-An `execute_tool` span that ends ERROR also gets `error.type` `tool_error`, whatever ended it: the
-tool raised, the tool was not offered, its result could not be recorded, or the run failed while the
-call was open. It means the call ended in error, not that the tool itself faulted. An ERROR tool
-span writes no `gen_ai.tool.call.result`, even with capture on, and even when the handler answers
-the failure to the model and keeps running. An OK span, or one ended UNSET by abandonment or
-cancellation, never carries `error.type`.
+An `execute_tool` span that ends ERROR also gets `error.type` `tool_error` when the call failed on
+its own: the tool raised, the tool was not offered, its result could not be recorded, or the run
+failed for a reason other than a cancellation while the call was open. It means the call ended in
+error, not that the tool itself faulted. An ERROR tool span writes no `gen_ai.tool.call.result`,
+even with capture on, and even when the handler answers the failure to the model and keeps running.
+An OK span never carries `error.type`.
+
+A cancellation wins over `tool_error`. A tool span ended by a cancelled or abandoned run, including a
+sibling that was open when the run was cancelled, ends ERROR with `error.type` `cancelled` and
+`launchdarkly.run.cancelled`, plus `launchdarkly.stream.abandoned` when the stream was abandoned,
+and never ends UNSET. Pass `error_type="tool_error"` to the failure helper and let
+`_set_error_attributes` apply this: it keeps `cancelled` for a `CancelledError` or `GeneratorExit`
+whatever override it is given.
 
 Partial spend survives a failed run. That is the whole point of tracking whether any turn reported
 usage. When any turn reported usage, also pass the run total to
