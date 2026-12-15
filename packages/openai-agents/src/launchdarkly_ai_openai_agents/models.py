@@ -173,7 +173,16 @@ def _attempt_failed(
     ``stream_response_with_retry`` in 0.18.1)."""
     call.hooks._attempt_failed(call, error)
     if not isinstance(error, Exception):
-        # CancelledError, KeyboardInterrupt and the like are never retried.
+        # CancelledError, KeyboardInterrupt and the like are never retried. A
+        # cancellation may come from the Runner itself, which cancels the model call
+        # when a guardrail trips, so when the run's agent span is watched its end
+        # reports the error the Runner raises; otherwise the run fails now.
+        if (
+            isinstance(error, asyncio.CancelledError)
+            and call.state.agent_span is not None
+        ):
+            call.state.run.pending_error = error
+            return
         call.hooks._model_call_failed(call, error)
         return
     retry = getattr(settings, "retry", None)

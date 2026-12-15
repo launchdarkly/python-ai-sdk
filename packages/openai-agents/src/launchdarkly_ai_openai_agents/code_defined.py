@@ -19,8 +19,11 @@ at once, as ``$ld:ai:generation:error`` with an exact ``error.type``:
   run fails);
 * its input and output guardrails report a tripwire.
 
-A failure none of them sees is reported when the run's context is released, and at the
-latest by the core's end-of-run fallback.
+* the Runner's own agent span, which it finishes in a ``finally`` with or without
+  tracing, gives the run's end and the error the Runner raises (``runner_spans``).
+
+A run that never reaches that end (one paused for approval and dropped) is reported
+when its context is released, and at the latest by the core's end-of-run fallback.
 """
 
 from __future__ import annotations
@@ -63,6 +66,7 @@ from launchdarkly_ai_server.code_defined import (
     _tracker_for,
 )
 
+from . import runner_spans
 from ._version import PACKAGE_NAME, __version__
 from .handler import _create_openai_agents_handler, _stringify_output
 from .mapping import _variation_changes
@@ -147,10 +151,13 @@ async def resolve_openai_agent(
     ``cancelled``. A tool error the tool's failure function answers ends that tool's
     span ERROR with ``tool_error`` and the run goes on; a tool error that escapes, and
     a tripwire of the agent's own input or output guardrails, fail the run. A run whose
-    output guardrails trip is never counted as a success. Any other failure is reported
-    when the run's context is released, after *run_timeout_seconds*, when the agent is
-    released, at ``shutdown()``, or at process exit, with ``error.type``
-    ``run_unfinished``.
+    output guardrails trip is never counted as a success. The run's end is read where
+    the Runner finishes its own agent span, with or without tracing, so max turns
+    (``MaxTurnsExceeded``), an error in the app's hooks, a ``RunConfig`` guardrail
+    tripwire and a cancellation are reported with the error the Runner raises. A run
+    that pauses for a tool approval and is never resumed ends as ``run_unfinished``
+    after *run_timeout_seconds*, when the agent is released, at ``shutdown()``, or at
+    process exit.
 
     *model_provider* resolves the agent's model name, as ``RunConfig(model_provider=...)``
     would: the copy carries a ``Model`` object, and the Runner does not pass a model
@@ -217,6 +224,7 @@ async def resolve_openai_agent(
             ],
             system_prompt=instructions if isinstance(instructions, str) else None,
         )
+        runner_spans.install()
         hooks = _ResolvedAgentHooks(tracker, agent.hooks)
         copy = _instrument(agent.clone(**changes, hooks=hooks), hooks, model_provider)
         hooks.bind(copy)
@@ -401,6 +409,13 @@ class _RunState:
         self.pending_output: Any = None
         self.guardrails_left = 0
         self.watching_task = False
+        #: The Runner's agent span for this run, whose finish ends the run
+        #: (``runner_spans``), and what the Runner set on it.
+        self.agent_span: Any = None
+        self.span_error_type: str | None = None
+        self.span_error_message: str | None = None
+        #: ``on_end`` fired; the run succeeds when the agent span finishes cleanly.
+        self.success_pending = False
 
 
 def _weak(obj: Any) -> Any:
@@ -487,6 +502,7 @@ class _ResolvedAgentHooks(_AgentHooksBase):
         return state
 
     def _drop(self, state: _RunState) -> None:
+        runner_spans.unwatch(state)
         if self._runs.get(state.key_id) is state:
             del self._runs[state.key_id]
         if state.call is not None:
@@ -521,6 +537,35 @@ class _ResolvedAgentHooks(_AgentHooksBase):
             state.run.unfinished()
         except Exception:
             logger.warning("Code-defined tracking failed at a run's end", exc_info=True)
+
+    def _watch_span(self, state: _RunState) -> None:
+        copy = self._copy() if self._copy is not None else None
+        name = getattr(copy, "name", None)
+        if isinstance(name, str):
+            runner_spans.watch(self, state, name)
+
+    def _agent_span_finished(
+        self, state: _RunState, error: BaseException | None
+    ) -> None:
+        """The Runner finished the run's agent span: the run is over. *error* is the
+        error the Runner is raising, if any."""
+        if state.run.ended:
+            self._drop(state)
+            return
+        if error is not None:
+            state.guardrails_left = 0
+            self._fail(state, error)
+        elif state.success_pending:
+            self._drop(state)
+            state.run.succeed(_stringify_output(state.pending_output))
+        elif state.span_error_type is not None:
+            self._fail(
+                state,
+                error_type=state.span_error_type,
+                message=state.span_error_message,
+            )
+        # Otherwise the run paused (an approval interruption): the fallback ends it
+        # if it is never resumed.
 
     # ── chat spans ──
 
@@ -693,7 +738,9 @@ class _ResolvedAgentHooks(_AgentHooksBase):
         if self._user is not None:
             await self._user.on_start(context, agent)
         try:
-            self._state(context, start=True)
+            state = self._state(context, start=True)
+            if state is not None:
+                self._watch_span(state)
         except Exception:
             logger.warning("Code-defined tracking failed in on_start", exc_info=True)
 
@@ -706,6 +753,7 @@ class _ResolvedAgentHooks(_AgentHooksBase):
             state = self._state(context, start=True)
             if state is None:
                 return
+            self._watch_span(state)
             run = state.run
             run.pending_error = None
             user_input, history = _canonical_input(input_items)
@@ -847,10 +895,17 @@ class _ResolvedAgentHooks(_AgentHooksBase):
         if self._user is not None:
             await self._user.on_end(context, agent, output)
         try:
+            state = self._state(context, start=False)
+            if state is not None and state.agent_span is not None:
+                # The Runner runs output guardrails, its own included, after this
+                # hook, and a tripwire fails the run. The run succeeds when its agent
+                # span finishes with no error (``runner_spans``).
+                state.pending_output = output
+                state.success_pending = True
+                return
             if self._output_guardrails:
-                # The Runner runs output guardrails after this hook, and a tripwire
-                # fails the run; the last guardrail to pass ends it as a success.
-                state = self._state(context, start=False)
+                # No agent span to wait for: the last of the copy's own guardrails
+                # to pass ends the run as a success.
                 if state is not None:
                     state.pending_output = output
                     state.guardrails_left = self._output_guardrails

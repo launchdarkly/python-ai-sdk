@@ -1644,9 +1644,11 @@ class TestModelErrors:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        _assert_failed(client, exporter, "cancelled")
+        root = _assert_failed(client, exporter, "cancelled")
+        assert root.attributes["launchdarkly.run.cancelled"] is True
         (chat,) = _chats(exporter)
         assert chat.attributes["error.type"] == "cancelled"
+        assert chat.attributes["launchdarkly.run.cancelled"] is True
 
     async def test_concurrent_runs_stay_separate(
         self, exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
@@ -1786,7 +1788,7 @@ class TestModelResolution:
             (chat,) = _chats(exporter)
             assert chat.attributes["gen_ai.request.model"] == "fake-override"
 
-    async def test_an_unwrapped_override_is_reported_when_the_run_is_released(
+    async def test_an_unwrapped_override_is_reported_when_the_run_ends(
         self, exporter: InMemorySpanExporter
     ) -> None:
         import openai
@@ -1807,8 +1809,8 @@ class TestModelResolution:
             )
         except openai.InternalServerError:
             pass
-        await _release()
-        _assert_failed(client, exporter, "run_unfinished")
+        # The override's own chat span is not ours, but the run's end is exact.
+        _assert_failed(client, exporter, "InternalServerError")
 
     async def test_unrelated_model_calls_pass_through(self) -> None:
         from launchdarkly_ai_openai_agents import wrap_model_provider
@@ -1931,7 +1933,7 @@ class TestGuardrails:
 
 
 class TestOtherFailures:
-    async def test_max_turns_is_reported_when_the_run_is_released(
+    async def test_max_turns_is_reported_at_once(
         self, exporter: InMemorySpanExporter
     ) -> None:
         from agents.exceptions import MaxTurnsExceeded
@@ -1947,10 +1949,10 @@ class TestOtherFailures:
             )
         except MaxTurnsExceeded:
             pass
-        await _release()
-        _assert_failed(client, exporter, "run_unfinished")
+        root = _assert_failed(client, exporter, "MaxTurnsExceeded")
+        assert "Max turns (1) exceeded" in root.status.description
 
-    async def test_streamed_max_turns_is_reported_when_the_run_stops(
+    async def test_streamed_max_turns_is_reported_at_once(
         self, exporter: InMemorySpanExporter
     ) -> None:
         from agents.exceptions import MaxTurnsExceeded
@@ -1966,8 +1968,7 @@ class TestOtherFailures:
         with pytest.raises(MaxTurnsExceeded):
             async for _event in streamed.stream_events():
                 pass
-        # At once, with no collection: the run's task ended.
-        _assert_failed(client, exporter, "run_unfinished")
+        _assert_failed(client, exporter, "MaxTurnsExceeded")
 
     async def test_a_cancelled_streamed_run_is_reported_as_cancelled(
         self, exporter: InMemorySpanExporter
@@ -2024,7 +2025,127 @@ class TestCancellationBetweenTurns:
         with pytest.raises(asyncio.CancelledError):
             await task
         del task
-        # Whichever end comes first (the run's release, its timeout, shutdown) reports
-        # the cancellation the tool saw.
-        await shutdown()
         _assert_failed(client, exporter, "cancelled")
+
+
+class TestRunnerEnd:
+    """Errors no hook reports, read at the end of the Runner's agent span."""
+
+    async def test_an_error_in_the_apps_agent_hook_is_exact(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        class Broken(AgentHooks[Any]):
+            async def on_llm_end(self, context: Any, agent: Any, response: Any) -> None:
+                raise KeyError("hook broke")
+
+        client = _client(_variation())
+        agent = await _resolve(_code_agent(hooks=Broken()))
+        with pytest.raises(KeyError):
+            await Runner.run(
+                agent, "use the tool", run_config=_run_config(ScriptedProvider())
+            )
+        _assert_failed(client, exporter, "KeyError")
+
+    async def test_an_error_in_run_hooks_is_exact(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        from agents import RunHooks
+
+        class Broken(RunHooks[Any]):
+            async def on_llm_end(self, context: Any, agent: Any, response: Any) -> None:
+                raise LookupError("run hook broke")
+
+        client = _client(_variation())
+        agent = await _resolve()
+        with pytest.raises(LookupError):
+            await Runner.run(
+                agent, "hi", run_config=_run_config(ScriptedProvider()), hooks=Broken()
+            )
+        _assert_failed(client, exporter, "LookupError")
+
+    @pytest.mark.parametrize("streamed", [False, True])
+    async def test_a_run_config_output_tripwire_is_an_error(
+        self, streamed: bool, exporter: InMemorySpanExporter
+    ) -> None:
+        from agents import GuardrailFunctionOutput, output_guardrail
+        from agents.exceptions import OutputGuardrailTripwireTriggered
+
+        @output_guardrail
+        def no(ctx: Any, agent: Any, output: Any) -> Any:
+            return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+        client = _client(_variation())
+        agent = await _resolve()
+        provider = ScriptedProvider()
+        run_config = RunConfig(
+            model_provider=provider, tracing_disabled=True, output_guardrails=[no]
+        )
+        _CURRENT[0] = provider
+        with pytest.raises(OutputGuardrailTripwireTriggered):
+            if streamed:
+                result = Runner.run_streamed(agent, "hi", run_config=run_config)
+                async for _event in result.stream_events():
+                    pass
+            else:
+                await Runner.run(agent, "hi", run_config=run_config)
+        _assert_failed(client, exporter, "OutputGuardrailTripwireTriggered")
+
+    async def test_a_run_config_input_tripwire_is_an_error(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        from agents import GuardrailFunctionOutput, input_guardrail
+        from agents.exceptions import InputGuardrailTripwireTriggered
+
+        @input_guardrail
+        async def no(ctx: Any, agent: Any, input: Any) -> Any:
+            await asyncio.sleep(0.01)
+            return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+        client = _client(_variation())
+        agent = await _resolve()
+        provider = ScriptedProvider()
+        provider.delay = 1
+        _CURRENT[0] = provider
+        with pytest.raises(InputGuardrailTripwireTriggered):
+            await Runner.run(
+                agent,
+                "hi",
+                run_config=RunConfig(
+                    model_provider=provider,
+                    tracing_disabled=True,
+                    input_guardrails=[no],
+                ),
+            )
+        _assert_failed(client, exporter, "InputGuardrailTripwireTriggered")
+
+    async def test_tracing_on_or_off_reads_the_same(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        from agents.exceptions import MaxTurnsExceeded
+
+        client = _client(_variation())
+        agent = await _resolve()
+        provider = ScriptedProvider()
+        _CURRENT[0] = provider
+        with pytest.raises(MaxTurnsExceeded):
+            await Runner.run(
+                agent,
+                "use the tool",
+                run_config=RunConfig(model_provider=provider, tracing_disabled=False),
+                max_turns=1,
+            )
+        _assert_failed(client, exporter, "MaxTurnsExceeded")
+
+    async def test_an_exception_the_app_is_handling_is_not_the_runs(self) -> None:
+        client = _client(_variation())
+        agent = await _resolve()
+        try:
+            raise RuntimeError("the app's own")
+        except RuntimeError:
+            result = await Runner.run(
+                agent, "hi", run_config=_run_config(ScriptedProvider())
+            )
+        assert result.final_output == "the answer"
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert "$ld:ai:generation:error" not in names

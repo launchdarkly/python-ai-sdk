@@ -139,8 +139,11 @@ async def resolve_claude_agent_options(
     hook, and the run fails at once: ``$ld:ai:generation:error``, with the root span
     ERROR and ``error.type`` set to Claude Code's error code (``rate_limit``,
     ``authentication_failed``, ``server_error``, ``billing_error`` and so on). A failed
-    tool call ends its span ERROR. A run that ends neither by ``Stop`` nor by
-    ``StopFailure`` is ended as an error (``error.type`` ``run_unfinished``) after
+    tool call ends its span ERROR. A run Claude Code stops at ``max_turns`` fails
+    with ``error_max_turns`` once the last allowed response's tools have settled. A
+    new prompt on the session ends a run still open, as ``cancelled`` after Claude
+    Code's interrupt marker and otherwise as ``run_unfinished``. Any other run that
+    ends neither by ``Stop`` nor by ``StopFailure`` is ended as an error (``error.type`` ``run_unfinished``) after
     *run_timeout_seconds*, when the options copy is released, at ``shutdown()``, or at
     process exit.
 
@@ -202,7 +205,9 @@ async def resolve_claude_agent_options(
             ],
             system_prompt=_code_prompt_text(system_prompt),
         )
-        hooks = _ResolvedClaudeHooks(tracker)
+        hooks = _ResolvedClaudeHooks(
+            tracker, max_turns=changes.get("max_turns", options.max_turns)
+        )
         changes["hooks"] = hooks.merged_into(options.hooks)
         copy = dataclasses.replace(options, **changes)
         weakref.finalize(copy, tracker.release)
@@ -288,6 +293,18 @@ def _bare_tool_name(name: str) -> str:
 #: The Claude Code hook event for a turn that ended in an API error.
 STOP_FAILURE = "StopFailure"
 
+#: ``error.type`` of a run Claude Code stopped at ``max_turns``: the result subtype it
+#: reports for one.
+MAX_TURNS = "error_max_turns"
+
+#: How long the max-turns check waits for a tool's response to reach the transcript.
+_MAX_TURNS_SETTLE_S = 2.0
+
+#: The start of the user message Claude Code writes to the transcript when the user
+#: interrupts a turn (``[Request interrupted by user]`` and its ``for tool use`` form).
+_INTERRUPT_MARKER = "[Request interrupted by user"
+_INTERRUPTED = "interrupted by the user"
+
 
 class _RunState:
     def __init__(
@@ -298,6 +315,9 @@ class _RunState:
         self.prompt = prompt
         self.offset = offset
         self.start_ns = time.time_ns()
+        self.key: tuple[str, str] = (session_id, "")
+        #: Tool use ids whose Post hook fired.
+        self.settled: set[str] = set()
 
 
 def _hook_key(input_data: Mapping[str, Any]) -> tuple[str, str]:
@@ -318,8 +338,13 @@ class _ResolvedClaudeHooks:
     """The hook matchers the copy carries. Every hook returns ``{}`` and never raises:
     a tracking failure is logged and never reaches Claude Code."""
 
-    def __init__(self, tracker: _Tracker) -> None:
+    def __init__(self, tracker: _Tracker, *, max_turns: Any = None) -> None:
         self._tracker = tracker
+        self._max_turns = (
+            max_turns
+            if isinstance(max_turns, int) and not isinstance(max_turns, bool)
+            else None
+        )
         self._runs: dict[tuple[str, str], _RunState] = {}
         #: Message ids already counted, per session, so a later prompt in the same
         #: session never counts an earlier one's turns.
@@ -358,20 +383,45 @@ class _ResolvedClaudeHooks:
             key = _hook_key(input_data)
             if key in self._runs and not self._runs[key].run.ended:
                 return {}
+            self._end_superseded(key[0], input_data.get("transcript_path"))
             run = self._tracker.start_run()
             if run is None:
                 return {}
             prompt = input_data.get("prompt")
             prompt = prompt if isinstance(prompt, str) else None
-            self._runs[key] = _RunState(
+            state = _RunState(
                 run, key[0], prompt, _file_size(input_data.get("transcript_path"))
             )
+            state.key = key
+            self._runs[key] = state
             run.set_input(prompt)
         except Exception:
             logger.warning(
                 "Code-defined tracking failed in UserPromptSubmit", exc_info=True
             )
         return {}
+
+    def _end_superseded(self, session_id: str, path: Any) -> None:
+        """A new prompt on a session whose earlier run never ended: Claude Code moved
+        on, so that run is over. It was cancelled when the transcript holds Claude
+        Code's interrupt marker, and is otherwise unfinished."""
+        for key, state in list(self._runs.items()):
+            if key[0] != session_id:
+                continue
+            del self._runs[key]
+            if state.run.ended:
+                continue
+            entries = _read_entries(path, state.offset)
+            try:
+                self._emit_turns(
+                    state, entries, self._consumed.setdefault(session_id, set())
+                )
+            except Exception:
+                logger.debug("Could not read a superseded run's turns", exc_info=True)
+            if any(_is_interrupt(entry) for entry in entries):
+                state.run.fail(asyncio.CancelledError(), message=_INTERRUPTED)
+            else:
+                state.run.unfinished()
 
     async def _pre_tool_use(
         self, input_data: Any, tool_use_id: str | None, context: Any
@@ -407,6 +457,11 @@ class _ResolvedClaudeHooks:
             result=None if error is not None else tool_result_string(result),
             error=error,
         )
+        state.settled.add(use_id)
+        if self._max_turns is not None:
+            _spawn(
+                self._check_max_turns(state, input_data.get("transcript_path"), use_id)
+            )
         span = run.close_child(f"tool:{use_id}")
         if span is None:
             return
@@ -465,6 +520,43 @@ class _ResolvedClaudeHooks:
         except Exception:
             logger.warning("Code-defined tracking failed in Stop", exc_info=True)
         return {}
+
+    async def _check_max_turns(self, state: _RunState, path: Any, use_id: str) -> None:
+        """Claude Code stops a run at ``max_turns`` with no hook: after the tools of
+        the last allowed response, it ends with ``error_max_turns``. So when the
+        transcript holds ``max_turns`` responses and every tool call of the last one
+        has settled, the run fails with that code. Claude Code writes the transcript
+        behind the hooks, so the read is retried until this tool's response is there,
+        for up to :data:`_MAX_TURNS_SETTLE_S`."""
+        assert self._max_turns is not None
+        deadline = time.monotonic() + _MAX_TURNS_SETTLE_S
+        try:
+            while True:
+                if state.run.ended:
+                    return
+                entries = _read_entries(path, state.offset)
+                responses = _responses(entries, self._consumed.get(state.session_id))
+                if any(use_id in tools for tools in responses.values()):
+                    break
+                if time.monotonic() >= deadline:
+                    return
+                await asyncio.sleep(_TRANSCRIPT_POLL_S)
+            if len(responses) < self._max_turns:
+                return
+            last_tools = list(responses.values())[-1]
+            if not last_tools or not last_tools <= state.settled:
+                return
+            if state.run.ended or self._runs.get(state.key) is not state:
+                return
+            del self._runs[state.key]
+            consumed = self._consumed.setdefault(state.session_id, set())
+            self._emit_turns(state, entries, consumed)
+            state.run.fail(
+                error_type=MAX_TURNS,
+                message=f"Reached maximum number of turns ({self._max_turns})",
+            )
+        except Exception:
+            logger.warning("Code-defined tracking failed at max turns", exc_info=True)
 
     async def _stop_failure(
         self, input_data: Any, tool_use_id: str | None, context: Any
@@ -605,6 +697,30 @@ def _read_entries(path: Any, offset: int) -> list[dict[str, Any]]:
         if isinstance(entry, dict):
             entries.append(entry)
     return entries
+
+
+def _is_interrupt(entry: Mapping[str, Any]) -> bool:
+    return entry.get("type") == "user" and _entry_text(entry).lstrip().startswith(
+        _INTERRUPT_MARKER
+    )
+
+
+def _responses(
+    entries: list[dict[str, Any]], consumed: set[str] | None
+) -> dict[str, set[str]]:
+    """The run's Anthropic responses in order, by message id, each with the ids of
+    its tool calls."""
+    out: dict[str, set[str]] = {}
+    for entry in _assistants(entries, consumed or set()):
+        message = entry["message"]
+        message_id = message.get("id")
+        if not isinstance(message_id, str):
+            continue
+        tools = out.setdefault(message_id, set())
+        for block in message.get("content") or []:
+            if isinstance(block, Mapping) and block.get("type") == "tool_use":
+                tools.add(str(block.get("id") or ""))
+    return out
 
 
 def _entry_text(entry: Mapping[str, Any]) -> str:

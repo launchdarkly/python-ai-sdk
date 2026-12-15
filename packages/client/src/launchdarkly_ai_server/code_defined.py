@@ -119,6 +119,9 @@ RUN_UNFINISHED = "run_unfinished"
 #: ``error.type`` on a run, or a model call, that was cancelled.
 CANCELLED = "cancelled"
 
+#: Set ``True`` on every span a cancellation ends (§1.8).
+CANCELLED_ATTRIBUTE = "launchdarkly.run.cancelled"
+
 #: ``error.type`` on an ``execute_tool`` span that ended in error (§1.5).
 TOOL_ERROR = "tool_error"
 
@@ -161,7 +164,10 @@ def _mark_error(
     try:
         if error is not None:
             span.record_exception(error)
-        span.set_attribute("error.type", error_type or _error_type(error))
+        kind = error_type or _error_type(error)
+        span.set_attribute("error.type", kind)
+        if kind == CANCELLED:
+            span.set_attribute(CANCELLED_ATTRIBUTE, True)
         status = _status_code(error)
         if status is not None:
             span.set_attribute("http.response.status_code", status)
@@ -1037,6 +1043,8 @@ class _Run:
             elapsed_ms = int((time.monotonic() - self._started) * 1000)
             kind = error_type or _error_type(error)
             for key, span in list(self._children.items()):
+                if kind == CANCELLED and span is not None:
+                    span.set_attribute(CANCELLED_ATTRIBUTE, True)
                 _mark_error(
                     span,
                     error,

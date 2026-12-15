@@ -1,0 +1,162 @@
+"""The run's end, read from the Runner's own agent span.
+
+The Runner opens an agent span for each agent it runs and finishes it in a ``finally``
+when that agent's part of the run ends, on success and on every error. It does this
+whether or not the app traces: with tracing disabled the span is a ``NoOpSpan``, which
+the Runner still starts, makes current, and finishes (``agents/run.py`` and
+``agents/run_internal/run_loop.py``, 0.18.1). So the span's ``finish`` is an end signal
+that does not depend on app tracing.
+
+When the copy's run ends with an error, ``finish`` runs inside the Runner's ``finally``
+while that error propagates, and ``sys.exc_info()`` there is the error the Runner is
+about to raise: max turns, a ``RunConfig`` guardrail tripwire, an error in the app's
+own hooks, a cancellation. A streamed run that stops at max turns raises only to the
+consumer, so the Runner's ``set_error`` on the span (``"Max turns exceeded"``) is read
+as well.
+
+``finish`` and ``attach_error_to_span`` are wrapped once, process-wide, and delegate
+unchanged. Only a span registered for a tracked run is acted on, by identity.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .code_defined import _ResolvedAgentHooks, _RunState
+
+logger = logging.getLogger("launchdarkly_ai_openai_agents.runner_spans")
+
+#: Agent spans of tracked runs, by identity. Spans have ``__slots__`` and no weak
+#: references, so each entry holds its span and is removed when the run ends.
+_watched: dict[int, tuple[Any, _ResolvedAgentHooks, _RunState]] = {}
+_installed = False
+
+#: The ``SpanError`` message the Runner sets on the agent span at max turns.
+_MAX_TURNS_MESSAGE = "Max turns exceeded"
+_MAX_TURNS_TYPE = "MaxTurnsExceeded"
+
+_AGENTS_DIR = ""
+
+
+def install() -> None:
+    """Wraps the span classes' ``finish`` and the Runner's span error helper, once."""
+    global _installed, _AGENTS_DIR
+    if _installed:
+        return
+    _installed = True
+    try:
+        import agents
+        from agents.tracing.spans import NoOpSpan, SpanImpl
+        from agents.util import _error_tracing
+
+        _AGENTS_DIR = os.path.dirname(os.path.abspath(agents.__file__)) + os.sep
+        for cls in (NoOpSpan, SpanImpl):
+            _wrap_finish(cls)
+        original = _error_tracing.attach_error_to_span
+
+        def attach_error_to_span(span: Any, error: Any) -> None:
+            original(span, error)
+            try:
+                _span_error(span, error)
+            except Exception:  # pragma: no cover - defensive
+                logger.debug("Could not read a span error", exc_info=True)
+
+        _error_tracing.attach_error_to_span = attach_error_to_span
+    except Exception:
+        logger.warning(
+            "Could not observe the Runner's agent spans; errors that no hook reports "
+            "are left to the end-of-run fallback",
+            exc_info=True,
+        )
+
+
+def _wrap_finish(cls: Any) -> None:
+    original = cls.finish
+    if getattr(original, "_launchdarkly_wrapped", False):
+        return
+
+    def finish(self: Any, reset_current: bool = False) -> None:
+        # Read before the original runs: a handled exception inside it would not
+        # change it, but this keeps the read next to the Runner's own frame.
+        error = sys.exc_info()[1]
+        original(self, reset_current)
+        entry = _watched.get(id(self))
+        if entry is None or entry[0] is not self:
+            return
+        del _watched[id(self)]
+        try:
+            entry[1]._agent_span_finished(entry[2], _runs_error(error))
+        except Exception:
+            logger.warning("Code-defined tracking failed at a run's end", exc_info=True)
+
+    finish._launchdarkly_wrapped = True  # type: ignore[attr-defined]
+    cls.finish = finish
+
+
+def _runs_error(error: BaseException | None) -> BaseException | None:
+    """*error*, when the Runner raised it: one the app is handling around its own
+    ``Runner.run`` call is not the run's. The run's error passed through the Agents
+    SDK's frames on its way here."""
+    if error is None:
+        return None
+    tb = error.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_filename.startswith(_AGENTS_DIR):
+            return error
+        tb = tb.tb_next
+    return None
+
+
+def _span_error(span: Any, error: Any) -> None:
+    entry = _watched.get(id(span))
+    if entry is None or entry[0] is not span:
+        return
+    # ``SpanError`` is a TypedDict.
+    message = error.get("message") if isinstance(error, dict) else None
+    if message == _MAX_TURNS_MESSAGE:
+        entry[2].span_error_type = _MAX_TURNS_TYPE
+        data = error.get("data") or {}
+        max_turns = data.get("max_turns") if isinstance(data, dict) else None
+        entry[2].span_error_message = (
+            f"Max turns ({max_turns}) exceeded" if max_turns is not None else None
+        )
+
+
+def watch(hooks: _ResolvedAgentHooks, state: _RunState, agent_name: str) -> None:
+    """Registers the agent span of the run in flight: the nearest current span whose
+    data is an agent span with the copy's name. Called from the copy's hooks, where
+    the current span is the Runner's turn span, inside the agent span."""
+    if state.agent_span is not None:
+        return
+    try:
+        from agents.tracing import get_current_span
+        from agents.tracing.span_data import AgentSpanData
+    except ImportError:  # pragma: no cover - defensive
+        return
+    span = get_current_span()
+    for _ in range(8):
+        if span is None:
+            return
+        data = getattr(span, "span_data", None)
+        if isinstance(data, AgentSpanData) and data.name == agent_name:
+            state.agent_span = span
+            _watched[id(span)] = (span, hooks, state)
+            return
+        token = getattr(span, "_prev_span_token", None)
+        span = getattr(token, "old_value", None)
+        if span is not None and not hasattr(span, "span_data"):
+            # contextvars.Token.MISSING
+            return
+
+
+def unwatch(state: _RunState) -> None:
+    span = state.agent_span
+    if span is None:
+        return
+    entry = _watched.get(id(span))
+    if entry is not None and entry[0] is span:
+        del _watched[id(span)]

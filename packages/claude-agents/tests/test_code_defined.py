@@ -869,3 +869,105 @@ async def test_live_cli_fires_stop_failure_for_an_auth_error(
     assert len(errors) == 1
     (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
     assert root.attributes["error.type"] == "authentication_failed"
+
+
+# ─── max turns and interrupts (§10.6) ─────────────────────────────
+
+
+async def _tool_turn(session: Session, message_id: str, use_id: str) -> None:
+    session.write(_assistant(message_id, _tool_use(use_id, "Read", {"p": use_id})))
+    await session.tool("Read", use_id, {"p": use_id}, "ok")
+    session.write(
+        _user([{"type": "tool_result", "tool_use_id": use_id, "content": "ok"}])
+    )
+
+
+def _root_of(exporter: InMemorySpanExporter) -> ReadableSpan:
+    (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+    return root
+
+
+class TestMaxTurns:
+    async def test_the_last_allowed_turns_tools_settling_fails_the_run(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        session = Session(await _resolve(_code_options(max_turns=2)), tmp_path)
+        await session.prompt("read twice")
+        await _tool_turn(session, "msg_1", "tu1")
+        await _settle()
+        assert "$ld:ai:generation:error" not in _names(client)
+        await _tool_turn(session, "msg_2", "tu2")
+        await _settle()
+        names = _names(client)
+        assert names.count("$ld:ai:generation:error") == 1
+        assert "$ld:ai:generation:success" not in names
+        root = _root_of(exporter)
+        assert root.attributes["error.type"] == "error_max_turns"
+        assert root.status.description == "Reached maximum number of turns (2)"
+        assert len(_by_name(exporter.get_finished_spans(), "chat ")) == 2
+
+    async def test_a_transcript_written_behind_the_hook_is_waited_for(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        session = Session(await _resolve(_code_options(max_turns=1)), tmp_path)
+        await session.prompt("read")
+        await session.tool("Read", "tu1", {}, "ok")
+        await asyncio.sleep(0.1)
+        session.write(_assistant("msg_1", _tool_use("tu1", "Read", {})))
+        await _settle()
+        assert _names(client).count("$ld:ai:generation:error") == 1
+        assert _root_of(exporter).attributes["error.type"] == "error_max_turns"
+
+    async def test_turns_below_the_limit_leave_the_run_open(
+        self, tmp_path: Path
+    ) -> None:
+        client = _client(_variation())
+        session = Session(await _resolve(_code_options(max_turns=3)), tmp_path)
+        await session.prompt("read twice")
+        await _tool_turn(session, "msg_1", "tu1")
+        await _tool_turn(session, "msg_2", "tu2")
+        session.write(_assistant("msg_3", _text("done")))
+        await session.stop("done")
+        await _settle()
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert "$ld:ai:generation:error" not in names
+
+
+class TestInterrupt:
+    async def test_a_new_prompt_after_an_interrupt_cancels_the_open_run(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await session.prompt("read", prompt_id="p1")
+        session.write(_assistant("msg_1", _tool_use("tu1", "Read", {})))
+        await session._ours("PreToolUse")(
+            session._input(
+                "PreToolUse", tool_name="Read", tool_use_id="tu1", tool_input={}
+            ),
+            "tu1",
+            {},
+        )
+        session.write(_user([_text("[Request interrupted by user for tool use]")]))
+        await session.prompt("something else", prompt_id="p2")
+        names = _names(client)
+        assert names.count("$ld:ai:generation:error") == 1
+        root = _root_of(exporter)
+        assert root.attributes["error.type"] == "cancelled"
+        assert root.attributes["launchdarkly.run.cancelled"] is True
+        (tool,) = _by_name(exporter.get_finished_spans(), "execute_tool")
+        assert tool.attributes["launchdarkly.run.cancelled"] is True
+        assert tool.attributes["error.type"] == "tool_error"
+
+    async def test_a_new_prompt_with_no_interrupt_ends_it_unfinished(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await session.prompt("first", prompt_id="p1")
+        await session.prompt("second", prompt_id="p2")
+        assert _names(client).count("$ld:ai:generation:error") == 1
+        assert _root_of(exporter).attributes["error.type"] == "run_unfinished"
