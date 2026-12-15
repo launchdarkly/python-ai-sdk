@@ -310,3 +310,50 @@ class TestGraphStream:
         assert names.count("$ld:ai:graph:invocation_success") == 1
         assert "$ld:ai:graph:invocation_failure" not in names
         assert _graph_span().status.status_code is StatusCode.OK
+
+
+class TestGraphStreamOutcomesAreFinal:
+    async def test_a_stop_while_node_done_is_delivered_keeps_the_handoff(
+        self, client: MagicMock
+    ) -> None:
+        handler = _handler()
+        stream = graph("graph-key", handlers=[handler]).stream("hi", CONTEXT)
+        async for event in stream:
+            if event.get("type") == "node_done" and event.get("nodeKey") == "leaf-node":
+                break
+        await stream.aclose()
+        names = _graph_names(client)
+        assert names.count("$ld:ai:graph:handoff_success") == 1
+        assert "$ld:ai:graph:handoff_failure" not in names
+
+    async def test_a_cancel_during_the_graph_judge_keeps_the_success(
+        self, client: MagicMock
+    ) -> None:
+        judging = asyncio.Event()
+
+        async def hanging_judges(*args: Any, **kwargs: Any) -> dict:
+            judges = (kwargs.get("config") or {}).get("judgeConfiguration") or {}
+            if not any(j.get("key") == "judge-key" for j in judges.get("judges", [])):
+                return {}  # a node's own judges
+            judging.set()
+            await asyncio.Event().wait()
+            return {}
+
+        async def consume() -> None:
+            async for _ in graph(
+                "graph-key", handlers=[_handler()], graph_judge="judge-key"
+            ).stream("hi", CONTEXT):
+                pass
+
+        with patch("launchdarkly_ai_server.judges.run_judges", hanging_judges):
+            task = asyncio.create_task(consume())
+            await asyncio.wait_for(judging.wait(), timeout=2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        names = _graph_names(client)
+        assert names.count("$ld:ai:graph:invocation_success") == 1
+        assert "$ld:ai:graph:invocation_failure" not in names
+        span = _graph_span()
+        assert span.status.status_code is StatusCode.OK
+        assert "error.type" not in span.attributes

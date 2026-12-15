@@ -127,14 +127,16 @@ async def _run_query(
     host_options: dict[str, Any] | None = None,
     spent: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Runs one node's ``query()``. *spent*, when given, receives the node's usage as soon
-    as its ``ResultMessage`` arrives, so a node whose result is a failure still reports the
-    tokens it spent."""
+    """Runs one node's ``query()``. *spent*, when given, receives the node's usage as it
+    accrues: the sum of each completed model response's usage, replaced by the run total
+    once its ``ResultMessage`` arrives. A node that fails or is cancelled after a completed
+    turn still reports the tokens that turn spent."""
     import importlib
 
     sdk = importlib.import_module("claude_agent_sdk")
     ClaudeAgentOptions = sdk.ClaudeAgentOptions
     ResultMessage = sdk.ResultMessage
+    AssistantMessage = getattr(sdk, "AssistantMessage", None)
     query_fn = sdk.query
     create_server = sdk.create_sdk_mcp_server
 
@@ -203,6 +205,10 @@ async def _run_query(
 
     output = ""
     raw_usage: dict[str, Any] = {}
+    # Per-response usage, summed once per response: the blocks of one response share a
+    # message_id and repeat the same usage bag.
+    response_usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0}
+    seen_responses: set[str] = set()
 
     # Hold an explicit reference so we can call aclose() in the finally block.
     # Bare `return` inside `async for` abandons the generator — Python's asyncio
@@ -211,6 +217,20 @@ async def _run_query(
     gen = query_fn(prompt=query_prompt, options=options)
     try:
         async for message in gen:
+            if (
+                spent is not None
+                and isinstance(AssistantMessage, type)
+                and isinstance(message, AssistantMessage)
+                and getattr(message, "usage", None)
+            ):
+                response_id = getattr(message, "message_id", None)
+                if response_id is None or response_id not in seen_responses:
+                    if response_id is not None:
+                        seen_responses.add(response_id)
+                    usage = getattr(message, "usage", None) or {}
+                    for key in response_usage:
+                        response_usage[key] += int(usage.get(key, 0) or 0)
+                    spent["usage"] = _node_usage(response_usage)
             if isinstance(message, ResultMessage):
                 if spent is not None and message.usage:
                     spent["usage"] = _node_usage(message.usage)

@@ -540,6 +540,7 @@ async def _build_graph(
         from_node: GraphNode | None = opts.get("from")
 
         yield {"type": "node_start", "nodeKey": node.key}
+        handoff_settled = False
 
         try:
             response = ""
@@ -614,6 +615,9 @@ async def _build_graph(
                     },
                     1,
                 )
+            # The handoff has its outcome. A caller that stops while node_done is being
+            # delivered does not also fail it.
+            handoff_settled = True
 
             # The node's own judges; omitted when none produced a result, as on done.
             node_done: GraphStreamEvent = {
@@ -636,7 +640,7 @@ async def _build_graph(
                     }
                 )
         except _NODE_FAILURES:
-            if from_node:
+            if from_node and not handoff_settled:
                 get_client().track(
                     "$ld:ai:graph:handoff_failure",
                     ld_ctx,
@@ -687,6 +691,7 @@ async def _build_graph(
         chosen = routing["chosen"]
 
         yield {"type": "node_start", "nodeKey": node.key}
+        handoff_settled = False
 
         try:
             response = ""
@@ -767,6 +772,9 @@ async def _build_graph(
                     },
                     1,
                 )
+            # The handoff has its outcome. A caller that stops while node_done is being
+            # delivered does not also fail it.
+            handoff_settled = True
 
             # The node's own judges; omitted when none produced a result, as on done.
             node_done: GraphStreamEvent = {
@@ -791,7 +799,7 @@ async def _build_graph(
                 )
         except _NODE_FAILURES:
             chosen_key = chosen()
-            if chosen_key:
+            if chosen_key and not handoff_settled:
                 get_client().track(
                     "$ld:ai:graph:handoff_failure",
                     ld_ctx,
@@ -1390,6 +1398,9 @@ class GraphInstance:
                     end_span_once(span, ended)
             raise
         finally:
+            # A run that already reported success (a cancel during the graph judge) ends OK.
+            if succeeded and span is not None and id(span) not in ended:
+                span.set_status(Status(StatusCode.OK))
             # A no-op after success or an Exception. Otherwise the stream was cancelled
             # or abandoned, and the graph span fails as cancelled, as config()'s do.
             end_span_once(

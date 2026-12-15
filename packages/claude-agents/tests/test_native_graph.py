@@ -1933,6 +1933,42 @@ class TestNativeGraphFailureTracking:
         assert not set(self.TOKENS) & set(root)
         assert self._graph_span().attributes["error.type"] == "ValueError"
 
+    async def test_a_node_cancelled_after_a_completed_turn_sends_its_tokens(
+        self,
+    ) -> None:
+        # No ResultMessage yet: the spend comes from the completed responses, each counted
+        # once although its blocks repeat the same usage bag.
+        client, calls = self._client()
+        mock_sdk = _make_sdk_mock()
+        started = asyncio.Event()
+
+        class _Assistant:
+            def __init__(self, message_id: str, usage: dict[str, int]) -> None:
+                self.message_id = message_id
+                self.usage = usage
+                self.content: list[Any] = []
+
+        async def _query(**kwargs: Any) -> AsyncIterator[Any]:
+            yield _Assistant("msg-1", {"input_tokens": 5, "output_tokens": 2})
+            yield _Assistant("msg-1", {"input_tokens": 5, "output_tokens": 2})
+            yield _Assistant("msg-2", {"input_tokens": 1, "output_tokens": 1})
+            started.set()
+            await asyncio.Event().wait()
+
+        mock_sdk.query = _query
+        mock_sdk.AssistantMessage = _Assistant
+        task = asyncio.create_task(self._run(mock_sdk, _make_graph_def(), client))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        root = self._node(calls, "root")
+        assert root["$ld:ai:generation:error"][1] == 1
+        assert root["$ld:ai:tokens:input"][1] == 6
+        assert root["$ld:ai:tokens:output"][1] == 3
+        assert root["$ld:ai:tokens:total"][1] == 9
+
     async def test_a_cancelled_run_is_a_failed_node_and_graph(self) -> None:
         from opentelemetry.trace import StatusCode
 
