@@ -466,6 +466,26 @@ class TestRows:
         )
         assert answer == {}
 
+    async def test_a_selected_default_built_in_the_code_never_listed_is_offered(
+        self,
+    ) -> None:
+        """``Task`` is a default built-in the code never pre-approved: selecting it
+        keeps it offered, next to the selected built-in the code listed."""
+        fn = {"type": "function", "parameters": {}}
+        _client(
+            _variation(
+                "b",
+                tools={
+                    "Task": {"name": "Task", **fn},
+                    "Read": {"name": "Read", **fn},
+                    "add": {"name": "add", **fn},
+                },
+            )
+        )
+        result = await _resolve(_code_options())
+        assert result.tools == ["Read", "Task"]
+        assert result.allowed_tools == ["mcp__tools__add", "Read"]
+
     async def test_no_tools_field_leaves_the_codes_tools(self) -> None:
         _client(_variation("b"))
         options = _code_options(tools=["Read", "Bash"])
@@ -1195,6 +1215,19 @@ async def test_live_cli_drops_the_tools_a_variation_does_not_select(
     assert "Bash" not in tools
     # With ``tools`` unset the selection also limits the default built-ins.
     assert "Grep" not in tools
+
+    # A selected default built-in the code never listed stays offered.
+    _client(
+        _variation(
+            "b",
+            tools={
+                "Read": {"name": "Read", "type": "function", "parameters": {}},
+                "Task": {"name": "Task", "type": "function", "parameters": {}},
+            },
+        )
+    )
+    tools = await offered(await _resolve(code))
+    assert "Task" in tools and "Read" in tools and "Bash" not in tools
 
 
 @pytest.mark.skipif(
