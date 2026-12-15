@@ -25,7 +25,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import StatusCode
 
 import launchdarkly_ai_server.lifecycle as lifecycle_module
-from launchdarkly_ai_server import ProviderHandler, graph, report_spent_usage
+from launchdarkly_ai_server import ProviderHandler, _report_spent_usage, graph
 from launchdarkly_ai_server.sdk_usage import reset_sdk_usage
 
 CONTEXT = {"kind": "user", "key": "u1"}
@@ -146,7 +146,7 @@ def _handler(
                 raise leaf_error
         finally:
             if leaf_spent is not None:
-                report_spent_usage(variables, leaf_spent)
+                _report_spent_usage(variables, leaf_spent)
         return {"output": "leaf", "usage": {"input_tokens": 2, "output_tokens": 2}}
 
     async def stream_fn(
@@ -175,7 +175,7 @@ def _handler(
             }
         finally:
             if leaf_spent is not None:
-                report_spent_usage(variables, leaf_spent)
+                _report_spent_usage(variables, leaf_spent)
 
     return ProviderHandler(
         fn=fn, provides_for=("TestProvider", "messages"), stream_fn=stream_fn

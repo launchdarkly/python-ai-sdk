@@ -375,8 +375,6 @@ A call that raises sends `$ld:ai:generation:error` and `$ld:ai:duration:total` o
 
 On the trace, the run's root span ends ERROR with `error.type` set to the exception's class name, plus `http.response.status_code` when the error carries an HTTP status. A cancelled call carries `error.type` `cancelled` and `launchdarkly.run.cancelled: true`, and a stream the caller stopped reading also carries `launchdarkly.stream.abandoned: true`. The root carries the usage the run had spent.
 
-A custom handler reports what it spent with `report_spent_usage(variables, usage)` on every path that ends the run without returning, passing the run total so far: the same raw usage bag it would return on success, or a `SpanUsage`. `set_error_attributes(span, error)` writes `error.type` and the HTTP status the same way the built-in handlers do.
-
 #### Deferred judges
 
 With `skip_judges=True`, `invoke()` returns `judge_tasks` instead of running them. Run each with `run_judge(task, handlers)` on your own thread or process, then track the result. A judge that scores several labels in one call (a TypeSafe judge, for example) returns `metrics`: track each entry under its own `eventKey`, and do not also track `evaluation_metric_key`.

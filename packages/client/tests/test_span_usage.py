@@ -575,31 +575,31 @@ class TestEndUnfinishedSpans:
 
 class TestSetErrorAttributes:
     def test_writes_the_exception_class_name(self) -> None:
-        from launchdarkly_ai_server import set_error_attributes
+        from launchdarkly_ai_server import _set_error_attributes
 
         span = FakeSpan()
-        set_error_attributes(span, ValueError("bad"))
+        _set_error_attributes(span, ValueError("bad"))
         assert span.attributes == {"error.type": "ValueError"}
 
     def test_a_cancellation_is_cancelled(self) -> None:
         import asyncio
 
-        from launchdarkly_ai_server import set_error_attributes
+        from launchdarkly_ai_server import _set_error_attributes
 
         span = FakeSpan()
-        set_error_attributes(span, asyncio.CancelledError())
+        _set_error_attributes(span, asyncio.CancelledError())
         assert span.attributes["error.type"] == "cancelled"
         assert span.attributes["launchdarkly.run.cancelled"] is True
 
     def test_an_ordinary_failure_is_not_marked_cancelled(self) -> None:
-        from launchdarkly_ai_server import set_error_attributes
+        from launchdarkly_ai_server import _set_error_attributes
 
         span = FakeSpan()
-        set_error_attributes(span, RuntimeError())
+        _set_error_attributes(span, RuntimeError())
         assert "launchdarkly.run.cancelled" not in span.attributes
 
     def test_writes_the_http_status_when_the_error_has_one(self) -> None:
-        from launchdarkly_ai_server import set_error_attributes
+        from launchdarkly_ai_server import _set_error_attributes
 
         class RateLimitError(Exception):
             status_code = 429
@@ -611,38 +611,38 @@ class TestSetErrorAttributes:
             response = Response()
 
         span = FakeSpan()
-        set_error_attributes(span, RateLimitError())
+        _set_error_attributes(span, RateLimitError())
         assert span.attributes == {
             "error.type": "RateLimitError",
             "http.response.status_code": 429,
         }
         span = FakeSpan()
-        set_error_attributes(span, APIError())
+        _set_error_attributes(span, APIError())
         assert span.attributes["http.response.status_code"] == 503
 
     def test_a_bool_status_is_not_a_status(self) -> None:
-        from launchdarkly_ai_server import set_error_attributes
+        from launchdarkly_ai_server import _set_error_attributes
 
         class Odd(Exception):
             status = True
 
         span = FakeSpan()
-        set_error_attributes(span, Odd())
+        _set_error_attributes(span, Odd())
         assert "http.response.status_code" not in span.attributes
 
     def test_none_span_is_a_no_op(self) -> None:
-        from launchdarkly_ai_server import set_error_attributes
+        from launchdarkly_ai_server import _set_error_attributes
 
-        set_error_attributes(None, ValueError())
+        _set_error_attributes(None, ValueError())
 
 
 class TestReportSpentUsage:
     def test_parses_a_raw_bag_with_the_cache_rule(self) -> None:
-        from launchdarkly_ai_server import report_spent_usage
+        from launchdarkly_ai_server import _report_spent_usage
         from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY, _spent_usage
 
         sink: dict[str, Any] = {}
-        report_spent_usage(
+        _report_spent_usage(
             {_SPENT_USAGE_KEY: sink},
             {"input_tokens": 3, "output_tokens": 4, "cache_read_input_tokens": 10},
         )
@@ -651,29 +651,29 @@ class TestReportSpentUsage:
         assert (usage["input"], usage["output"], usage["total"]) == (13, 4, 17)
 
     def test_takes_a_folded_span_usage(self) -> None:
-        from launchdarkly_ai_server import SpanUsage, report_spent_usage
+        from launchdarkly_ai_server import SpanUsage, _report_spent_usage
         from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY, _spent_usage
 
         sink: dict[str, Any] = {}
-        report_spent_usage({_SPENT_USAGE_KEY: sink}, SpanUsage(input=5, output=2))
+        _report_spent_usage({_SPENT_USAGE_KEY: sink}, SpanUsage(input=5, output=2))
         assert _spent_usage(sink) == {"input": 5, "output": 2, "total": 7}
 
     def test_a_later_report_replaces_the_earlier_one(self) -> None:
-        from launchdarkly_ai_server import SpanUsage, report_spent_usage
+        from launchdarkly_ai_server import SpanUsage, _report_spent_usage
         from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY, _spent_usage
 
         sink: dict[str, Any] = {}
         variables = {_SPENT_USAGE_KEY: sink}
-        report_spent_usage(variables, SpanUsage(input=5, output=2))
-        report_spent_usage(variables, SpanUsage(input=9, output=3))
+        _report_spent_usage(variables, SpanUsage(input=5, output=2))
+        _report_spent_usage(variables, SpanUsage(input=9, output=3))
         assert _spent_usage(sink) == {"input": 9, "output": 3, "total": 12}
 
     def test_without_a_sink_it_is_a_no_op(self) -> None:
-        from launchdarkly_ai_server import SpanUsage, report_spent_usage
+        from launchdarkly_ai_server import SpanUsage, _report_spent_usage
 
-        report_spent_usage(None, SpanUsage(input=1))
-        report_spent_usage({}, SpanUsage(input=1))
-        report_spent_usage({"__ld_spent_usage": "not a sink"}, SpanUsage(input=1))
+        _report_spent_usage(None, SpanUsage(input=1))
+        _report_spent_usage({}, SpanUsage(input=1))
+        _report_spent_usage({"__ld_spent_usage": "not a sink"}, SpanUsage(input=1))
 
     def test_a_caller_supplied_sink_never_reaches_a_handler(self) -> None:
         from launchdarkly_ai_server.utils import _without_span_attributes

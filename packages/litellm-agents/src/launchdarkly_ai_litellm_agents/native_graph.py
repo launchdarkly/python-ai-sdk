@@ -22,12 +22,12 @@ from launchdarkly_ai_server import (
     NativeTool,
     RunUsage,
     SpanUsage,
+    _set_error_attributes,
     compose_history,
     get_client,
     make_track_data,
     parse_template,
     report_usage,
-    set_error_attributes,
     set_ld_span_attributes,
     to_ld_context,
 )
@@ -410,7 +410,7 @@ def to_litellm_agents(
             if span:
                 if isinstance(exc, Exception):
                     span.record_exception(exc)
-                set_error_attributes(span, exc)
+                _set_error_attributes(span, exc)
                 span.set_status(SpanStatusCode.ERROR, str(exc) or type(exc).__name__)
             if ld_context:
                 client = get_client()

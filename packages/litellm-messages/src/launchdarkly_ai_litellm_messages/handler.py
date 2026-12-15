@@ -17,14 +17,14 @@ from launchdarkly_ai_server import (
     SpanUsage,
     _config,
     _create_handler,
+    _report_spent_usage,
+    _set_error_attributes,
     content_to_text,
     end_span_once,
     image_block_to_url,
     is_function_tool,
     parse_template,
-    report_spent_usage,
     report_usage,
-    set_error_attributes,
     set_input_content_attributes,
     set_ld_span_attributes,
     set_model_identity_attributes,
@@ -383,7 +383,7 @@ def _succeed_span(span: Any, ended: set[int]) -> None:
 
 def _fail_span(span: Any, error: BaseException, ended: set[int]) -> None:
     span.record_exception(error)
-    set_error_attributes(span, error)
+    _set_error_attributes(span, error)
     span.set_status(StatusCode.ERROR, str(error))
     end_span_once(span, ended)
 
@@ -640,7 +640,7 @@ def _create_litellm_messages_handler(
                     )
                     set_usage_span_attributes(root, total)
                 # config() tracks these tokens only when the run failed or was cancelled.
-                report_spent_usage(values, total)
+                _report_spent_usage(values, total)
             end_span_once(root, ended, cancelled=True)
 
     def stream(
@@ -832,7 +832,7 @@ async def _stream(
         if usage_reported:
             # config() tracks these tokens only when the run failed, was cancelled or was
             # abandoned.
-            report_spent_usage(variables, total)
+            _report_spent_usage(variables, total)
         if not completed:
             # Abandoned or cancelled: every open span ends ERROR with error.type cancelled.
             if open_model is not None:

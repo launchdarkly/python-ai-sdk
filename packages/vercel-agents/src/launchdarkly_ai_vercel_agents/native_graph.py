@@ -17,10 +17,10 @@ from launchdarkly_ai_server import (
     LDContext,
     NativeGraphRunner,
     NativeTool,
+    _set_error_attributes,
     get_client,
     make_track_data,
     report_usage,
-    set_error_attributes,
     set_ld_span_attributes,
     to_ld_context,
 )
@@ -314,7 +314,7 @@ def to_vercel_agents(
             # CancelledError still propagates.
             if isinstance(exc, Exception):
                 span.record_exception(exc)
-            set_error_attributes(span, exc)
+            _set_error_attributes(span, exc)
             span.set_status(StatusCode.ERROR, str(exc) or type(exc).__name__)
             if context is not None:
                 if open_node is not None:

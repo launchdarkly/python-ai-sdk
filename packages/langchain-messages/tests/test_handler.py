@@ -2614,7 +2614,7 @@ class TestCancellationEndsEverySpan:
 
 class TestFailedAndCancelledRunsReportWhatTheySpent:
     """A failed or cancelled run reports the tokens its completed turns spent, both on the
-    root and to config() through report_spent_usage, and its root carries error.type."""
+    root and to config() through _report_spent_usage, and its root carries error.type."""
 
     CONFIG_WITH_SEARCH = _with_tools(CONFIG, "search")
 

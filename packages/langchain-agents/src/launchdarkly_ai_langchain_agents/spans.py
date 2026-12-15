@@ -25,13 +25,13 @@ from launchdarkly_ai_server import (
     RunUsage,
     SpanUsage,
     ToolDefinitionInput,
+    _set_error_attributes,
     create_run_usage,
     end_span_once,
     end_unfinished_spans,
     lang_chain_finish_reasons,
     lang_chain_span_messages,
     lang_chain_span_usage,
-    set_error_attributes,
     set_input_content_attributes,
     set_ld_span_attributes,
     set_model_identity_attributes,
@@ -206,7 +206,7 @@ def fail_span(span: Any, error: BaseException, tracker: set[int] | None = None) 
     if span is None:
         return
     span.record_exception(error)
-    set_error_attributes(span, error)
+    _set_error_attributes(span, error)
     span.set_status(SpanStatusCode.ERROR, str(error))
     if tracker is not None:
         end_span_once(span, tracker)

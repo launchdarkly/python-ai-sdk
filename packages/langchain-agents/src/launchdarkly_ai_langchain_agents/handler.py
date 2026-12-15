@@ -21,6 +21,7 @@ from launchdarkly_ai_server import (
     SpanMessagePart,
     _config,
     _create_handler,
+    _report_spent_usage,
     compose_history,
     create_run_usage,
     end_span_once,
@@ -30,7 +31,6 @@ from launchdarkly_ai_server import (
     lang_chain_span_messages,
     lang_chain_span_usage,
     parse_template,
-    report_spent_usage,
     report_usage,
     set_input_content_attributes,
     set_output_content_attributes,
@@ -1002,7 +1002,7 @@ def _create_langchain_agents_handler(
                 finish_root_span(open_root_span, config, span_callbacks.run_usage.total)
             if span_callbacks.run_usage.reported:
                 # config() tracks these tokens only when the run failed or was cancelled.
-                report_spent_usage(vs, span_callbacks.run_usage.total)
+                _report_spent_usage(vs, span_callbacks.run_usage.total)
             end_unfinished_spans(open_root_span)
 
     def _stream_impl(
@@ -1200,7 +1200,7 @@ async def _stream_gen(
         if span_callbacks.run_usage.reported:
             # config() tracks these tokens only when the run failed, was cancelled or was
             # abandoned.
-            report_spent_usage(variables, span_callbacks.run_usage.total)
+            _report_spent_usage(variables, span_callbacks.run_usage.total)
         end_span_once(span, ended, abandoned=True, cancelled=cancelled)
 
 

@@ -833,7 +833,7 @@ def test_root_and_chat_spans_write_the_provider_name(
 
 class TestFailedAndCancelledRunsReportWhatTheySpent:
     """A failed or cancelled run reports the tokens its completed turns spent, both on the
-    root and to config() through report_spent_usage, and its spans carry error.type."""
+    root and to config() through _report_spent_usage, and its spans carry error.type."""
 
     @staticmethod
     def _sink_variables() -> tuple[dict[str, Any], dict[str, Any]]:

@@ -501,7 +501,7 @@ def _sink() -> tuple[dict[str, Any], dict[str, Any]]:
 
 class TestFailedAndCancelledRunsReportWhatTheySpent:
     """A failed, cancelled or abandoned run reports the tokens its finished turns spent,
-    on the root and to config() through report_spent_usage."""
+    on the root and to config() through _report_spent_usage."""
 
     @pytest.mark.asyncio
     async def test_a_second_turn_failure_reports_the_first_turn(

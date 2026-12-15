@@ -23,13 +23,13 @@ from launchdarkly_ai_server import (
     LDContext,
     NativeGraphRunner,
     NativeTool,
+    _set_error_attributes,
     compose_history,
     get_client,
     is_function_tool,
     make_track_data,
     parse_template,
     report_usage,
-    set_error_attributes,
     set_ld_span_attributes,
     to_ld_context,
     tool_result_string,
@@ -625,7 +625,7 @@ def to_lang_graph(
             if span:
                 if isinstance(exc, Exception):
                     span.record_exception(exc)
-                set_error_attributes(span, exc)
+                _set_error_attributes(span, exc)
                 span.set_status(SpanStatusCode.ERROR, str(exc) or "cancelled")
             if ld_context:
                 # Duration then failure, as core graph() and the other runners send them.

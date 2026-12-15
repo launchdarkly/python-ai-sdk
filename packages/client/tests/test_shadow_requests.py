@@ -1231,7 +1231,7 @@ class TestShadowFailureTracking:
                 if error is not None:
                     raise error
             finally:
-                launchdarkly_ai_server.report_spent_usage(
+                launchdarkly_ai_server._report_spent_usage(
                     variables, {"input_tokens": 6, "output_tokens": 3}
                 )
             return {

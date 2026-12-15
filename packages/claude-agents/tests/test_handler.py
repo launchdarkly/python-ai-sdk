@@ -2944,7 +2944,7 @@ def _totals(sink: dict[str, Any]) -> dict[str, int]:
 
 class TestFailedAndCancelledRunsReportWhatTheySpent:
     """A failed or cancelled run reports the tokens its completed responses spent, both on the
-    root and to config() through report_spent_usage, and its root carries error.type."""
+    root and to config() through _report_spent_usage, and its root carries error.type."""
 
     @staticmethod
     def _sink_variables() -> tuple[dict[str, Any], dict[str, Any]]:

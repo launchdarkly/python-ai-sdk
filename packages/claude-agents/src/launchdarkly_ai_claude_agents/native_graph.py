@@ -23,10 +23,10 @@ from launchdarkly_ai_server import (
     LDContext,
     NativeGraphRunner,
     NativeTool,
+    _set_error_attributes,
     get_client,
     make_track_data,
     report_usage,
-    set_error_attributes,
     set_ld_span_attributes,
     to_ld_context,
 )
@@ -538,7 +538,7 @@ def to_claude_agents(
             if span:
                 if isinstance(exc, Exception):
                     span.record_exception(exc)
-                set_error_attributes(span, exc)
+                _set_error_attributes(span, exc)
                 span.set_status(SpanStatusCode.ERROR, str(exc) or "cancelled")
             if ld_context:
                 # Duration then failure, as core graph() and the other runners send them.

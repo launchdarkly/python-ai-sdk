@@ -658,7 +658,7 @@ def status_code_of(error: BaseException | None) -> int | None:
     return None
 
 
-def set_error_attributes(
+def _set_error_attributes(
     span: Any, error: BaseException | None, *, error_type: str | None = None
 ) -> None:
     """Writes ``error.type`` and, when the error has one, ``http.response.status_code``.
@@ -765,7 +765,7 @@ def end_unfinished_spans(*spans: Any) -> None:
 _SPENT_USAGE_KEY = "__ld_spent_usage"
 
 
-def report_spent_usage(
+def _report_spent_usage(
     variables: Mapping[str, Any] | None, usage: Mapping[str, Any] | SpanUsage | None
 ) -> None:
     """Tells ``config()`` the tokens a run had spent when it failed or was cancelled.
@@ -797,7 +797,7 @@ def report_spent_usage(
 
 
 def _spent_usage(sink: dict[str, Any] | None) -> dict[str, Any] | None:
-    """The parsed usage a handler reported through :func:`report_spent_usage`, if any."""
+    """The parsed usage a handler reported through :func:`_report_spent_usage`, if any."""
     if not sink:
         return None
     usage = sink.get("usage")

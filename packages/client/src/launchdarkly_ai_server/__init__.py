@@ -161,8 +161,6 @@ from .utils import (
     parse_json_with_possible_fences,
     parse_template,
     parse_usage,
-    report_spent_usage,
-    set_error_attributes,
     set_ld_span_attributes,
     set_model_identity_attributes,
     set_usage_span_attributes,
@@ -170,6 +168,10 @@ from .utils import (
     to_usage_dict,
 )
 from .utils import _create_handler as _create_handler
+
+# Internal: shared by the handler packages, not public API.
+from .utils import _report_spent_usage as _report_spent_usage
+from .utils import _set_error_attributes as _set_error_attributes
 from .utils import validate_max_retries as validate_max_retries
 
 # Deprecated: the 0.5.0 name. Removed in the next major release.
@@ -227,8 +229,6 @@ __all__ = [  # noqa: RUF022
     "lang_chain_span_messages",
     "lang_chain_span_usage",
     "number_or_zero",
-    "report_spent_usage",
-    "set_error_attributes",
     "set_input_content_attributes",
     "set_model_identity_attributes",
     "set_output_content_attributes",

@@ -386,7 +386,7 @@ Returns a `ConfigInstance` with:
 1. Fetches and validates the `AiConfigRep` variation from LaunchDarkly using `key` and the supplied `context`. Raises if the variation is disabled or invalid.
 2. Selects the handler by matching on `[config.provider.name, normalized mode]`. Selection priority: (a) exact provider match, ignoring any `providers` list; (b) a wildcard `['*', mode]` whose `providers` list contains the name, shortest list first and earlier registration on a tie; (c) an unscoped wildcard `['*', mode]`. Raises if no matching handler is found.
 3. Invokes the selected handler with the config, user input, tool handlers, variables, and history. The `context` passed to `.invoke()` is automatically merged into `variables` under the key `ldContext`, so templates can reference `{{ldContext.key}}`, `{{ldContext.email}}`, etc. If `history` is provided, it is passed to the handler as the 5th positional argument — messages-mode handlers splice it into the messages array; agent-mode handlers append it to the system prompt.
-4. Emits LaunchDarkly telemetry events: duration (`$ld:ai:duration:total`), outcome (`$ld:ai:generation:success` / `$ld:ai:generation:error`), and token counts (`$ld:ai:tokens:*`). A call the application cancels (`asyncio.CancelledError`, or a stream the caller stops reading, closes, or cancels) is a failure: `$ld:ai:generation:error` and `$ld:ai:duration:total` once, and the `CancelledError` still propagates. A failed or cancelled call also sends the token events for the tokens the handler reported through `report_spent_usage` before it ended, once; a failure before any usage sends none. Graph nodes (core `graph()` and the native runners) follow the same rule under each node's own run id, and the graph run sends `$ld:ai:graph:invocation_failure` with `error.type` on its `launchdarkly.graph` span, `cancelled` for a cancellation. Judges keep the earlier rule (only an `Exception` is a failure, with no token events).
+4. Emits LaunchDarkly telemetry events: duration (`$ld:ai:duration:total`), outcome (`$ld:ai:generation:success` / `$ld:ai:generation:error`), and token counts (`$ld:ai:tokens:*`). A call the application cancels (`asyncio.CancelledError`, or a stream the caller stops reading, closes, or cancels) is a failure: `$ld:ai:generation:error` and `$ld:ai:duration:total` once, and the `CancelledError` still propagates. A failed or cancelled call also sends the token events for the tokens the handler reported through `_report_spent_usage` before it ended, once; a failure before any usage sends none. Graph nodes (core `graph()` and the native runners) follow the same rule under each node's own run id, and the graph run sends `$ld:ai:graph:invocation_failure` with `error.type` on its `launchdarkly.graph` span, `cancelled` for a cancellation. Judges keep the earlier rule (only an `Exception` is a failure, with no token events).
 5. If `judgeConfiguration` is present:
    - **Default (`skip_judges=False`):** runs each configured judge inline at its `samplingRate`. Results are returned in `ProviderResponse.judge_results`.
    - **`skip_judges=True`:** builds serialisable `JudgeTask` objects for each judge (no AI calls). Returns them in `ProviderResponse.judge_tasks`. Pass each task to a background thread running `run_judge(task, handlers)`.
@@ -550,8 +550,8 @@ Do not hand-write a `span.set_attribute` for anything a shared helper covers. Th
 | `set_tool_call_content_attributes` | tool arguments and results, gated |
 | `end_span_once` | an idempotent end; a cancelled or abandoned span ends ERROR with `error.type` `cancelled` |
 | `end_unfinished_spans` | ends what a `CancelledError` left open, ERROR with `error.type` `cancelled` |
-| `set_error_attributes` | `error.type` (the exception class, or `cancelled`) and `http.response.status_code` when present |
-| `report_spent_usage` | tells `config()` the run total a failed or cancelled run had spent (not a span attribute) |
+| `_set_error_attributes` (internal) | `error.type` (the exception class, or `cancelled`) and `http.response.status_code` when present |
+| `_report_spent_usage` (internal) | tells `config()` the run total a failed or cancelled run had spent (not a span attribute) |
 
 #### Where things go
 
@@ -594,7 +594,7 @@ OK on success. ERROR with the exception recorded and `error.type` set on failure
 A cancelled run, or a stream its caller abandoned, is a failure too: ERROR with `error.type`
 `cancelled` and `launchdarkly.run.cancelled`, through `end_span_once` or `end_unfinished_spans`.
 On every one of those paths, write the run's usage to the root and pass the same total to
-`report_spent_usage(variables, ...)` when any turn reported usage, so `config()` tracks the tokens
+`_report_spent_usage(variables, ...)` when any turn reported usage, so `config()` tracks the tokens
 the run spent.
 
 #### Streaming needs a `finally`

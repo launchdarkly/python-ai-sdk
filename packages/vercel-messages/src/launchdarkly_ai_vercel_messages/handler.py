@@ -21,12 +21,12 @@ from launchdarkly_ai_server import (
     SpanUsage,
     _config,
     _create_handler,
+    _report_spent_usage,
     compose_history,
     create_run_usage,
     end_span_once,
     is_function_tool,
     parse_template,
-    report_spent_usage,
     report_usage,
 )
 from launchdarkly_ai_server.lifecycle import effective_capture_content
@@ -542,7 +542,7 @@ def _report_spent(
     if not spent.reported:
         return
     finish_root_span(span, model_name(cfg), spent.total)
-    report_spent_usage(variables, spent.total)
+    _report_spent_usage(variables, spent.total)
 
 
 def create_vercel_messages_handler(

@@ -29,11 +29,11 @@ from .types import (
     VariationMeta,
 )
 from .utils import (
+    _set_error_attributes,
     end_span_once,
     error_type_of,
     model_stamps_from_meta,
     select_handler,
-    set_error_attributes,
     set_ld_span_attributes,
     to_ld_context,
 )
@@ -59,7 +59,7 @@ def _fail_graph_span(span: Any, error: BaseException, *, record: bool = True) ->
 
     if record and isinstance(error, Exception):
         span.record_exception(error)
-    set_error_attributes(span, error)
+    _set_error_attributes(span, error)
     span.set_status(Status(StatusCode.ERROR, str(error) or error_type_of(error)))
 
 

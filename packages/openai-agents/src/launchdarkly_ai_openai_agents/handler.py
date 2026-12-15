@@ -33,6 +33,7 @@ from launchdarkly_ai_server import (
     SpanUsage,
     _config,
     _create_handler,
+    _report_spent_usage,
     compose_history,
     content_to_text,
     create_run_usage,
@@ -41,7 +42,6 @@ from launchdarkly_ai_server import (
     image_block_to_url,
     is_function_tool,
     parse_template,
-    report_spent_usage,
     report_usage,
     set_input_content_attributes,
     set_output_content_attributes,
@@ -760,9 +760,9 @@ def _create_openai_agents_handler(
                 finish_root_span(open_root_span, config, run_usage.total)
             # config() tracks these tokens only when the run failed or was cancelled.
             if failed_spend is not None:
-                report_spent_usage(vs, failed_spend)
+                _report_spent_usage(vs, failed_spend)
             elif run_usage.reported:
-                report_spent_usage(vs, run_usage.total)
+                _report_spent_usage(vs, run_usage.total)
             end_unfinished_spans(open_root_span)
 
     def _stream_impl(
@@ -943,9 +943,9 @@ async def _stream_gen(
                 finish_root_span(span, config, run_usage.total)
         # config() tracks these tokens only when the run failed, was cancelled or was abandoned.
         if failed_spend is not None:
-            report_spent_usage(variables, failed_spend)
+            _report_spent_usage(variables, failed_spend)
         elif run_usage.reported:
-            report_spent_usage(variables, run_usage.total)
+            _report_spent_usage(variables, run_usage.total)
         end_span_once(span, ended, abandoned=True, cancelled=cancelled)
 
 

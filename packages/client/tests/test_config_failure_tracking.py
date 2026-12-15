@@ -4,7 +4,7 @@ A cancelled call (``asyncio.CancelledError`` during ``invoke()``, a stream the c
 stops reading, closes or cancels) is a failure: ``$ld:ai:generation:error`` and
 ``$ld:ai:duration:total`` once each, and the ``CancelledError`` still reaches the caller.
 A failed or cancelled call also tracks the tokens its handler had already spent, once,
-when the handler reported any through ``report_spent_usage``. A failure before any usage
+when the handler reported any through ``_report_spent_usage``. A failure before any usage
 sends no token events.
 """
 
@@ -20,9 +20,9 @@ import launchdarkly_ai_server.lifecycle as lifecycle_module
 from launchdarkly_ai_server import (
     ProviderHandler,
     SpanUsage,
+    _report_spent_usage,
     agui,
     config,
-    report_spent_usage,
 )
 from launchdarkly_ai_server.sdk_usage import reset_sdk_usage
 from launchdarkly_ai_server.tracking import _execute_and_track
@@ -147,7 +147,7 @@ class TestInvokeCancelled:
                 started.set()
                 await asyncio.Event().wait()
             finally:
-                report_spent_usage(variables, {"input_tokens": 7, "output_tokens": 3})
+                _report_spent_usage(variables, {"input_tokens": 7, "output_tokens": 3})
             raise AssertionError("unreachable")
 
         task = asyncio.create_task(
@@ -166,7 +166,7 @@ class TestInvokeFailed:
         self, client: MagicMock
     ) -> None:
         async def fn(cfg, user_input, tools, variables, history=None) -> dict:
-            report_spent_usage(variables, SpanUsage(input=12, output=4))
+            _report_spent_usage(variables, SpanUsage(input=12, output=4))
             raise RuntimeError("second turn failed")
 
         with pytest.raises(RuntimeError, match="second turn failed"):
@@ -178,7 +178,7 @@ class TestInvokeFailed:
         self, client: MagicMock
     ) -> None:
         async def fn(cfg, user_input, tools, variables, history=None) -> dict:
-            report_spent_usage(
+            _report_spent_usage(
                 variables,
                 {
                     "input_tokens": 3,
@@ -208,7 +208,7 @@ class TestInvokeFailed:
         self, client: MagicMock
     ) -> None:
         async def fn(cfg, user_input, tools, variables, history=None) -> dict:
-            report_spent_usage(variables, SpanUsage(input=1, output=1))
+            _report_spent_usage(variables, SpanUsage(input=1, output=1))
             raise RuntimeError("boom")
 
         with pytest.raises(RuntimeError):
@@ -223,7 +223,7 @@ class TestInvokeFailed:
         self, client: MagicMock
     ) -> None:
         async def fn(cfg, user_input, tools, variables, history=None) -> dict:
-            report_spent_usage(variables, SpanUsage(input=1, output=1))
+            _report_spent_usage(variables, SpanUsage(input=1, output=1))
             raise RuntimeError("boom")
 
         with pytest.raises(RuntimeError):
@@ -253,7 +253,7 @@ class TestInvokeFailed:
 
     async def test_a_success_ignores_the_spent_sink(self, client: MagicMock) -> None:
         async def fn(cfg, user_input, tools, variables, history=None) -> dict:
-            report_spent_usage(variables, SpanUsage(input=50, output=50))
+            _report_spent_usage(variables, SpanUsage(input=50, output=50))
             return {"output": "ok", "usage": {"input_tokens": 2, "output_tokens": 1}}
 
         await config(key="flag", handler=_handler(fn)).invoke("q", CONTEXT)
@@ -294,7 +294,7 @@ def _streaming(
                 }
         finally:
             if report_on_exit is not None:
-                report_spent_usage(variables, report_on_exit)
+                _report_spent_usage(variables, report_on_exit)
 
     return _handler(stream_fn=stream_fn)
 
@@ -380,7 +380,7 @@ class TestStreamFailed:
     ) -> None:
         async def stream_fn(cfg, user_input, tools, variables, history=None) -> Any:
             yield {"type": "chunk", "text": "Hel"}
-            report_spent_usage(variables, {"input_tokens": 6, "output_tokens": 1})
+            _report_spent_usage(variables, {"input_tokens": 6, "output_tokens": 1})
             raise RuntimeError("second turn failed")
 
         handler = _handler(stream_fn=stream_fn)
@@ -499,7 +499,7 @@ class TestOptedOutCallers:
     async def test_a_failure_sends_no_spent_tokens(self, client: MagicMock) -> None:
         async def fn(cfg, user_input, tools, variables, history=None) -> dict:
             assert _SPENT_USAGE_KEY not in variables
-            report_spent_usage(variables, SpanUsage(input=5, output=5))
+            _report_spent_usage(variables, SpanUsage(input=5, output=5))
             raise RuntimeError("boom")
 
         with pytest.raises(RuntimeError):

@@ -317,7 +317,7 @@ async def execute_and_track(
 
     A handler that raises, or a call that is cancelled (``asyncio.CancelledError``),
     tracks ``$ld:ai:duration:total`` and ``$ld:ai:generation:error`` once, then the
-    ``$ld:ai:tokens:*`` the handler reported through :func:`report_spent_usage`, if
+    ``$ld:ai:tokens:*`` the handler reported through :func:`_report_spent_usage`, if
     any, and re-raises.
     """
     return await _execute_and_track(
@@ -365,7 +365,7 @@ async def _execute_and_track(
 
     With *cancel_and_spent* (the default, and what ``config()``, shadows and graph
     nodes use) a cancelled call is tracked as a failure, and a failed or cancelled call
-    also tracks the tokens its handler reported through :func:`report_spent_usage`.
+    also tracks the tokens its handler reported through :func:`_report_spent_usage`.
     ``False`` keeps the earlier behaviour, for judges: only an ``Exception`` is
     tracked, with no token events."""
     event_key = event_key or _same_event_key
@@ -409,7 +409,7 @@ async def _execute_and_track(
     merged_variables.pop("__ldValue", None)
     if evaluated_value is not None and _handler_captures_content(handler):
         merged_variables["__ldValue"] = evaluated_value
-    # Filled by the handler, through report_spent_usage, when the run ends without
+    # Filled by the handler, through _report_spent_usage, when the run ends without
     # returning: the tokens the turns that did complete were billed for.
     spent_sink: dict[str, Any] | None = None
     if cancel_and_spent:

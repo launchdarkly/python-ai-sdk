@@ -25,12 +25,12 @@ from launchdarkly_ai_server import (
     SpanMessage,
     SpanUsage,
     _config,
+    _report_spent_usage,
     add_cached_tokens_to_input,
     compose_history,
     content_to_text,
     end_span_once,
     parse_template,
-    report_spent_usage,
     set_input_content_attributes,
     set_output_content_attributes,
     set_tool_call_content_attributes,
@@ -1088,7 +1088,7 @@ class OpenCodeHandler(ProviderHandler):
             add_cached_tokens_to_input(usage),
             include_response_model=False,
         )
-        report_spent_usage(variables, usage)
+        _report_spent_usage(variables, usage)
 
     async def _call_impl(
         self,

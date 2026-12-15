@@ -16,9 +16,9 @@ from launchdarkly_ai_server import (
     NativeTool,
     ProviderHandler,
     _create_handler,
-    report_spent_usage,
+    _report_spent_usage,
+    _set_error_attributes,
     report_usage,
-    set_error_attributes,
     set_input_content_attributes,
     set_ld_span_attributes,
     set_model_identity_attributes,
@@ -172,7 +172,7 @@ def create_typesafe_handler(*, capture_content: bool | None = None) -> ProviderH
             # A cancelled call is a failed call: config() tracks $ld:ai:generation:error for it.
             for span in (chat, root):
                 span.set_attribute("launchdarkly.run.cancelled", True)
-                set_error_attributes(span, exc)
+                _set_error_attributes(span, exc)
                 span.set_status(Status(StatusCode.ERROR, "cancelled"))
             if spent is not None:
                 set_usage_span_attributes(root, spent)
@@ -180,8 +180,8 @@ def create_typesafe_handler(*, capture_content: bool | None = None) -> ProviderH
         except Exception as exc:
             chat.record_exception(exc)
             root.record_exception(exc)
-            set_error_attributes(chat, exc)
-            set_error_attributes(root, exc)
+            _set_error_attributes(chat, exc)
+            _set_error_attributes(root, exc)
             chat.set_status(Status(StatusCode.ERROR, str(exc)))
             root.set_status(Status(StatusCode.ERROR, str(exc)))
             if spent is not None:
@@ -190,7 +190,7 @@ def create_typesafe_handler(*, capture_content: bool | None = None) -> ProviderH
         finally:
             if spent is not None:
                 # config() tracks these tokens only when the call failed or was cancelled.
-                report_spent_usage(variables, spent)
+                _report_spent_usage(variables, spent)
             chat.end()
             root.end()
 

@@ -98,8 +98,8 @@ able to tell from the trace which path ran.
 | `context.contextKeys.<kind>` | raw per-kind context key, only when `variables.ldContext` has a usable identity | `set_ld_span_attributes` |
 | `launchdarkly.stream.abandoned` | `True`, only when abandoned | `end_span_once` |
 | `launchdarkly.run.cancelled` | `True`, only when cancelled or abandoned | `end_span_once`, `end_unfinished_spans` |
-| `error.type` | on failure only: the exception's class name, or `cancelled` for a cancelled or abandoned run | `set_error_attributes`, `end_span_once`, `end_unfinished_spans` |
-| `http.response.status_code` | on failure only, when the error carries an HTTP status | `set_error_attributes` |
+| `error.type` | on failure only: the exception's class name, or `cancelled` for a cancelled or abandoned run | `_set_error_attributes`, `end_span_once`, `end_unfinished_spans` |
+| `http.response.status_code` | on failure only, when the error carries an HTTP status | `_set_error_attributes` |
 | `gen_ai.evaluation.name` | judge config key, judge roots only | `with_judge_evaluation`, see section 4a |
 | `gen_ai.evaluation.score.value` | numeric score, judge roots only | `with_judge_evaluation`, see section 4a |
 | `gen_ai.evaluation.explanation` | judge reasoning, judge roots only, gated by section 7 | `with_judge_evaluation`, see section 4a |
@@ -369,13 +369,13 @@ leaves the attribute off instead of asserting that the turn finished for no reas
 ### A turn or tool that raises
 
 Record the exception on the innermost open span, set `error.type` through
-`set_error_attributes` (the exception's class name, plus `http.response.status_code` when the error
+`_set_error_attributes` (the exception's class name, plus `http.response.status_code` when the error
 carries one), set its status to ERROR with the exception message, and end it. Then do the same to
 the root, but write the run's usage to the root first.
 
 Partial spend survives a failed run. That is the whole point of tracking whether any turn reported
 usage. When any turn reported usage, also pass the run total to
-`report_spent_usage(variables, total)`, on this path and on the cancelled and abandoned paths
+`_report_spent_usage(variables, total)`, on this path and on the cancelled and abandoned paths
 below. `config()` reads it only when the call did not succeed, and sends the `$ld:ai:tokens:*`
 events once, after `$ld:ai:generation:error` and `$ld:ai:duration:total`. Pass the raw usage bag
 the success path returns, so `parse_usage` applies the same cache rule, or a `SpanUsage` whose
@@ -448,7 +448,7 @@ it is fine.
 
 An abandoned stream is a failure. A caller that stops iterating, closes, or cancels the stream
 cancelled the run, so `config()` tracks `$ld:ai:generation:error` and `$ld:ai:duration:total`
-once, plus the tokens the handler reported through `report_spent_usage`, and the spans say the
+once, plus the tokens the handler reported through `_report_spent_usage`, and the spans say the
 same thing: ERROR with `error.type` `cancelled`. A stream the caller closes after it received
 `done` succeeded and stays successful.
 

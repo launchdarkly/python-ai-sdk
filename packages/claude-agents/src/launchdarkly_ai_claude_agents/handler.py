@@ -42,12 +42,12 @@ from launchdarkly_ai_server import (
     SpanMessagePart,
     _config,
     _create_handler,
+    _report_spent_usage,
     compose_history,
     content_to_text,
     end_span_once,
     end_unfinished_spans,
     parse_template,
-    report_spent_usage,
     report_usage,
     set_conversation_id_if_absent,
     set_input_content_attributes,
@@ -278,7 +278,7 @@ def _spent_usage(
 ) -> dict[str, Any] | None:
     """The run's spend so far: the CLI's run-level total once a result message arrived, else
     the per-response sum when any response reported usage, else ``None``. Raw Anthropic usage,
-    which :func:`~launchdarkly_ai_server.report_spent_usage` folds once, as on success."""
+    which :func:`~launchdarkly_ai_server._report_spent_usage` folds once, as on success."""
     if result_usage is not None:
         return result_usage
     if inference.run_usage["reported"]:
@@ -1045,7 +1045,7 @@ def _create_claude_agents_handler(
                         open_root_span, config, inference.run_usage["total"]
                     )
                 # config() tracks these tokens only when the run failed or was cancelled.
-                report_spent_usage(vs, _spent_usage(result_usage, inference))
+                _report_spent_usage(vs, _spent_usage(result_usage, inference))
                 end_unfinished_spans(open_root_span)
             finally:
                 # Last, after the span tree is closed, and in its own finally so a raise above
@@ -1349,7 +1349,7 @@ async def _stream_gen(
                     finish_root_span(span, config, inference.run_usage["total"])
             # config() tracks these tokens only when the run failed, was cancelled or was
             # abandoned.
-            report_spent_usage(variables, _spent_usage(result_usage, inference))
+            _report_spent_usage(variables, _spent_usage(result_usage, inference))
             end_span_once(span, ended, abandoned=True, cancelled=cancelled)
         finally:
             # In their own finally, so a raise closing the spans still closes the vendor's

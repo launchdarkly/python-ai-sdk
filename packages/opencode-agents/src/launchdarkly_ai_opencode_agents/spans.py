@@ -13,8 +13,8 @@ from typing import Any
 from launchdarkly_ai_server import (
     AiConfigRep,
     SpanUsage,
+    _set_error_attributes,
     end_span_once,
-    set_error_attributes,
     set_ld_span_attributes,
     set_model_identity_attributes,
     set_usage_span_attributes,
@@ -175,7 +175,7 @@ def fail_span(
     if span is None:
         return
     span.record_exception(error)
-    set_error_attributes(span, error, error_type=error_type)
+    _set_error_attributes(span, error, error_type=error_type)
     span.set_status(SpanStatusCode.ERROR, str(error))
     if tracker is not None:
         end_span_once(span, tracker)
