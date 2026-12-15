@@ -35,6 +35,25 @@ httpx = getattr(_anthropic_base_client, "httpx2", None) or _anthropic_base_clien
 # ---------------------------------------------------------------------------
 
 
+def _encoder_refuses(kind: type) -> Any:
+    """Make the tool payload encoder raise on ``kind``, alone or as a dict value.
+
+    The encoder never raises on its own (it falls back to ``str``, ``repr``, then the type name),
+    so a test of what happens when the content write fails has to force the failure.
+    """
+    import launchdarkly_ai_server.content as content_mod
+
+    original = content_mod._stringify_tool_value
+
+    def _refuse(value: Any) -> str:
+        values = value.values() if isinstance(value, dict) else (value,)
+        if any(isinstance(v, kind) for v in values):
+            raise TypeError("not renderable")
+        return original(value)
+
+    return patch.object(content_mod, "_stringify_tool_value", _refuse)
+
+
 def _text_block(text: str) -> MagicMock:
     b = MagicMock()
     b.type = "text"
@@ -1303,7 +1322,7 @@ class TestContentCapture:
                 CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "72F"}, {}
             )
         tool = rec.named("execute_tool ")[0]
-        assert tool.attributes["gen_ai.tool.call.arguments"] == '{"city": "NYC"}'
+        assert tool.attributes["gen_ai.tool.call.arguments"] == '{"city":"NYC"}'
         assert tool.attributes["gen_ai.tool.call.result"] == "72F"
 
     async def test_still_writes_the_legacy_content_events_when_enabled(
@@ -2394,7 +2413,7 @@ class TestToolSpanNeverLeaks:
         ctx, rec = _recording()
         from launchdarkly_ai_claude_messages import create_claude_messages_handler
 
-        with ctx, pytest.raises(TypeError):
+        with ctx, _encoder_refuses(_Unserialisable), pytest.raises(TypeError):
             await create_claude_messages_handler(capture_content=True)(
                 CONFIG_WITH_TOOL, "q", {"myTool": lambda _: _Unserialisable()}, {}
             )

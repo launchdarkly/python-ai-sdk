@@ -563,8 +563,14 @@ Flattening a part for the OpenLLMetry carrier: text and reasoning contribute the
 result, as a string if it is one and as JSON otherwise. Join the parts with a newline and drop
 empty ones.
 
-For tool arguments and results on an `execute_tool` span, a string passes through unchanged and
-anything else becomes JSON. OpenTelemetry attributes hold only primitives and lists of primitives.
+For tool arguments and results on an `execute_tool` span, `None` writes no attribute, a string
+passes through unchanged, and anything else becomes compact JSON: `,` and `:` with no spaces,
+non-ASCII left as is, no HTML escaping, and a lone surrogate (U+D800 to U+DFFF) escaped as a
+lowercase `\uXXXX`, as `JSON.stringify` writes it. A NaN or infinity inside an object or array is
+written as `null`. A value JSON cannot encode (a cycle, a set, nesting too deep, or a NaN or
+infinity on its own) is written as `str(value)`, which for a bare NaN is `nan` where JavaScript
+writes `NaN`; if `str` raises, `repr` and then the type name stand in. None of these fails the
+run. OpenTelemetry attributes hold only primitives and lists of primitives.
 
 ### LangChain message conversion
 

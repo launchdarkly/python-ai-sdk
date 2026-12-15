@@ -44,6 +44,7 @@ def client() -> Iterator[MagicMock]:
     lifecycle_module._reset_for_testing()
     reset_sdk_usage()
     c = MagicMock()
+    c.variation_detail = None  # config() reads variation() and runs no shadows
     c.track = MagicMock()
     c.flush = AsyncMock()
     c.close = AsyncMock()

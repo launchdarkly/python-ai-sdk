@@ -39,6 +39,25 @@ _FAKE_BEDROCK_FIELDS = {
 # ---------------------------------------------------------------------------
 
 
+def _encoder_refuses(kind: type) -> Any:
+    """Make the tool payload encoder raise on ``kind``, alone or as a dict value.
+
+    The encoder never raises on its own (it falls back to ``str``, ``repr``, then the type name),
+    so a test of what happens when the content write fails has to force the failure.
+    """
+    import launchdarkly_ai_server.content as content_mod
+
+    original = content_mod._stringify_tool_value
+
+    def _refuse(value: Any) -> str:
+        values = value.values() if isinstance(value, dict) else (value,)
+        if any(isinstance(v, kind) for v in values):
+            raise TypeError("not renderable")
+        return original(value)
+
+    return patch.object(content_mod, "_stringify_tool_value", _refuse)
+
+
 def _make_config(**kwargs: Any) -> dict[str, Any]:
     base = {"model": {"name": "gpt-4o"}, "provider": {"name": "LangChain"}}
     base.update(kwargs)
@@ -2082,7 +2101,7 @@ class TestCallbackSpansNeverLeak:
             )._handler
             await handler.on_tool_start({"name": "search"}, "{}", run_id="r1")
             assert "r1" in handler.tool_spans
-            with pytest.raises(TypeError):
+            with _encoder_refuses(self._Unserialisable), pytest.raises(TypeError):
                 await handler.on_tool_end(self._Unserialisable(), run_id="r1")
 
         span = recorder.named("execute_tool ")[0]
@@ -2097,7 +2116,7 @@ class TestCallbackSpansNeverLeak:
         with ctx:
             bundle = build_span_callbacks(BASE_CONFIG, None, capture_content=True)
             handler = bundle._handler
-            with pytest.raises(TypeError):
+            with _encoder_refuses(self._Unserialisable), pytest.raises(TypeError):
                 await handler.on_tool_start(
                     {"name": "search"}, "{}", run_id="r1", inputs=self._Unserialisable()
                 )
