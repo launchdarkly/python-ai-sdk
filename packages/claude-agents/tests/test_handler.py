@@ -68,6 +68,25 @@ _provider.add_span_processor(SimpleSpanProcessor(_exporter))
 trace.set_tracer_provider(_provider)
 
 
+def _encoder_refuses(kind: type) -> Any:
+    """Make the tool payload encoder raise on ``kind``, alone or as a dict value.
+
+    The encoder never raises on its own (it falls back to ``str``, ``repr``, then the type name),
+    so a test of what happens when the content write fails has to force the failure.
+    """
+    import launchdarkly_ai_server.content as content_mod
+
+    original = content_mod._stringify_tool_value
+
+    def _refuse(value: Any) -> str:
+        values = value.values() if isinstance(value, dict) else (value,)
+        if any(isinstance(v, kind) for v in values):
+            raise TypeError("not renderable")
+        return original(value)
+
+    return patch.object(content_mod, "_stringify_tool_value", _refuse)
+
+
 @pytest.fixture(autouse=True)
 def _reset_exporter() -> None:
     _exporter.clear()
@@ -2946,9 +2965,7 @@ class TestToolSpanSurvivesAContentFailure:
         # so the span was untracked and unended: never exported, and a reader saw a tool that started
         # and never returned.
         class Unserialisable:
-            def __repr__(self) -> str:
-                # JSON falls back to str(), which uses repr(); it has to raise too.
-                raise TypeError("not renderable")
+            pass
 
         async def _query(**kwargs: Any) -> AsyncIterator[Any]:
             yield init_message("s1")
@@ -2963,7 +2980,7 @@ class TestToolSpanSurvivesAContentFailure:
                 "tu-1",
                 None,
             )
-            with pytest.raises(TypeError):
+            with _encoder_refuses(Unserialisable), pytest.raises(TypeError):
                 await hooks["PostToolUse"][0].hooks[0](
                     {
                         "hook_event_name": "PostToolUse",
@@ -2990,14 +3007,12 @@ class TestToolSpanSurvivesAContentFailure:
         # The start hook wrote content before filing the span. A raise there left a span nothing knew
         # about, so neither close_open_spans nor the teardown could ever end it.
         class Unserialisable:
-            def __repr__(self) -> str:
-                # JSON falls back to str(), which uses repr(); it has to raise too.
-                raise TypeError("not renderable")
+            pass
 
         async def _query(**kwargs: Any) -> AsyncIterator[Any]:
             yield init_message("s1")
             hooks = kwargs["options"].hooks
-            with pytest.raises(TypeError):
+            with _encoder_refuses(Unserialisable), pytest.raises(TypeError):
                 await hooks["PreToolUse"][0].hooks[0](
                     {
                         "hook_event_name": "PreToolUse",

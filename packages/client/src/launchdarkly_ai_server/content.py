@@ -37,6 +37,8 @@ gate as everything else here, so the three carriers cannot disagree.
 from __future__ import annotations
 
 import json
+import math
+import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -566,17 +568,70 @@ def tool_result_string(value: Any) -> str:
 
 
 def _stringify_tool_value(value: Any) -> str:
-    """A string unchanged; anything else compact raw-UTF-8 JSON, or ``str()`` if JSON can't encode it.
+    """A string unchanged; anything else compact UTF-8 JSON, or a plain string if JSON can't.
 
-    The one encoding for tool arguments and results, on spans and in provider text: ``,`` and
-    ``:`` with no spaces, as ``JSON.stringify`` does. NaN and Infinity are not JSON, so they take
-    the ``str()`` fallback (``nan``, ``inf``); that plain-string form differs by language.
+    The one encoding for tool arguments and results, on spans and in provider text, matching
+    ``JSON.stringify``: ``,`` and ``:`` with no spaces, non-ASCII as UTF-8, and lone surrogates
+    escaped as ``\\uXXXX`` (written raw, the OTLP exporter drops the attribute). A NaN or
+    infinity nested inside a value is written as ``null``. Anything else JSON can't encode (a
+    top-level NaN or infinity, a cycle, a set, nesting too deep) falls back to ``str(value)``;
+    that plain-string form differs by language (Python writes ``nan``, JavaScript ``NaN``). If
+    ``str()`` raises too, ``repr()`` and then the type name stand in, so this never raises.
     """
     if isinstance(value, str):
         return value
     try:
-        return json.dumps(
-            value, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-        )
-    except (TypeError, ValueError):
+        try:
+            encoded = _compact_json(value)
+        except ValueError:
+            # NaN and infinity are not JSON. Only on this path do we walk the value.
+            if isinstance(value, float):
+                return _plain_string(value)
+            encoded = _compact_json(_non_finite_to_none(value, set()))
+    except (TypeError, ValueError, RecursionError):
+        return _plain_string(value)
+    return _LONE_SURROGATE.sub(_escape_surrogate, encoded)
+
+
+#: U+D800 to U+DFFF. A Python str can hold these alone; UTF-8 cannot encode them.
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _escape_surrogate(match: re.Match[str]) -> str:
+    return f"\\u{ord(match.group()):04x}"
+
+
+def _compact_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _non_finite_to_none(value: Any, seen: set[int]) -> Any:
+    """A copy of ``value`` with every NaN or infinity float replaced by ``None``.
+
+    Raises ``ValueError`` on a cycle, as ``json.dumps`` does.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (dict, list, tuple)):
+        if id(value) in seen:
+            raise ValueError("Circular reference detected")
+        seen.add(id(value))
+        try:
+            if isinstance(value, dict):
+                return {k: _non_finite_to_none(v, seen) for k, v in value.items()}
+            return [_non_finite_to_none(v, seen) for v in value]
+        finally:
+            seen.discard(id(value))
+    return value
+
+
+def _plain_string(value: Any) -> str:
+    """``str(value)``, else ``repr(value)``, else the type name: whatever renders first."""
+    try:
         return str(value)
+    except Exception:
+        pass
+    try:
+        return repr(value)
+    except Exception:
+        return type(value).__name__
