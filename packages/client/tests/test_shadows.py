@@ -24,6 +24,7 @@ import launchdarkly_ai_server.client as client_module
 import launchdarkly_ai_server.lifecycle as lifecycle_module
 from launchdarkly_ai_server import (
     ProviderHandler,
+    Registry,
     ShadowResult,
     ShadowTask,
     agui,
@@ -309,6 +310,19 @@ class TestPlainConfig:
             "$ld:ai-shadow:duration:total",
         }
         assert all(d["isShadow"] is True for _, d in _shadow_events(client))
+
+    async def test_a_shadow_runs_on_a_handler_from_the_registry(self) -> None:
+        client = _use(_make_client(_variation_a()))
+        a = _Recorder("TestProvider", "real answer")
+        b = _Recorder("ShadowProvider", "shadow answer")
+        response = await config(
+            key="flag", handler=a.handler, registry=Registry(handlers=[b.handler])
+        ).invoke("hi", CONTEXT)
+        await sr._wait_for_shadows_for_testing()
+        assert response.response == "real answer"
+        assert len(b.calls) == 1
+        names = {n for n, _ in _shadow_events(client)}
+        assert "$ld:ai-shadow:generation:success" in names
 
     async def test_config_stream_runs_shadows(self) -> None:
         client = _use(_make_client(_variation_a()))
@@ -808,6 +822,23 @@ class TestRunning:
         assert names.count("$ld:ai-shadow:generation:error") == 1
         assert names.count("$ld:ai-shadow:duration:total") == 1
         assert "$ld:ai-shadow:generation:success" not in names
+
+    async def test_default_shadow_timeout_is_30_seconds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = _make_client(_variation_a())
+        task = await _deferred_task(client)
+        assert task.timeout_seconds == 30.0
+        deadlines: list[float] = []
+        with_deadline = sr._with_deadline
+
+        def record(handler: ProviderHandler, deadline_s: float) -> ProviderHandler:
+            deadlines.append(deadline_s)
+            return with_deadline(handler, deadline_s)
+
+        monkeypatch.setattr(sr, "_with_deadline", record)
+        await _invoke(client)
+        assert deadlines == [30.0]
 
     @pytest.mark.parametrize(
         "timeout_seconds", [0, -1, float("inf"), float("nan"), None]

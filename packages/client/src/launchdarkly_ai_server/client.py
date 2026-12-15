@@ -431,8 +431,9 @@ def config(
     ``asyncio.run(config(...).invoke(...))`` cancels it when the loop closes and it
     sends no events. Keep the loop running, or pass ``skip_shadows=True`` and run
     the tasks from your own worker. A provider's convenience function, such as
-    ``openai_messages()``, runs shadows too, but it has only its own provider's
-    handler, so only shadows on that provider run.
+    ``openai_messages()``, runs shadows too, but it brings only its own provider's
+    handler, so a shadow on another provider runs only if you pass a *registry*
+    with a handler for it, and is skipped otherwise.
     """
     _check_timeout(shadow_timeout_seconds)
     return ConfigInstance(

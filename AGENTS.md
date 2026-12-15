@@ -393,7 +393,7 @@ Returns a `ConfigInstance` with:
 5. If `judgeConfiguration` is present:
    - **Default (`skip_judges=False`):** runs each configured judge inline at its `samplingRate`. Results are returned in `ProviderResponse.judge_results`.
    - **`skip_judges=True`:** builds serialisable `JudgeTask` objects for each judge (no AI calls). Returns them in `ProviderResponse.judge_tasks`. Pass each task to a background thread running `run_judge(task, handlers)`.
-6. If the matched rule or fallthrough has `shadowConfiguration` entries and the context is in a shadow's sample, runs each sampled shadow in the background after the served call succeeds (same input, no tools, its own judges, `$ld:ai-shadow:*` events with `isShadow`), or with `skip_shadows=True` returns them in `ProviderResponse.shadow_tasks`. A shadow never affects or delays the served response. A provider's convenience function runs only the shadows on its own provider, since it has only that handler.
+6. If the matched rule or fallthrough has `shadowConfiguration` entries and the context is in a shadow's sample, runs each sampled shadow in the background after the served call succeeds (same input, no tools, its own judges, `$ld:ai-shadow:*` events with `isShadow`), or with `skip_shadows=True` returns them in `ProviderResponse.shadow_tasks`. A shadow never affects or delays the served response. A provider's convenience function brings only its own provider's handler, so a shadow on another provider runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
 7. Returns a `ProviderResponse` (always includes `response`, `usage`, and `track_data`).
 
 ### `graph(key, **options)`
