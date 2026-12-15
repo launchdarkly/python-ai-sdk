@@ -31,6 +31,7 @@ from launchdarkly_ai_server import (
     set_usage_span_attributes,
     text_message,
     to_semconv_finish_reason,
+    tool_result_string,
     validate_max_retries,
 )
 from launchdarkly_ai_server.lifecycle import effective_capture_content
@@ -164,11 +165,12 @@ def _retry_option(model: str) -> str:
 
 
 def _provider_name(config_value: AiConfigRep) -> str:
-    """The configured provider, lower-cased, with Bedrock as its semconv value ``aws.bedrock``."""
+    """The configured provider, lower-cased, with Bedrock and Gemini as their semconv values
+    ``aws.bedrock`` and ``gcp.gemini``."""
     provider = str(
         (config_value.get("provider") or {}).get("name") or "litellm"
     ).lower()
-    return "aws.bedrock" if provider == "bedrock" else provider
+    return {"bedrock": "aws.bedrock", "gemini": "gcp.gemini"}.get(provider, provider)
 
 
 def _usage(value: Any) -> SpanUsage:
@@ -433,7 +435,7 @@ async def _execute_tools(
             result = await _invoke_tool(handler, arguments)
             if capture_content:
                 set_tool_call_content_attributes(span, True, result=result)
-            content = result if isinstance(result, str) else json.dumps(result)
+            content = tool_result_string(result)
             _succeed_span(span, ended)
             return {
                 "role": "tool",

@@ -79,14 +79,36 @@ async def run_shadow(task: ShadowTask, handlers: list[ProviderHandler]) -> Shado
     return await _run(task, handlers)
 
 
-def _check_timeout(shadow_timeout_s: float) -> None:
-    if not (
-        isinstance(shadow_timeout_s, (int, float))
-        and not isinstance(shadow_timeout_s, bool)
-        and math.isfinite(shadow_timeout_s)
-        and shadow_timeout_s > 0
-    ):
-        raise ValueError("shadow_timeout_s must be a finite number greater than 0")
+_DEFAULT_TIMEOUT_SECONDS = 30.0
+
+
+def _is_valid_timeout(timeout_seconds: Any) -> bool:
+    return (
+        isinstance(timeout_seconds, (int, float))
+        and not isinstance(timeout_seconds, bool)
+        and math.isfinite(timeout_seconds)
+        and timeout_seconds > 0
+    )
+
+
+def _check_timeout(
+    shadow_timeout_seconds: float, name: str = "shadow_timeout_seconds"
+) -> None:
+    if not _is_valid_timeout(shadow_timeout_seconds):
+        raise ValueError(f"{name} must be a finite number greater than 0")
+
+
+def _task_timeout(task: ShadowTask) -> float:
+    """The task's ``timeout_seconds``, or the 30 second default when a task rebuilt
+    outside ``config()`` carries one that is not a finite number greater than 0."""
+    if _is_valid_timeout(task.timeout_seconds):
+        return float(task.timeout_seconds)
+    logger.warning(
+        "Shadow task timeout_seconds %r is not a finite number greater than 0; using %ss",
+        task.timeout_seconds,
+        _DEFAULT_TIMEOUT_SECONDS,
+    )
+    return _DEFAULT_TIMEOUT_SECONDS
 
 
 def _cancel_running() -> None:
@@ -137,7 +159,7 @@ def _prepare_tasks(
     context: LDContext,
     variables: dict[str, Any] | None,
     history: list[dict[str, Any]] | None,
-    timeout_s: float,
+    timeout_seconds: float,
 ) -> list[ShadowTask]:
     """The sampled shadows of one served call that succeeded. Never raises: a
     failure here must not reach the served response."""
@@ -153,7 +175,7 @@ def _prepare_tasks(
             context=context,
             variables=variables,
             history=history,
-            timeout_s=timeout_s,
+            timeout_seconds=timeout_seconds,
         )
     except Exception:
         logger.warning(
@@ -233,7 +255,7 @@ def _select_tasks(
     context: LDContext,
     variables: dict[str, Any] | None,
     history: list[dict[str, Any]] | None,
-    timeout_s: float,
+    timeout_seconds: float,
 ) -> list[ShadowTask]:
     slot = _slot(evaluation.reason)
     configuration = evaluation.shadow_configuration
@@ -275,7 +297,7 @@ def _select_tasks(
                 history=list(history) if history else None,
                 variables=dict(variables) if variables else None,
                 user_context=copy.deepcopy(context),
-                timeout_s=timeout_s,
+                timeout_seconds=timeout_seconds,
                 track_data={
                     "runId": primary_track_data.get("runId"),
                     "isShadow": True,
@@ -306,7 +328,7 @@ async def _run(task: ShadowTask, handlers: list[ProviderHandler]) -> ShadowResul
                 config=task.shadow_config,
                 meta=task.shadow_meta,
                 user_context=task.user_context,
-                handler=_with_deadline(handler, task.timeout_s),
+                handler=_with_deadline(handler, _task_timeout(task)),
                 user_input=task.user_input,
                 tool_handlers=None,
                 variables=task.variables,
@@ -406,9 +428,9 @@ class _ShadowTimeout(Exception):
     pass
 
 
-def _with_deadline(handler: ProviderHandler, timeout_s: float) -> ProviderHandler:
+def _with_deadline(handler: ProviderHandler, timeout_seconds: float) -> ProviderHandler:
     async def timed(*args: Any) -> Any:
-        deadline = asyncio.timeout(timeout_s)
+        deadline = asyncio.timeout(timeout_seconds)
         try:
             async with deadline:
                 result = await handler(*args)

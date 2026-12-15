@@ -4,7 +4,9 @@ They delegate to core shadow requests and warn. Core behaviour is covered in
 ``test_shadows.py``.
 """
 
+import asyncio
 import logging
+import pickle
 import time
 from collections.abc import Iterator
 from types import SimpleNamespace
@@ -106,8 +108,33 @@ def _reset() -> Iterator[None]:
 
 
 def test_names_are_the_core_types() -> None:
-    assert sr.ShadowTask is launchdarkly_ai_server.ShadowTask
-    assert sr.ShadowResult is launchdarkly_ai_server.ShadowResult
+    with pytest.deprecated_call():
+        assert sr.ShadowTask is launchdarkly_ai_server.ShadowTask
+    with pytest.deprecated_call():
+        assert sr.ShadowResult is launchdarkly_ai_server.ShadowResult
+
+
+def test_importing_shadow_task_warns() -> None:
+    with pytest.deprecated_call(match="Import ShadowTask from launchdarkly_ai_server"):
+        from launchdarkly_ai_server.experimental.shadow_requests import (
+            ShadowTask as Deprecated,
+        )
+    assert Deprecated is launchdarkly_ai_server.ShadowTask
+
+
+def test_importing_shadow_result_warns() -> None:
+    with pytest.deprecated_call(
+        match="Import ShadowResult from launchdarkly_ai_server"
+    ):
+        from launchdarkly_ai_server.experimental.shadow_requests import (
+            ShadowResult as Deprecated,
+        )
+    assert Deprecated is launchdarkly_ai_server.ShadowResult
+
+
+def test_other_missing_names_raise_attribute_error() -> None:
+    with pytest.raises(AttributeError, match="no attribute 'missing'"):
+        sr.missing  # noqa: B018
 
 
 def test_shadow_config_warns() -> None:
@@ -195,8 +222,109 @@ async def test_on_task_errors_are_logged(caplog: pytest.LogCaptureFixture) -> No
 
 @pytest.mark.parametrize("timeout_s", [0, -1, float("inf"), float("nan")])
 def test_shadow_config_checks_the_timeout(timeout_s: float) -> None:
-    with pytest.deprecated_call(), pytest.raises(ValueError):
+    with pytest.deprecated_call(), pytest.raises(ValueError, match="shadow_timeout_s"):
         sr.shadow_config(key="flag", shadow_timeout_s=timeout_s)
+
+
+class _Slow:
+    """A shadow handler that sleeps past any test deadline and records how long it
+    ran before it was cancelled."""
+
+    def __init__(self) -> None:
+        self.elapsed: list[float] = []
+        self.handler = ProviderHandler(
+            fn=self._fn,  # type: ignore[arg-type]
+            provides_for=("ShadowProvider", "messages"),
+        )
+
+    async def _fn(self, *args: Any) -> dict[str, Any]:
+        start = time.monotonic()
+        try:
+            await asyncio.sleep(5)
+        finally:
+            self.elapsed.append(time.monotonic() - start)
+        return {"output": "late", "usage": {}}
+
+
+def _shadow_errors(client: MagicMock) -> int:
+    return sum(
+        1
+        for c in client.track.call_args_list
+        if c[0][0] == "$ld:ai-shadow:generation:error"
+    )
+
+
+async def test_shadow_timeout_s_times_out_like_config_shadow_timeout_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deadlines: list[float] = []
+    with_deadline = core._with_deadline
+
+    def record(handler: ProviderHandler, deadline_s: float) -> ProviderHandler:
+        deadlines.append(deadline_s)
+        return with_deadline(handler, deadline_s)
+
+    monkeypatch.setattr(core, "_with_deadline", record)
+
+    wrapper_client, wrapper_slow = _client(), _Slow()
+    with pytest.deprecated_call():
+        wrapper = sr.shadow_config(
+            key="flag",
+            handler=[_Recorder("TestProvider").handler, wrapper_slow.handler],
+            shadow_timeout_s=0.05,
+        )
+    await wrapper.invoke("hi", CONTEXT)
+    await core._wait_for_shadows_for_testing()
+
+    config_client, config_slow = _client(), _Slow()
+    await launchdarkly_ai_server.config(
+        key="flag",
+        handler=[_Recorder("TestProvider").handler, config_slow.handler],
+        shadow_timeout_seconds=0.05,
+    ).invoke("hi", CONTEXT)
+    await core._wait_for_shadows_for_testing()
+
+    assert deadlines == [0.05, 0.05]
+    assert _shadow_errors(wrapper_client) == _shadow_errors(config_client) == 1
+    (wrapper_elapsed,) = wrapper_slow.elapsed
+    (config_elapsed,) = config_slow.elapsed
+    assert abs(wrapper_elapsed - config_elapsed) < 0.04
+
+
+async def test_pickled_experimental_task_loads_as_the_core_task() -> None:
+    """A task pickled by the released experimental ``ShadowTask``, which stored
+    ``timeout_s``, loads as the core class and runs."""
+    _client()
+    b = _Recorder("ShadowProvider")
+    response = await launchdarkly_ai_server.config(
+        key="flag",
+        handler=[_Recorder("TestProvider").handler, b.handler],
+        skip_shadows=True,
+    ).invoke("hi", CONTEXT)
+    task = response.shadow_tasks[0]
+
+    class Released:
+        pass
+
+    Released.__module__ = sr.__name__
+    Released.__qualname__ = "ShadowTask"
+    old = Released()
+    old.__dict__.update(vars(task))
+    old.__dict__["timeout_s"] = old.__dict__.pop("timeout_seconds")
+    # Bound for the dump only, so pickle records the experimental path.
+    sr.ShadowTask = Released  # type: ignore[misc]
+    try:
+        data = pickle.dumps(old)
+    finally:
+        del sr.ShadowTask
+
+    with pytest.deprecated_call(match="Import ShadowTask"):
+        restored = pickle.loads(data)
+    assert type(restored) is launchdarkly_ai_server.ShadowTask
+    assert restored == task
+    assert not hasattr(restored, "timeout_s")
+    result = await launchdarkly_ai_server.run_shadow(restored, [b.handler])
+    assert result.error is None
 
 
 async def test_run_shadow_delegates_to_core_and_warns() -> None:

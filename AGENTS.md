@@ -259,8 +259,8 @@ Arguments accepted by `config()`.
 | `tool_handlers` | `dict[str, Callable \| NativeTool]?` | Map of tool name → implementation function (or `NativeTool` sentinel). |
 | `registry` | `Registry?` | Registry to source handlers and tools from. Local `handler`/`tool_handlers` take precedence. |
 | `skip_judges` | `bool`? | When `True`, `invoke()` does not run judges inline. Instead it returns `judge_tasks: list[JudgeTask]` — pre-packaged tasks ready for background thread execution via `run_judge(task, handlers)`. Default: `False`. |
-| `skip_shadows` | `bool`? | When `True`, no shadow runs in the background. `invoke()` returns `shadow_tasks: list[ShadowTask]` and the final `stream()` event carries `shadow_tasks`, for `run_shadow(task, handlers)`. Default: `False`. |
-| `shadow_timeout_s` | `float`? | Per-shadow time limit in seconds. Must be finite and greater than 0. Default: `30.0`. |
+| `skip_shadows` | `bool`? | When `True`, no shadow runs in the background. `invoke()` returns `shadow_tasks: list[ShadowTask]` and the final `stream()` event carries `shadow_tasks`, for `run_shadow(task, handlers)`. `agui.stream()` neither runs nor returns them, as with `skip_judges`. Background shadows run on the caller's event loop, so keep it running (not a one-off `asyncio.run()`), or use `skip_shadows=True` and run the tasks from your own worker. Default: `False`. |
+| `shadow_timeout_seconds` | `float`? | Per-shadow time limit in seconds. Must be finite and greater than 0. Default: `30.0`. Each `ShadowTask` carries it as `timeout_seconds`, and `run_shadow` uses 30 seconds for a task whose `timeout_seconds` is not finite and greater than 0. |
 
 #### `TrackData`
 
@@ -393,7 +393,7 @@ Returns a `ConfigInstance` with:
 5. If `judgeConfiguration` is present:
    - **Default (`skip_judges=False`):** runs each configured judge inline at its `samplingRate`. Results are returned in `ProviderResponse.judge_results`.
    - **`skip_judges=True`:** builds serialisable `JudgeTask` objects for each judge (no AI calls). Returns them in `ProviderResponse.judge_tasks`. Pass each task to a background thread running `run_judge(task, handlers)`.
-6. If the matched rule or fallthrough has `shadowConfiguration` entries and the context is in a shadow's sample, runs each sampled shadow in the background after the served call succeeds (same input, no tools, its own judges, `$ld:ai-shadow:*` events with `isShadow`), or with `skip_shadows=True` returns them in `ProviderResponse.shadow_tasks`. A shadow never affects or delays the served response.
+6. If the matched rule or fallthrough has `shadowConfiguration` entries and the context is in a shadow's sample, runs each sampled shadow in the background after the served call succeeds (same input, no tools, its own judges, `$ld:ai-shadow:*` events with `isShadow`), or with `skip_shadows=True` returns them in `ProviderResponse.shadow_tasks`. A shadow never affects or delays the served response. A provider's convenience function brings only its own provider's handler, so a shadow on another provider runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
 7. Returns a `ProviderResponse` (always includes `response`, `usage`, and `track_data`).
 
 ### `graph(key, **options)`

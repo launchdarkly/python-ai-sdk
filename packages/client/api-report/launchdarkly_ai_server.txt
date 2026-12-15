@@ -10,10 +10,10 @@ any_multimodal(turns: list[dict[str, Any]]) -> bool
 build_judge_tasks(*, config: AiConfigRep, user_context: LDContext, handler: ProviderHandler, handlers: list[ProviderHandler] | None = None, llm_response: str, base_track_data: TrackData, user_input: str | None = None, trajectory: str = '') -> list[JudgeTask]  [async]
 compose(a: Registry, b: Registry) -> Registry
 compose_history(*, history: list[dict[str, Any]], user_input: str | None = None, config_messages: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]
-config(*, key: str, handler: ProviderHandler | list[ProviderHandler] | None = None, tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None, registry: Any = None, skip_judges: bool = False, skip_shadows: bool = False, shadow_timeout_s: float = 30.0) -> ConfigInstance
+config(*, key: str, handler: ProviderHandler | list[ProviderHandler] | None = None, tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None, registry: Any = None, skip_judges: bool = False, skip_shadows: bool = False, shadow_timeout_seconds: float = 30.0) -> ConfigInstance
 config_skills(key: str, context: LDContext) -> SkillSource
 ConfigInstance  [class]
-  __init__(key: str, handler: ProviderHandler | list[ProviderHandler] | None, tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None, registry: Any, skip_judges: bool = False, skip_shadows: bool = False, shadow_timeout_s: float = 30.0)
+  __init__(key: str, handler: ProviderHandler | list[ProviderHandler] | None, tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None, registry: Any, skip_judges: bool = False, skip_shadows: bool = False, shadow_timeout_seconds: float = 30.0)
   invoke(user_input: str | None, context: LDContext, variables: dict[str, Any] | None = None, history: list[dict[str, Any]] | None = None) -> ProviderResponse[Any]  [async]
   stream(user_input: str | None, context: LDContext, variables: dict[str, Any] | None = None, history: list[dict[str, Any]] | None = None) -> AsyncGenerator[StreamEvent, None]
 configure(*, options: SDKOptions) -> None
@@ -360,7 +360,8 @@ ShadowResult  [class, @dataclass(frozen=True)]
   track_data: dict[str, Any]
   usage: dict[str, int]
 ShadowTask  [class, @dataclass(frozen=True)]
-  __init__(config_key: str, shadow_request_id: str, shadow_config: AiConfigRep, shadow_meta: VariationMeta, user_input: str | None, history: list[dict[str, Any]] | None, variables: dict[str, Any] | None, user_context: LDContext, timeout_s: float, track_data: dict[str, Any], span_attributes: dict[str, Any] = dict(), conversation_id: str | None = None)
+  __init__(config_key: str, shadow_request_id: str, shadow_config: AiConfigRep, shadow_meta: VariationMeta, user_input: str | None, history: list[dict[str, Any]] | None, variables: dict[str, Any] | None, user_context: LDContext, timeout_seconds: float, track_data: dict[str, Any], span_attributes: dict[str, Any] = dict(), conversation_id: str | None = None)
+  __setstate__(state: dict[str, Any]) -> None
   config_key: str
   conversation_id: str | None = None
   history: list[dict[str, Any]] | None
@@ -368,7 +369,7 @@ ShadowTask  [class, @dataclass(frozen=True)]
   shadow_meta: VariationMeta
   shadow_request_id: str
   span_attributes: dict[str, Any] = field(default_factory=dict)
-  timeout_s: float
+  timeout_seconds: float
   track_data: dict[str, Any]
   user_context: LDContext
   user_input: str | None

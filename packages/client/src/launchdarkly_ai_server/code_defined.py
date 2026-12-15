@@ -1198,7 +1198,7 @@ class _Run:
             context=resolution.context,
             variables=resolution.options.variables,
             history=self.history,
-            timeout_s=resolution.options.shadow_timeout_seconds,
+            timeout_seconds=resolution.options.shadow_timeout_seconds,
         )
         if resolution.options.skip_shadows:
             for task in tasks:

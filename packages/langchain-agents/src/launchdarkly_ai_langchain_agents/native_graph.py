@@ -91,7 +91,7 @@ def _to_neutral_history(
 ) -> list[Any]:
     """Rewrite the history a node finds when it is entered as provider-neutral
     text, so a target on another provider never sees the previous node's tool
-    or reasoning blocks (spec §2.x.3). Human and system messages pass through."""
+    or reasoning blocks. Human and system messages pass through."""
     out: list[Any] = []
     calls: list[dict[str, Any]] = []
     results: list[Any] = []
@@ -309,7 +309,7 @@ def to_lang_graph(
             # WorkflowState must reference add_messages from module-level scope.
             # With `from __future__ import annotations`, LangGraph resolves annotations
             # via get_type_hints() in the *module* global namespace — a local variable
-            # would cause NameError at StateGraph(WorkflowState) time (AIC-2948).
+            # would cause NameError at StateGraph(WorkflowState) time.
             class WorkflowState(TypedDict):
                 messages: Annotated[list[Any], add_messages]
 
@@ -340,12 +340,15 @@ def to_lang_graph(
 
                 # The node's last model call sets "first" (its first hand-off call
                 # id) and "call_ids"; the tools step sets "handed_off" when that
-                # call routes. "start" is where the node's current visit began.
+                # call routes. "start" is where the node's current visit began, and
+                # "run_id" is that visit's own run id: each entry into a node is its
+                # own model call, so its events are tracked under their own run.
                 routing: dict[str, Any] = {
                     "first": None,
                     "handed_off": False,
                     "call_ids": set(),
                     "start": 0,
+                    "run_id": None,
                 }
 
                 handoff_tools = []
@@ -419,6 +422,7 @@ def to_lang_graph(
                         and last.tool_call_id in routing["call_ids"]
                     ):
                         routing["start"] = len(state_messages)
+                        routing["run_id"] = str(uuid.uuid4())
                     conv_messages = [
                         *_to_neutral_history(
                             state_messages[: routing["start"]], AIMessage, HumanMessage
@@ -457,7 +461,7 @@ def to_lang_graph(
                     total_usage["total"] += usage["total"]
 
                     if ld_context:
-                        td = make_track_data(_node, def_obj.key, run_id)
+                        td = make_track_data(_node, def_obj.key, routing["run_id"])
                         dur = int((time.monotonic() - node_start) * 1000)
                         client = get_client()
                         client.track("$ld:ai:duration:total", ld_context, td, dur)

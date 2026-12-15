@@ -300,6 +300,12 @@ Used by the Anthropic pair and the LangChain pair only. Compare keys lower-cased
 | `tool_calls` | `tool_calls` | OpenAI |
 | `content_filter` | `content_filter` | OpenAI |
 | `function_call` | `tool_calls` | OpenAI |
+| `safety` | `content_filter` | Gemini |
+| `recitation` | `content_filter` | Gemini |
+| `blocklist` | `content_filter` | Gemini |
+| `prohibited_content` | `content_filter` | Gemini |
+| `spii` | `content_filter` | Gemini |
+| `image_safety` | `content_filter` | Gemini |
 
 Anything not in that table passes through unchanged. Do not coerce it to `stop`. A word that
 arrives unmapped is the signal to add a row here.
@@ -315,6 +321,9 @@ choices.
 
 The OpenAI rows exist because the LangChain handlers can serve an OpenAI model and do see these
 words. The two OpenAI handlers never do. See 5a.
+
+The Gemini rows exist because the LangChain handlers build a Gemini model for `provider.name`
+`Gemini`. Gemini's `STOP` and `MAX_TOKENS` already map through the `stop` and `max_tokens` rows.
 
 ### 5a. The two OpenAI handlers derive it instead
 
@@ -523,8 +532,14 @@ Flattening a part for the OpenLLMetry carrier: text and reasoning contribute the
 result, as a string if it is one and as JSON otherwise. Join the parts with a newline and drop
 empty ones.
 
-For tool arguments and results on an `execute_tool` span, a string passes through unchanged and
-anything else becomes JSON. OpenTelemetry attributes hold only primitives and lists of primitives.
+For tool arguments and results on an `execute_tool` span, `None` writes no attribute, a string
+passes through unchanged, and anything else becomes compact JSON: `,` and `:` with no spaces,
+non-ASCII left as is, no HTML escaping, and a lone surrogate (U+D800 to U+DFFF) escaped as a
+lowercase `\uXXXX`, as `JSON.stringify` writes it. A NaN or infinity inside an object or array is
+written as `null`. A value JSON cannot encode (a cycle, a set, nesting too deep, or a NaN or
+infinity on its own) is written as `str(value)`, which for a bare NaN is `nan` where JavaScript
+writes `NaN`; if `str` raises, `repr` and then the type name stand in. None of these fails the
+run. OpenTelemetry attributes hold only primitives and lists of primitives.
 
 ### LangChain message conversion
 
@@ -660,13 +675,14 @@ Python matches TypeScript here. The Python LangChain handlers put the literal `l
 `gen_ai.system` (`LEGACY_SYSTEM` in `launchdarkly_ai_langchain_messages/spans.py`).
 
 `gen_ai.provider.name` on the two LangChain handlers is a passthrough of the configured provider
-(`serving_provider`): the name lower-cased, `openai` when it is unset or empty, with one mapping:
-a name that lower-cases to `bedrock` is written `aws.bedrock`, its semconv value. Azure, Cohere,
-a typo and any other name pass through lower-cased.
+(`serving_provider`): the name lower-cased, `openai` when it is unset or empty, with two mappings
+to semconv values: a name that lower-cases to `bedrock` is written `aws.bedrock`, and one that
+lower-cases to `gemini` is written `gcp.gemini`. Azure, Cohere, a typo and any other name pass
+through lower-cased.
 
 Evaluation spans write the configured provider on both keys (`_provider_name` in
-`launchdarkly_ai_server/evaluations/spans.py`): lower-cased, `aws.bedrock` for Bedrock, and
-empty, not `openai`, when no provider is configured.
+`launchdarkly_ai_server/evaluations/spans.py`): lower-cased, `aws.bedrock` for Bedrock, `gcp.gemini` for
+Gemini, and empty, not `openai`, when no provider is configured.
 
 ---
 
@@ -685,7 +701,17 @@ Every `launchdarkly.graph` span, from `graph()` and from each `native_graph` ada
 Its config key is the graph key. The graph-level events (`$ld:ai:graph:invocation_success`,
 `invocation_failure`, `duration:total` and `total_tokens`) use the same track data, so their
 `configKey` is the graph key too, whichever runner produced them. Node-level events keep the node's
-own config key.
+own config key. They also carry the node's own `runId`, minted each time the run enters the node, so
+each node's model call is counted as its own run: `$ld:ai:generation:*`, `$ld:ai:duration:total`,
+`$ld:ai:tokens:*`, and the `$ld:ai:tool_call` events of tools the node called during that entry. A
+node's own tool loop is part of the same entry, so it keeps the entry's `runId`. In the Agents SDK
+adapters (`openai-agents`, `litellm-agents`), a handoff target's entry starts at the handoff or its
+start hook, whichever fires first, and ends at `on_agent_end` or at a handoff out, so entering the
+node again mints a new `runId` even without a second start hook. Either end tracks the entry's
+`$ld:ai:generation:success`: the SDK fires `on_agent_end` only for the agent that gives the final
+output, so a node that hands off is tracked at the handoff. The graph-level events, including
+`$ld:ai:graph:node` and the handoff events, and the `launchdarkly.graph` span carry the graph's
+`runId`.
 
 A native adapter has no graph variation metadata, so its graph span and graph events report an
 empty `variationKey` and version 1. `graph()` reports the real values.
