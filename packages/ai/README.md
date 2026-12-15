@@ -73,7 +73,9 @@ import fails, upgrade `launchdarkly-ai-server` itself, since upgrading this pack
 leave an older `launchdarkly-ai-server` in place.
 
 Shadow requests is core, so this package re-exports `run_shadow`, `ShadowTask` and
-`ShadowResult`, and `config()` runs shadows itself. The deprecated
+`ShadowResult`, and `config()` runs shadows itself. These re-exports need
+`launchdarkly-ai-server` 1.3.0 or later, the first release with shadow requests in core; this
+package requires that floor. The deprecated
 `launchdarkly_ai_server.experimental.shadow_requests` module stays until the next major release.
 
 Evaluations from Code is core, so this package re-exports it. Like Agent Skills, it needs

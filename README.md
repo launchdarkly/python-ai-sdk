@@ -93,7 +93,7 @@ Tier 0 — Core Client           (launchdarkly-ai-server)
 
 ### Versioning
 
-From 1.0.0 every package in this SDK is released at the same version, so install them at matching versions. Each package depends on `launchdarkly-ai-server` within the same major (`>=1.0,<2`), and a breaking change in any package is a new major for all of them. Names exported from `launchdarkly_ai_server.experimental` are the exception: they may change in a minor release.
+From 1.0.0 every package in this SDK is released at the same version, so install them at matching versions. Each package depends on `launchdarkly-ai-server` within the same major (`>=1.0,<2`), and a breaking change in any package is a new major for all of them. No names are experimental at the moment. An experimental name would be allowed to change in a minor release, and the deprecated `launchdarkly_ai_server.experimental.shadow_requests` wrappers stay until the next major release.
 
 Every third-party floor sits on the release line CI tests: the same major as the tested version for a 1.x or later library, the same minor for a 0.x one, where a minor release may break. A floor that was below that line was raised to the tested version; a floor already on it stayed where it was.
 

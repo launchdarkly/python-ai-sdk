@@ -82,6 +82,8 @@ asyncio.run(main())
 
 Converts a `resolve_graph()` result into a framework-native OpenAI Agents swarm (post-order traversal: leaves → root). Children are wired as handoffs; the root is run with `Runner.run`.
 
+If a node fails, is cancelled, or the caller stops reading the run, that node reports the failure and the tokens it had already spent under its own run id. Nodes that already finished keep their success, and the graph run sends `$ld:ai:graph:invocation_failure` once, even for a cancellation.
+
 ```python
 import asyncio
 from launchdarkly_ai_server import resolve_graph

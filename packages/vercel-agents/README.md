@@ -36,7 +36,9 @@ result = await config(
 The package also exports `vercel_graph()` and `to_vercel_agents()` for
 LaunchDarkly and framework-native graph execution. The native adapter builds one
 `ai.Agent` per graph node and follows only a `transfer_to_<target>` tool that the
-current node actually selects.
+current node actually selects. A node that fails, is cancelled, or is abandoned
+reports the failure and the tokens it had spent under its own run id, and the
+graph run sends `$ld:ai:graph:invocation_failure` once, even for a cancellation.
 
 This package advertises `("*", "agent")`; register only one wildcard agent
 adapter in a handler pool.
