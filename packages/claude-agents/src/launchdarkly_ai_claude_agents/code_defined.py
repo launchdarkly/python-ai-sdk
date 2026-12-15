@@ -261,7 +261,7 @@ def _variation_changes(
     text = _config_instructions(
         config, variables, config_key=config_key, variation_key=variation_key
     )
-    if _defines_prompt(config):
+    if _defines_prompt(config, as_text=True):
         # A variation that defines no prompt keeps the code's (§10.5).
         text = text or ""
         code = options.system_prompt

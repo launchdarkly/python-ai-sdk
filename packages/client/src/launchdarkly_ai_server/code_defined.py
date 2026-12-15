@@ -642,15 +642,24 @@ def _served_messages(
     return result
 
 
-def _defines_prompt(config: Mapping[str, Any]) -> bool:
+def _defines_prompt(config: Mapping[str, Any], *, as_text: bool = False) -> bool:
     """Whether a variation defines a prompt: non-empty ``instructions``, or a
     non-empty ``messages`` list. Only a variation that defines none keeps the code's
-    prompt (an empty ``instructions`` with messages runs the messages)."""
+    prompt (an empty ``instructions`` with messages runs the messages).
+
+    *as_text* is for a form whose prompt is one instruction string (an agent's
+    instructions, a Claude system prompt, a string prompt): there only ``system``
+    messages can become instructions (§10.2), so a variation whose messages are all
+    non-system defines no instruction text, and the code's stays."""
     instructions = config.get("instructions")
+    if isinstance(instructions, str) and instructions:
+        return True
     messages = config.get("messages")
-    return (isinstance(instructions, str) and bool(instructions)) or (
-        isinstance(messages, list) and len(messages) > 0
-    )
+    if not isinstance(messages, list) or not messages:
+        return False
+    if not as_text:
+        return True
+    return any(isinstance(m, Mapping) and m.get("role") == "system" for m in messages)
 
 
 def _served_prompt(
@@ -659,7 +668,9 @@ def _served_prompt(
     """The served variation's prompt in the shape of *code_prompt*, or *code_prompt*
     itself when the variation defines none (:func:`_defines_prompt`): a copy
     replaces only what the variation defines (§10.5)."""
-    if not _defines_prompt(resolution.config or {}):
+    if not _defines_prompt(
+        resolution.config or {}, as_text=isinstance(code_prompt, str)
+    ):
         return code_prompt
     if isinstance(code_prompt, str):
         return _served_instructions(resolution) or ""

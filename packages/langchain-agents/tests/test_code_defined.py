@@ -202,6 +202,18 @@ class TestRows:
         result = await _resolve(model=FakeModel())
         assert result.prompt == "From messages."
 
+    async def test_only_non_system_messages_keep_the_codes_prompt(self) -> None:
+        _client(
+            _variation(
+                "b",
+                instructions="",
+                model="gpt-4o-mini",
+                messages=[{"role": "user", "content": "An example."}],
+            )
+        )
+        result = await _resolve(model=FakeModel())
+        assert result.prompt is CODE_PROMPT
+
     async def test_empty_instructions_and_no_messages_keeps_the_codes_prompt(
         self,
     ) -> None:

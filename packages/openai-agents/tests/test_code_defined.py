@@ -674,6 +674,16 @@ class TestMapping:
         )
         assert (await _resolve()).instructions == "From messages."
 
+    async def test_only_non_system_messages_keep_the_codes(self) -> None:
+        _client(
+            _variation(
+                "b",
+                instructions="",
+                messages=[{"role": "user", "content": "An example."}],
+            )
+        )
+        assert (await _resolve()).instructions == CODE_PROMPT
+
     async def test_empty_instructions_and_no_messages_keeps_the_codes(self) -> None:
         _client(
             _variation(
