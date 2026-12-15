@@ -2536,3 +2536,165 @@ class TestNativeGraphMixedProviders:
             and "my invoice is wrong" in str(m.content)
             for m in billing_messages
         )
+
+
+# ---------------------------------------------------------------------------
+# Failed and cancelled nodes
+# ---------------------------------------------------------------------------
+
+
+class _BilledThenBroken:
+    """A model reply whose usage reads fine and whose tool calls raise: the provider
+    billed the call, then the node failed."""
+
+    type = "ai"
+    content = ""
+    usage_metadata: ClassVar[dict[str, int]] = {"input_tokens": 7, "output_tokens": 3}
+
+    @property
+    def tool_calls(self) -> Any:
+        raise TypeError("malformed tool calls")
+
+
+class TestNativeGraphFailureTracking:
+    """A node entry whose model call ends by an exception or a cancellation tracks its
+    duration and ``$ld:ai:generation:error`` under its own run id, then the tokens it
+    had spent. The graph tracks ``invocation_failure`` once, and its span ends ERROR
+    with ``error.type``."""
+
+    TOKENS = ("$ld:ai:tokens:total", "$ld:ai:tokens:input", "$ld:ai:tokens:output")
+
+    async def _run(
+        self, graph_def: GraphDefinition, factory: Any
+    ) -> list[tuple[str, Any, Any]]:
+        calls: list[tuple[str, Any, Any]] = []
+        self.calls = calls
+        client = MagicMock()
+        client.track = MagicMock(
+            side_effect=lambda evt, ctx, data, val: calls.append((evt, data, val))
+        )
+        fake_trace, self.exporter, _ = _recording_trace()
+        with (
+            patch("launchdarkly_ai_langchain_agents.native_graph.trace", fake_trace),
+            patch(
+                "launchdarkly_ai_langchain_agents.native_graph.get_client",
+                return_value=client,
+            ),
+        ):
+            await to_lang_graph(
+                _make_def_promise(graph_def),
+                {"model_factory": factory, "context": {"kind": "user", "key": "u"}},
+            ).invoke("who did it?")
+        return calls
+
+    def _graph_span(self) -> Any:
+        [span] = [
+            s
+            for s in self.exporter.get_finished_spans()
+            if s.name == "launchdarkly.graph"
+        ]
+        return span
+
+    def _node(self, key: str) -> dict[str, Any]:
+        events: dict[str, Any] = {}
+        for evt, data, val in self.calls:
+            if data.get("configKey") == key and not evt.startswith("$ld:ai:graph:"):
+                assert evt not in events, f"{evt} tracked twice for {key}"
+                events[evt] = (data["runId"], val)
+        return events
+
+    def _graph_failures(self) -> list[Any]:
+        return [d for e, d, _ in self.calls if e == "$ld:ai:graph:invocation_failure"]
+
+    @pytest.mark.asyncio
+    async def test_a_node_that_fails_after_reporting_usage_sends_its_tokens(
+        self,
+    ) -> None:
+        from opentelemetry.trace import StatusCode
+
+        factory, _ = _scripted_models({"router": [_BilledThenBroken()]})
+        with pytest.raises(TypeError, match="malformed tool calls"):
+            await self._run(_handoff_graph_def([]), factory)
+
+        router = self._node("router")
+        assert router["$ld:ai:generation:error"][1] == 1
+        assert "$ld:ai:duration:total" in router
+        assert "$ld:ai:generation:success" not in router
+        assert router["$ld:ai:tokens:total"][1] == 10
+        assert router["$ld:ai:tokens:input"][1] == 7
+        assert router["$ld:ai:tokens:output"][1] == 3
+        node_run_ids = {run_id for run_id, _ in router.values()}
+        assert len(node_run_ids) == 1
+        [failure] = self._graph_failures()
+        assert failure["runId"] not in node_run_ids
+        span = self._graph_span()
+        assert span.status.status_code is StatusCode.ERROR
+        assert span.attributes["error.type"] == "TypeError"
+        assert "launchdarkly.run.cancelled" not in span.attributes
+
+    @pytest.mark.asyncio
+    async def test_a_node_that_fails_before_usage_sends_no_tokens(self) -> None:
+        factory, _ = _scripted_models({"router": [ValueError("bad request")]})
+        with pytest.raises(ValueError):
+            await self._run(_handoff_graph_def([]), factory)
+
+        router = self._node("router")
+        assert "$ld:ai:generation:error" in router
+        assert not set(self.TOKENS) & set(router)
+        assert len(self._graph_failures()) == 1
+        assert self._graph_span().attributes["error.type"] == "ValueError"
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_run_is_a_failed_node_and_graph(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        started = asyncio.Event()
+
+        async def _hang(*args: Any, **kwargs: Any) -> Any:
+            started.set()
+            await asyncio.Event().wait()
+
+        factory, models = _scripted_models({"router": []})
+        models["router"].ainvoke = _hang
+        task = asyncio.create_task(self._run(_handoff_graph_def([]), factory))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        router = self._node("router")
+        assert router["$ld:ai:generation:error"][1] == 1
+        assert not set(self.TOKENS) & set(router)
+        names = [e for e, _, _ in self.calls]
+        assert names.count("$ld:ai:graph:invocation_failure") == 1
+        assert "$ld:ai:graph:invocation_success" not in names
+        assert names.count("$ld:ai:graph:duration:total") == 1
+        span = self._graph_span()
+        assert span.status.status_code is StatusCode.ERROR
+        assert span.attributes["error.type"] == "cancelled"
+        assert span.attributes["launchdarkly.run.cancelled"] is True
+        assert [e.name for e in span.events].count("exception") == 0
+
+    @pytest.mark.asyncio
+    async def test_only_the_open_node_fails_when_an_earlier_one_succeeded(
+        self,
+    ) -> None:
+        factory, _ = _scripted_models(
+            {
+                "router": [_tool_call_msg(("transfer_to_cook", "call_1"))],
+                "cook": [RuntimeError("cook failed")],
+            }
+        )
+        with pytest.raises(RuntimeError, match="cook failed"):
+            await self._run(_handoff_graph_def(["cook"]), factory)
+
+        router = self._node("router")
+        assert "$ld:ai:generation:success" in router
+        assert "$ld:ai:generation:error" not in router
+        cook = self._node("cook")
+        assert "$ld:ai:generation:error" in cook
+        assert "$ld:ai:generation:success" not in cook
+        assert (
+            cook["$ld:ai:generation:error"][0] != router["$ld:ai:generation:success"][0]
+        )
+        assert len(self._graph_failures()) == 1

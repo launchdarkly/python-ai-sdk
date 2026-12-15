@@ -15,6 +15,7 @@ from launchdarkly_ai_server import (
     SpanMessagePart,
     _config,
     _create_handler,
+    _report_spent_usage,
     compose_history,
     content_to_text,
     create_run_usage,
@@ -377,8 +378,7 @@ async def _run_model_turn(
         raise
     finally:
         # Not an `except`: the whole point is the unwind an `except Exception` cannot see. A
-        # cancelled turn still leaves its span exportable, marked and left at UNSET, because nothing
-        # failed. The caller went away.
+        # cancelled turn still leaves its span exportable, ended ERROR with error.type cancelled.
         end_unfinished_spans(open_model_span)
     return response
 
@@ -599,6 +599,9 @@ def _create_openai_messages_handler(
                 # The turns that completed were billed, the same reason the failure path reports
                 # them.
                 finish_root_span(open_root_span, model_name(config), run_usage.total)
+            if run_usage.reported:
+                # config() tracks these tokens only when the run failed or was cancelled.
+                _report_spent_usage(vs, run_usage.total)
             end_unfinished_spans(open_tool_span, open_root_span)
 
     def _stream_impl(
@@ -858,9 +861,8 @@ async def _stream_gen(
     finally:
         # A no-op on the success and failure paths, because both already ended their spans through
         # `ended`. On abandonment it is the only chance to close the tree, and to report what the
-        # completed turns already cost. An abandoned span is left UNSET rather than ERROR: stopping
-        # early is a normal thing for a consumer to do, and LaunchDarkly's own metrics record
-        # neither a success nor an error for it, so ERROR would put two dashboards in disagreement.
+        # completed turns already cost. An abandoned or cancelled span ends ERROR with error.type
+        # cancelled, matching the $ld:ai:generation:error config() tracks for the same run.
         # Tool span first: it is a child, and a reader following the tree should not meet a closed
         # parent above an open child.
         if open_tool_span is not None:
@@ -869,6 +871,10 @@ async def _stream_gen(
             end_span_once(open_model_span, ended, abandoned=True, cancelled=cancelled)
         if span is not None and id(span) not in ended and run_usage.reported:
             finish_root_span(span, last_response_model, run_usage.total)
+        if run_usage.reported:
+            # config() tracks these tokens only when the run failed, was cancelled or was
+            # abandoned.
+            _report_spent_usage(variables, run_usage.total)
         end_span_once(span, ended, abandoned=True, cancelled=cancelled)
 
 

@@ -20,7 +20,10 @@ from launchdarkly_ai_server import (
     SpanUsage,
     _config,
     _create_handler,
+    _report_spent_usage,
     compose_history,
+    create_run_usage,
+    end_span_once,
     is_function_tool,
     parse_template,
     report_usage,
@@ -312,8 +315,8 @@ def build_agent_tools(
                     if isinstance(exc, Exception):
                         fail_span(tool_span, exc, error_type="tool_error")
                     else:
-                        tool_span.set_attribute("launchdarkly.run.cancelled", True)
-                        tool_span.end()
+                        # A cancelled tool call fails as cancelled, like the run.
+                        end_span_once(tool_span, set(), cancelled=True)
                 raise
             if tool_span is not None:
                 mark_ok(tool_span)
@@ -433,6 +436,9 @@ class _ChatTurns:
         self._parent = parent
         self._open: Any = start_model_span(cfg, parent)
         self._closed_a_turn = False
+        #: The usage of every turn that finished, so a failed, cancelled or abandoned run
+        #: can still report what it spent.
+        self.spent = create_run_usage()
 
     def observe(self, event: Any) -> str | None:
         kind = getattr(event, "kind", None)
@@ -462,8 +468,7 @@ class _ChatTurns:
     def cancel(self) -> None:
         if self._open is None:
             return
-        self._open.set_attribute("launchdarkly.run.cancelled", True)
-        self._open.end()
+        end_span_once(self._open, set(), cancelled=True)
         self._open = None
 
     def fail(self, exc: BaseException) -> None:
@@ -475,12 +480,23 @@ class _ChatTurns:
     def abandon(self) -> None:
         if self._open is None:
             return
-        self._open.set_attribute("launchdarkly.stream.abandoned", True)
-        self._open.end()
+        end_span_once(self._open, set(), abandoned=True)
         self._open = None
+
+    def report_spent(
+        self, root: Any, cfg: AiConfigRep, variables: dict[str, Any]
+    ) -> None:
+        """Writes the finished turns' usage onto *root* and reports it to ``config()``,
+        for a run that ended without succeeding. Nothing when no turn finished."""
+        if not self.spent.reported:
+            return
+        finish_root_span(root, model_name(cfg), self.spent.total)
+        _report_spent_usage(variables, self.spent.total)
 
     def _close(self, usage: Any) -> None:
         incoming, outgoing = _usage_values(usage)
+        if usage is not None:
+            self.spent.add(SpanUsage(input=incoming, output=outgoing))
         finish_model_span(
             self._open,
             model_name(self._cfg),
@@ -556,7 +572,7 @@ def _create_vercel_agents_handler(
             mark_ok(span)
             return {"output": output, "usage": usage}
         except asyncio.CancelledError:
-            # Not an Exception: a timeout or task.cancel() must still mark the run
+            # Not an Exception: a timeout or task.cancel() must still fail the run as
             # cancelled, matching the other handlers and the native graph path.
             cancelled = True
             turns.cancel()
@@ -564,12 +580,14 @@ def _create_vercel_agents_handler(
         except Exception as exc:
             failed = True
             turns.fail(exc)
+            turns.report_spent(span, cfg, vs)
             fail_span(span, exc)
             raise
         finally:
             if cancelled:
-                span.set_attribute("launchdarkly.run.cancelled", True)
-            if not failed:
+                turns.report_spent(span, cfg, vs)
+                end_span_once(span, set(), cancelled=True)
+            elif not failed:
                 span.end()
 
     async def stream(
@@ -622,15 +640,20 @@ def _create_vercel_agents_handler(
         except Exception as exc:
             failed = True
             turns.fail(exc)
+            turns.report_spent(span, cfg, vs)
             fail_span(span, exc)
             raise
         finally:
+            # A cancelled or abandoned stream fails as cancelled: ERROR, error.type cancelled,
+            # matching the $ld:ai:generation:error config() tracks for the same run.
             if cancelled:
-                span.set_attribute("launchdarkly.run.cancelled", True)
+                turns.report_spent(span, cfg, vs)
+                end_span_once(span, set(), cancelled=True)
             elif not completed and not failed:
                 turns.abandon()
-                span.set_attribute("launchdarkly.stream.abandoned", True)
-            if not failed:
+                turns.report_spent(span, cfg, vs)
+                end_span_once(span, set(), abandoned=True)
+            elif not failed:
                 span.end()
 
     return _create_handler(("*", "agent"), run, stream, capture_content=capture_content)

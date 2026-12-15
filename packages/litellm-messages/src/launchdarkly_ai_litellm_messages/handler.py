@@ -17,6 +17,8 @@ from launchdarkly_ai_server import (
     SpanUsage,
     _config,
     _create_handler,
+    _report_spent_usage,
+    _set_error_attributes,
     content_to_text,
     end_span_once,
     image_block_to_url,
@@ -31,6 +33,7 @@ from launchdarkly_ai_server import (
     set_usage_span_attributes,
     text_message,
     to_semconv_finish_reason,
+    tool_result_string,
     validate_max_retries,
 )
 from launchdarkly_ai_server.lifecycle import effective_capture_content
@@ -383,8 +386,7 @@ def _fail_span(
     span: Any, error: BaseException, ended: set[int], *, error_type: str | None = None
 ) -> None:
     span.record_exception(error)
-    if error_type is not None:
-        span.set_attribute("error.type", error_type)
+    _set_error_attributes(span, error, error_type=error_type)
     span.set_status(StatusCode.ERROR, str(error))
     end_span_once(span, ended)
 
@@ -438,7 +440,7 @@ async def _execute_tools(
             result = await _invoke_tool(handler, arguments)
             if capture_content:
                 set_tool_call_content_attributes(span, True, result=result)
-            content = result if isinstance(result, str) else json.dumps(result)
+            content = tool_result_string(result)
             _succeed_span(span, ended)
             return {
                 "role": "tool",
@@ -631,8 +633,19 @@ def _create_litellm_messages_handler(
             _fail_span(root, exc, ended)
             raise
         finally:
+            # A no-op once the success or failure path ended the root. On a cancellation it
+            # ends every span ERROR with error.type cancelled, and the root still reports what
+            # the completed turns were billed for.
             if open_model is not None:
                 end_span_once(open_model, ended, cancelled=True)
+            if usage_reported:
+                if id(root) not in ended:
+                    root.set_attribute(
+                        "gen_ai.response.model", _model_name(config_value)
+                    )
+                    set_usage_span_attributes(root, total)
+                # config() tracks these tokens only when the run failed or was cancelled.
+                _report_spent_usage(values, total)
             end_span_once(root, ended, cancelled=True)
 
     def stream(
@@ -821,7 +834,12 @@ async def _stream(
                 await provider_stream.aclose()
             except Exception:
                 pass
+        if usage_reported:
+            # config() tracks these tokens only when the run failed, was cancelled or was
+            # abandoned.
+            _report_spent_usage(variables, total)
         if not completed:
+            # Abandoned or cancelled: every open span ends ERROR with error.type cancelled.
             if open_model is not None:
                 end_span_once(open_model, ended, abandoned=True, cancelled=cancelled)
             if usage_reported:

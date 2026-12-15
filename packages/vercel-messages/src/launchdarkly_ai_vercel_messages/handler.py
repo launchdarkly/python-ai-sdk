@@ -17,10 +17,14 @@ from launchdarkly_ai_server import (
     LDContext,
     NativeTool,
     ProviderHandler,
+    RunUsage,
     SpanUsage,
     _config,
     _create_handler,
+    _report_spent_usage,
     compose_history,
+    create_run_usage,
+    end_span_once,
     is_function_tool,
     parse_template,
     report_usage,
@@ -315,8 +319,8 @@ async def _tool_result(
                 result=str(exc),
                 is_error=True,
             )
-        tool_span.set_attribute("launchdarkly.run.cancelled", True)
-        tool_span.end()
+        # A cancelled tool call fails as cancelled, like the run.
+        end_span_once(tool_span, set(), cancelled=True)
         raise
     mark_ok(tool_span)
     tool_span.end()
@@ -422,8 +426,12 @@ async def _run_conversation(
     parent: Any,
     *,
     structured: bool,
+    spent: RunUsage | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Drive a request to its final answer, resolving tool calls between turns.
+
+    Each finished turn's usage is added to *spent*, so a run that fails, is cancelled or is
+    abandoned can still report what it spent.
 
     ``ai.stream`` reports the tool calls a model asks for but never runs them, so a
     config with tools stalls on an assistant message that still has calls pending
@@ -473,6 +481,12 @@ async def _run_conversation(
                 usage = _usage(provider_stream)
                 input_tokens += usage["input_tokens"]
                 output_tokens += usage["output_tokens"]
+                if spent is not None:
+                    spent.add(
+                        SpanUsage(
+                            input=usage["input_tokens"], output=usage["output_tokens"]
+                        )
+                    )
                 # This turn's counts, not the run total. The root span carries the sum.
                 finish_model_span(
                     model_span,
@@ -485,8 +499,7 @@ async def _run_conversation(
                 model_span.end()
                 open_model_span = None
             except asyncio.CancelledError:
-                model_span.set_attribute("launchdarkly.run.cancelled", True)
-                model_span.end()
+                end_span_once(model_span, set(), cancelled=True)
                 open_model_span = None
                 raise
             except Exception as exc:
@@ -515,10 +528,21 @@ async def _run_conversation(
         )
     finally:
         # A consumer that stops reading injects GeneratorExit, which neither
-        # except above sees. The chat span for the in-flight turn is still open.
+        # except above sees. The chat span for the in-flight turn is still open, and
+        # fails as cancelled.
         if open_model_span is not None:
-            open_model_span.set_attribute("launchdarkly.stream.abandoned", True)
-            open_model_span.end()
+            end_span_once(open_model_span, set(), abandoned=True)
+
+
+def _report_spent(
+    span: Any, cfg: AiConfigRep, variables: dict[str, Any], spent: RunUsage
+) -> None:
+    """Writes the finished turns' usage onto the root and reports it to ``config()``,
+    for a run that ended without succeeding. Nothing when no turn finished."""
+    if not spent.reported:
+        return
+    finish_root_span(span, model_name(cfg), spent.total)
+    _report_spent_usage(variables, spent.total)
 
 
 def create_vercel_messages_handler(
@@ -551,6 +575,7 @@ def _create_vercel_messages_handler(
             cfg, vs, capture_content=effective_capture_content(capture_content)
         )
         parent = parent_context_of(span)
+        spent = create_run_usage()
         failed = False
         cancelled = False
         try:
@@ -566,6 +591,7 @@ def _create_vercel_messages_handler(
                     tool_handlers,
                     parent,
                     structured=True,
+                    spent=spent,
                 )
             ) as events:
                 async for event in events:
@@ -579,19 +605,21 @@ def _create_vercel_messages_handler(
             mark_ok(span)
             return {"output": text, "usage": usage}
         except asyncio.CancelledError:
-            # Not an Exception: a timeout or task.cancel() must still mark the run
+            # Not an Exception: a timeout or task.cancel() must still fail the run as
             # cancelled, matching the other handlers. The in-flight chat span is
-            # marked inside _run_conversation, where that turn was opened.
+            # failed inside _run_conversation, where that turn was opened.
             cancelled = True
             raise
         except Exception as exc:
             failed = True
+            _report_spent(span, cfg, vs, spent)
             fail_span(span, exc)
             raise
         finally:
             if cancelled:
-                span.set_attribute("launchdarkly.run.cancelled", True)
-            if not failed:
+                _report_spent(span, cfg, vs, spent)
+                end_span_once(span, set(), cancelled=True)
+            elif not failed:
                 span.end()
 
     async def stream(
@@ -606,6 +634,7 @@ def _create_vercel_messages_handler(
             cfg, vs, capture_content=effective_capture_content(capture_content)
         )
         parent = parent_context_of(span)
+        spent = create_run_usage()
         completed = False
         failed = False
         cancelled = False
@@ -624,6 +653,7 @@ def _create_vercel_messages_handler(
                     tool_handlers,
                     parent,
                     structured=False,
+                    spent=spent,
                 )
             ) as events:
                 async for event in events:
@@ -644,14 +674,19 @@ def _create_vercel_messages_handler(
             raise
         except Exception as exc:
             failed = True
+            _report_spent(span, cfg, vs, spent)
             fail_span(span, exc)
             raise
         finally:
+            # A cancelled or abandoned stream fails as cancelled: ERROR, error.type cancelled,
+            # matching the $ld:ai:generation:error config() tracks for the same run.
             if cancelled:
-                span.set_attribute("launchdarkly.run.cancelled", True)
+                _report_spent(span, cfg, vs, spent)
+                end_span_once(span, set(), cancelled=True)
             elif not completed and not failed:
-                span.set_attribute("launchdarkly.stream.abandoned", True)
-            if not failed:
+                _report_spent(span, cfg, vs, spent)
+                end_span_once(span, set(), abandoned=True)
+            elif not failed:
                 span.end()
 
     return _create_handler(

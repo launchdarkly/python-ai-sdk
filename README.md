@@ -100,11 +100,8 @@ Every third-party floor sits on the release line CI tests: the same major as the
 <!-- experimental-features:start (generated; do not edit by hand) -->
 ## Experimental features
 
-These features are experimental. Their names and behavior may change in a minor release, and every change is listed under **Experimental** in the changelog.
+No features are experimental at the moment. An experimental feature's names and behavior may change in a minor release, and every change is listed under **Experimental** in the changelog.
 
-| Feature | What it does | Import from | Changelog scope |
-| --- | --- | --- | --- |
-| [Shadow requests](packages/client/README.md#shadow-requests-experimental) | Run another AI Config variation in the background on the same input and report it as its own metrics, without changing the response. | `launchdarkly_ai_server.experimental.shadow_requests` | `shadow-requests` |
 <!-- experimental-features:end -->
 
 ## Quick Start
@@ -177,6 +174,8 @@ asyncio.run(main())
 | `litellm_agents` | `launchdarkly-ai-litellm-agents` | `openai-agents[litellm]` | OpenAI Agents via LiteLLM |
 | `vercel_messages` | `launchdarkly-ai-vercel-messages` | `ai` | Vercel AI SDK stream runtime |
 | `vercel_agents` | `launchdarkly-ai-vercel-agents` | `ai` | Native Vercel `ai.Agent` |
+
+A convenience function runs shadow requests like `config()` does, but it brings only its own provider's handler, so a shadow on another provider runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
 
 ---
 
@@ -586,10 +585,26 @@ at.
 
 ### Streaming
 
-The streaming path emits the same spans as the blocking path. A consumer that stops reading early is
-a normal thing, not a failure: the run's spans still close and export, marked with
-`launchdarkly.stream.abandoned` and left at an unset status rather than an error, which matches what
-LaunchDarkly's own metrics record for an abandoned stream.
+The streaming path emits the same spans as the blocking path.
+
+### Failed and cancelled calls
+
+A call that raises, and a call your application cancels, is reported as a failure. That includes an
+`asyncio.CancelledError` during `invoke()` (a timeout or `task.cancel()`) and a `stream()` the
+caller stops iterating, closes, or cancels. `config()` sends `$ld:ai:generation:error` and
+`$ld:ai:duration:total` once, and the exception, including a `CancelledError`, still reaches the
+caller. The run's root span ends with an ERROR status and an `error.type`: the exception's class
+name (with `http.response.status_code` when the error carries one), or `cancelled` with
+`launchdarkly.run.cancelled` set to `true` for a cancellation. A stream the caller stopped reading
+also carries `launchdarkly.stream.abandoned`.
+
+The tokens a failed or cancelled call had already spent are still reported: a stream that reported
+usage and then errored, or an agent run whose first turn succeeded and whose second failed, sends
+its `$ld:ai:tokens:*` events once, alongside the error, and the root span carries that usage. A call
+that failed before any usage was reported sends no token events. Shadow requests follow the same
+rules under their `$ld:ai-shadow:` keys, and so does each node of a graph run, under the node's own
+run id. A graph run that fails or is cancelled sends `$ld:ai:graph:invocation_failure` once and its
+`launchdarkly.graph` span carries the same `error.type`.
 
 ### Graph runs
 

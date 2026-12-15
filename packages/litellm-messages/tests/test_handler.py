@@ -6,10 +6,9 @@ These imports are intentionally unresolved at the test-first checkpoint.
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -92,6 +91,7 @@ class RecordedSpan:
         self.context = context
         self.attributes: dict[str, Any] = {}
         self.exceptions: list[BaseException] = []
+        self.statuses: list[Any] = []
         self.ended = 0
 
     def set_attribute(self, key: str, value: Any) -> None:
@@ -101,7 +101,7 @@ class RecordedSpan:
         pass
 
     def set_status(self, code: Any, description: str | None = None) -> None:
-        pass
+        self.statuses.append(code)
 
     def record_exception(self, error: BaseException) -> None:
         self.exceptions.append(error)
@@ -401,7 +401,7 @@ class TestToolsAndUsage:
         assert follow_up[-1] == {
             "role": "tool",
             "tool_call_id": "call-1",
-            "content": json.dumps({"forecast": "sunny"}),
+            "content": '{"forecast":"sunny"}',
         }
         assert result["output"] == "sunny"
 
@@ -577,6 +577,7 @@ class TestStreaming:
             )
         root = recorder.spans[0]
         assert root.attributes.get("launchdarkly.run.cancelled") is True
+        assert root.attributes["error.type"] == "cancelled"
         assert "launchdarkly.stream.abandoned" not in root.attributes
 
     async def test_stream_error_closes_transport_and_propagates(self) -> None:
@@ -1126,3 +1127,135 @@ class TestFailedToolSpanErrorType:
             assert "error.type" not in tool.attributes
             assert tool.attributes.get("launchdarkly.run.cancelled") is True
             assert "launchdarkly.stream.abandoned" not in tool.attributes
+
+
+class TestFailedAndCancelledRunsReportWhatTheySpent:
+    """A failed or cancelled run reports the tokens its completed turns spent, both on the
+    root and to config() through _report_spent_usage, and its spans carry error.type."""
+
+    @staticmethod
+    def _sink_variables() -> tuple[dict[str, Any], dict[str, Any]]:
+        from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY
+
+        sink: dict[str, Any] = {}
+        return sink, {_SPENT_USAGE_KEY: sink}
+
+    TOOL_CONFIG: ClassVar[dict[str, Any]] = {
+        **CONFIG,
+        "tools": {"weather": {"description": "x", "parameters": {}}},
+    }
+
+    def _first_turn(self) -> Any:
+        return _response(
+            None,
+            tool_calls=[_tool_call("weather", "1", "{}")],
+            prompt_tokens=10,
+            completion_tokens=5,
+        )
+
+    async def test_a_second_turn_failure_reports_the_first_turn(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        class RateLimitError(Exception):
+            status_code = 429
+
+        completion = AsyncMock(
+            side_effect=[self._first_turn(), RateLimitError("slow down")]
+        )
+        sink, variables = self._sink_variables()
+        recorder = SpanRecorder()
+        with (
+            patch.object(handler_mod, "trace", recorder),
+            pytest.raises(RateLimitError),
+        ):
+            await create_litellm_messages_handler(completion=completion)(
+                self.TOOL_CONFIG, "q", {"weather": lambda args: "cold"}, variables
+            )
+        assert sink["usage"] == {"input": 10, "output": 5, "total": 15}
+        root = recorder.spans[0]
+        assert root.attributes["gen_ai.usage.input_tokens"] == 10
+        assert root.attributes["error.type"] == "RateLimitError"
+        assert root.attributes["http.response.status_code"] == 429
+        assert StatusCode.ERROR in root.statuses
+        failed_chat = [s for s in recorder.spans if s.name.startswith("chat ")][1]
+        assert failed_chat.attributes["error.type"] == "RateLimitError"
+
+    async def test_a_first_turn_failure_reports_nothing(self) -> None:
+        completion = AsyncMock(side_effect=ValueError("bad request"))
+        sink, variables = self._sink_variables()
+        recorder = SpanRecorder()
+        with patch.object(handler_mod, "trace", recorder), pytest.raises(ValueError):
+            await create_litellm_messages_handler(completion=completion)(
+                CONFIG, "q", {}, variables
+            )
+        assert sink == {}
+        root = recorder.spans[0]
+        assert root.attributes["error.type"] == "ValueError"
+        assert "gen_ai.usage.input_tokens" not in root.attributes
+
+    async def test_a_run_cancelled_after_its_first_turn_reports_it(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        calls = iter([self._first_turn()])
+
+        async def completion(**kwargs: Any) -> Any:
+            try:
+                return next(calls)
+            except StopIteration:
+                await asyncio.sleep(3600)
+
+        sink, variables = self._sink_variables()
+        recorder = SpanRecorder()
+        with patch.object(handler_mod, "trace", recorder):
+            task = asyncio.create_task(
+                create_litellm_messages_handler(completion=completion)(
+                    self.TOOL_CONFIG, "q", {"weather": lambda args: "cold"}, variables
+                )
+            )
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert sink["usage"] == {"input": 10, "output": 5, "total": 15}
+        root = recorder.spans[0]
+        assert root.attributes["gen_ai.usage.input_tokens"] == 10
+        assert root.attributes["error.type"] == "cancelled"
+        assert root.attributes["launchdarkly.run.cancelled"] is True
+        assert root.statuses == [StatusCode.ERROR]
+        assert root.ended == 1
+
+    async def test_an_abandoned_stream_reports_the_turns_it_completed(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        first = FakeStream(
+            [
+                _chunk(
+                    tool_calls=[
+                        SimpleNamespace(
+                            index=0,
+                            id="1",
+                            function=SimpleNamespace(name="weather", arguments="{}"),
+                        )
+                    ]
+                ),
+                _chunk(prompt_tokens=4, completion_tokens=6),
+            ]
+        )
+        second = FakeStream([_chunk(text="one"), _chunk(text="two")])
+        completion = AsyncMock(side_effect=[first, second])
+        sink, variables = self._sink_variables()
+        recorder = SpanRecorder()
+        with patch.object(handler_mod, "trace", recorder):
+            gen = await create_litellm_messages_handler(completion=completion).stream(
+                self.TOOL_CONFIG, "q", {"weather": lambda args: "cold"}, variables
+            )
+            async for _ in gen:
+                break
+            await gen.aclose()
+        assert sink["usage"] == {"input": 4, "output": 6, "total": 10}
+        root = recorder.spans[0]
+        assert root.attributes["gen_ai.usage.input_tokens"] == 4
+        assert root.attributes["error.type"] == "cancelled"
+        assert root.attributes["launchdarkly.run.cancelled"] is True
+        assert root.attributes["launchdarkly.stream.abandoned"] is True
+        assert StatusCode.ERROR in root.statuses

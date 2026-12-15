@@ -86,7 +86,7 @@ Every public module has a committed API report at `packages/<package>/api-report
 
 PRs are squash-merged with the PR title as the commit message, and release-please builds each package's changelog from those messages.
 
-- **A change to an experimental feature uses that feature's scope.** `feat`, `fix` and `perf` commits with that scope are listed under **Experimental** (`changelog-sections` in `release-please-config.json`). Shadow requests (scope `shadow-requests`) is experimental. Any other scope, such as `client`, `skills` or `evaluations`, lists the change as a core feature or fix. Agent Skills and Evaluations from Code are core, so `feat(skills):` and `feat(evaluations):` land under Features.
+- **A change to an experimental feature uses that feature's scope.** `feat`, `fix` and `perf` commits with that scope are listed under **Experimental** (`changelog-sections` in `release-please-config.json`). No feature is experimental at the moment. Any other scope, such as `client`, `skills`, `evaluations` or `shadow-requests`, lists the change as a core feature or fix. Agent Skills, Evaluations from Code and shadow requests are core, so `feat(skills):`, `feat(evaluations):` and `feat(shadow-requests):` land under Features.
 - **Use exactly one scope.** `feat(beta,client):` matches no Experimental row, so it lands under Features.
 - **A PR that changes both core and experimental behaviour** should be split. If it can't be, add a `BEGIN_COMMIT_OVERRIDE` block to its description with one conventional-commit line per change. An override also corrects a merged PR's title, as long as the release PR hasn't merged yet.
 - **A breaking experimental change** uses `!` while the package is 0.x: `feat(beta)!:` bumps the minor version, which is what an experimental break is allowed. After 1.0, `!` would force a major release. Use `feat(beta):` without `!` instead, and say the change is breaking in the title.
@@ -236,6 +236,7 @@ The value returned to callers of `config().invoke()`. A `dataclass` with the fol
 | `track_data` | `TrackData` | Tracking payload from this invocation (run ID, config key, etc.). Carried inside each `JudgeTask` so background judge results are attributed to the originating request. |
 | `judge_results` | `dict[str, JudgeResult]?` | Results from inline judge evaluations. Present when `skip_judges=False` (default) and judges ran. |
 | `judge_tasks` | `list[JudgeTask]?` | Pre-packaged judge tasks. Present (as a list) when `skip_judges=True`. Each task is a serialisable dataclass ready to pass to a background thread running `run_judge(task, handlers)`. `None` when `skip_judges=False`. |
+| `shadow_tasks` | `list[ShadowTask]?` | The sampled shadows. Present (as a list) when `skip_shadows=True`; run each with `run_shadow(task, handlers)`. `None` when `skip_shadows=False` (shadows run in the background). |
 
 #### `ProviderGraphResponse`
 
@@ -258,6 +259,8 @@ Arguments accepted by `config()`.
 | `tool_handlers` | `dict[str, Callable \| NativeTool]?` | Map of tool name → implementation function (or `NativeTool` sentinel). |
 | `registry` | `Registry?` | Registry to source handlers and tools from. Local `handler`/`tool_handlers` take precedence. |
 | `skip_judges` | `bool`? | When `True`, `invoke()` does not run judges inline. Instead it returns `judge_tasks: list[JudgeTask]` — pre-packaged tasks ready for background thread execution via `run_judge(task, handlers)`. Default: `False`. |
+| `skip_shadows` | `bool`? | When `True`, no shadow runs in the background. `invoke()` returns `shadow_tasks: list[ShadowTask]` and the final `stream()` event carries `shadow_tasks`, for `run_shadow(task, handlers)`. `agui.stream()` neither runs nor returns them, as with `skip_judges`. Background shadows run on the caller's event loop, so keep it running (not a one-off `asyncio.run()`), or use `skip_shadows=True` and run the tasks from your own worker. Default: `False`. |
+| `shadow_timeout_seconds` | `float`? | Per-shadow time limit in seconds. Must be finite and greater than 0. Default: `30.0`. Each `ShadowTask` carries it as `timeout_seconds`, and `run_shadow` uses 30 seconds for a task whose `timeout_seconds` is not finite and greater than 0. |
 
 #### `TrackData`
 
@@ -386,11 +389,12 @@ Returns a `ConfigInstance` with:
 1. Fetches and validates the `AiConfigRep` variation from LaunchDarkly using `key` and the supplied `context`. Raises if the variation is disabled or invalid.
 2. Selects the handler by matching on `[config.provider.name, normalized mode]`. Selection priority: (a) exact provider match, ignoring any `providers` list; (b) a wildcard `['*', mode]` whose `providers` list contains the name, shortest list first and earlier registration on a tie; (c) an unscoped wildcard `['*', mode]`. Raises if no matching handler is found.
 3. Invokes the selected handler with the config, user input, tool handlers, variables, and history. The `context` passed to `.invoke()` is automatically merged into `variables` under the key `ldContext`, so templates can reference `{{ldContext.key}}`, `{{ldContext.email}}`, etc. If `history` is provided, it is passed to the handler as the 5th positional argument — messages-mode handlers splice it into the messages array; agent-mode handlers append it to the system prompt.
-4. Emits LaunchDarkly telemetry events: duration (`$ld:ai:duration:total`), outcome (`$ld:ai:generation:success` / `$ld:ai:generation:error`), and token counts (`$ld:ai:tokens:*`).
+4. Emits LaunchDarkly telemetry events: duration (`$ld:ai:duration:total`), outcome (`$ld:ai:generation:success` / `$ld:ai:generation:error`), and token counts (`$ld:ai:tokens:*`). A call the application cancels (`asyncio.CancelledError`, or a stream the caller stops reading, closes, or cancels) is a failure: `$ld:ai:generation:error` and `$ld:ai:duration:total` once, and the `CancelledError` still propagates. A failed or cancelled call also sends the token events for the tokens the handler reported through `_report_spent_usage` before it ended, once; a failure before any usage sends none. Graph nodes (core `graph()` and the native runners) follow the same rule under each node's own run id, and the graph run sends `$ld:ai:graph:invocation_failure` with `error.type` on its `launchdarkly.graph` span, `cancelled` for a cancellation. Judges keep the earlier rule (only an `Exception` is a failure, with no token events).
 5. If `judgeConfiguration` is present:
    - **Default (`skip_judges=False`):** runs each configured judge inline at its `samplingRate`. Results are returned in `ProviderResponse.judge_results`.
    - **`skip_judges=True`:** builds serialisable `JudgeTask` objects for each judge (no AI calls). Returns them in `ProviderResponse.judge_tasks`. Pass each task to a background thread running `run_judge(task, handlers)`.
-6. Returns a `ProviderResponse` (always includes `response`, `usage`, and `track_data`).
+6. If the matched rule or fallthrough has `shadowConfiguration` entries and the context is in a shadow's sample, runs each sampled shadow in the background after the served call succeeds (same input, no tools, its own judges, `$ld:ai-shadow:*` events with `isShadow`), or with `skip_shadows=True` returns them in `ProviderResponse.shadow_tasks`. A shadow never affects or delays the served response. A provider's convenience function brings only its own provider's handler, so a shadow on another provider runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
+7. Returns a `ProviderResponse` (always includes `response`, `usage`, and `track_data`).
 
 ### `graph(key, **options)`
 
@@ -548,7 +552,10 @@ Do not hand-write a `span.set_attribute` for anything a shared helper covers. Th
 | `set_input_content_attributes` | prompts, system instructions, tool catalog, gated |
 | `set_output_content_attributes` | model output, gated |
 | `set_tool_call_content_attributes` | tool arguments and results, gated |
-| `end_span_once` | an idempotent end, marking abandonment |
+| `end_span_once` | an idempotent end; a cancelled or abandoned span ends ERROR with `error.type` `cancelled` |
+| `end_unfinished_spans` | ends what a `CancelledError` left open, ERROR with `error.type` `cancelled` |
+| `_set_error_attributes` (internal) | `error.type` (the exception class, or `cancelled`) and `http.response.status_code` when present |
+| `_report_spent_usage` (internal) | tells `config()` the run total a failed or cancelled run had spent (not a span attribute) |
 
 #### Where things go
 
@@ -587,8 +594,12 @@ such field, and derive the value instead. Check the contract before writing one.
 
 #### Span status
 
-OK on success. ERROR with the exception recorded on failure, then re-raise. An
-abandoned stream is neither: it is marked and left unset.
+OK on success. ERROR with the exception recorded and `error.type` set on failure, then re-raise.
+A cancelled run, or a stream its caller abandoned, is a failure too: ERROR with `error.type`
+`cancelled` and `launchdarkly.run.cancelled`, through `end_span_once` or `end_unfinished_spans`.
+On every one of those paths, write the run's usage to the root and pass the same total to
+`_report_spent_usage(variables, ...)` when any turn reported usage, so `config()` tracks the tokens
+the run spent.
 
 #### Streaming needs a `finally`
 

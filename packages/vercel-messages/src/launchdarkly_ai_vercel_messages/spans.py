@@ -8,6 +8,7 @@ from opentelemetry.trace import StatusCode
 from launchdarkly_ai_server import (
     AiConfigRep,
     SpanUsage,
+    _set_error_attributes,
     set_ld_span_attributes,
     set_model_identity_attributes,
     set_usage_span_attributes,
@@ -87,8 +88,7 @@ def fail_span(
     error_type: str | None = None,
 ) -> None:
     span.record_exception(error)
-    if error_type is not None:
-        span.set_attribute("error.type", error_type)
+    _set_error_attributes(span, error, error_type=error_type)
     span.set_status(StatusCode.ERROR, str(error))
     if tracker is None or id(span) not in tracker:
         if tracker is not None:

@@ -446,7 +446,7 @@ class TestToolExecutionLoop:
         await create_openai_messages_handler()(cfg, "q", {"weather": tool_fn}, {})
         second_input = mock_openai.responses.create.call_args_list[1].kwargs["input"]
         outputs = [i for i in second_input if i.get("type") == "function_call_output"]
-        assert outputs[0]["output"] == '{"temp": 72, "city": "Zürich"}'
+        assert outputs[0]["output"] == '{"temp":72,"city":"Zürich"}'
 
 
 # ---------------------------------------------------------------------------
@@ -1062,7 +1062,7 @@ class TestContentCapture:
                 CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "72F"}, {}
             )
         tool = rec.named("execute_tool ")[0]
-        assert tool.attributes["gen_ai.tool.call.arguments"] == '{"city": "NYC"}'
+        assert tool.attributes["gen_ai.tool.call.arguments"] == '{"city":"NYC"}'
         assert tool.attributes["gen_ai.tool.call.result"] == "72F"
 
     async def test_still_writes_the_legacy_content_events_when_enabled(
@@ -2311,9 +2311,11 @@ class TestStreamingTelemetry:
         assert rec.root.ended == 1
         assert [s.ended for s in rec.spans] == [1] * len(rec.spans)
 
-    async def test_an_abandoned_stream_is_marked_but_not_failed(
+    async def test_an_abandoned_stream_is_a_cancelled_failure(
         self, mock_openai: MagicMock
     ) -> None:
+        # A caller that stops reading cancelled the run. config() tracks
+        # $ld:ai:generation:error for it, so the root says ERROR with error.type cancelled.
         from opentelemetry.trace import StatusCode
 
         self._patch_stream(mock_openai, ["one", "two", "three"])
@@ -2326,8 +2328,10 @@ class TestStreamingTelemetry:
                 break
             await gen.aclose()
         assert rec.root.attributes["launchdarkly.stream.abandoned"] is True
-        assert StatusCode.ERROR not in rec.root.statuses
-        assert rec.root.exceptions == []
+        assert rec.root.attributes["launchdarkly.run.cancelled"] is True
+        assert rec.root.attributes["error.type"] == "cancelled"
+        assert StatusCode.ERROR in rec.root.statuses
+        assert rec.root.ended == 1
 
     async def test_fails_the_spans_when_the_stream_raises(
         self, mock_openai: MagicMock
@@ -2824,12 +2828,13 @@ class TestCancellationEndsEverySpan:
         assert names[1].startswith("chat ")
         assert all(s.ended == 1 for s in rec.spans)
 
-    async def test_a_cancelled_run_reports_unset_not_error(
+    async def test_a_cancelled_run_is_a_cancelled_failure(
         self, mock_openai: MagicMock
     ) -> None:
-        # Nothing failed. The caller went away. ERROR would disagree with LaunchDarkly's own
-        # metrics, which record neither a success nor an error for a run that never finished.
+        # A cancelled run is a failed run: config() tracks $ld:ai:generation:error for it.
         import asyncio
+
+        from opentelemetry.trace import StatusCode
 
         async def never_returns(*args: Any, **kwargs: Any) -> Any:
             await asyncio.sleep(3600)
@@ -2848,8 +2853,129 @@ class TestCancellationEndsEverySpan:
                 await task
 
         for span in rec.spans:
-            assert span.statuses == []
+            assert span.statuses == [StatusCode.ERROR]
+            assert span.attributes["error.type"] == "cancelled"
             assert span.attributes["launchdarkly.run.cancelled"] is True
+
+
+class TestFailedAndCancelledRunsReportWhatTheySpent:
+    """A failed or cancelled run reports the tokens its completed turns spent, both on the
+    root and to config() through _report_spent_usage, and its root carries error.type."""
+
+    @staticmethod
+    def _sink_variables() -> tuple[dict[str, Any], dict[str, Any]]:
+        from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY
+
+        sink: dict[str, Any] = {}
+        return sink, {_SPENT_USAGE_KEY: sink}
+
+    def _tool_loop_then(self, mock_openai: MagicMock, second: Any) -> None:
+        first = _make_response(
+            tool_calls=[{"name": "myTool", "call_id": "call_1"}],
+            input_tokens=10,
+            output_tokens=5,
+            include_output_message=False,
+        )
+        mock_openai.responses.create = AsyncMock(side_effect=[first, second])
+
+    async def test_a_second_turn_failure_reports_the_first_turn(
+        self, mock_openai: MagicMock
+    ) -> None:
+        from launchdarkly_ai_openai_messages import create_openai_messages_handler
+
+        class RateLimitError(Exception):
+            status_code = 429
+
+        self._tool_loop_then(mock_openai, RateLimitError("slow down"))
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        with ctx, pytest.raises(RateLimitError):
+            await create_openai_messages_handler()(
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda args: "ok"}, variables
+            )
+        assert sink["usage"] == {"input": 10, "output": 5, "total": 15}
+        assert rec.root.attributes["gen_ai.usage.input_tokens"] == 10
+        assert rec.root.attributes["error.type"] == "RateLimitError"
+        assert rec.root.attributes["http.response.status_code"] == 429
+        failed_chat = rec.named("chat ")[1]
+        assert failed_chat.attributes["error.type"] == "RateLimitError"
+
+    async def test_a_first_turn_failure_reports_nothing(
+        self, mock_openai: MagicMock
+    ) -> None:
+        from launchdarkly_ai_openai_messages import create_openai_messages_handler
+
+        mock_openai.responses.create = AsyncMock(side_effect=ValueError("bad request"))
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        with ctx, pytest.raises(ValueError):
+            await create_openai_messages_handler()(CONFIG, "q", {}, variables)
+        assert sink == {}
+        assert rec.root.attributes["error.type"] == "ValueError"
+        assert "gen_ai.usage.input_tokens" not in rec.root.attributes
+
+    async def test_a_run_cancelled_after_its_first_turn_reports_it(
+        self, mock_openai: MagicMock
+    ) -> None:
+        import asyncio
+
+        from launchdarkly_ai_openai_messages import create_openai_messages_handler
+
+        async def never_returns(*args: Any, **kwargs: Any) -> Any:
+            await asyncio.sleep(3600)
+
+        first = _make_response(
+            tool_calls=[{"name": "myTool", "call_id": "call_1"}],
+            input_tokens=7,
+            output_tokens=2,
+            include_output_message=False,
+        )
+        calls = iter([first])
+
+        async def create(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return next(calls)
+            except StopIteration:
+                return await never_returns()
+
+        mock_openai.responses.create = create
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        with ctx:
+            task = asyncio.create_task(
+                create_openai_messages_handler()(
+                    CONFIG_WITH_TOOL, "q", {"myTool": lambda args: "ok"}, variables
+                )
+            )
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert sink["usage"] == {"input": 7, "output": 2, "total": 9}
+        assert rec.root.attributes["gen_ai.usage.input_tokens"] == 7
+        assert rec.root.attributes["error.type"] == "cancelled"
+
+    async def test_an_abandoned_stream_reports_the_turns_it_completed(
+        self, mock_openai: MagicMock
+    ) -> None:
+        from launchdarkly_ai_openai_messages import create_openai_messages_handler
+
+        mock_openai.responses.stream = MagicMock(
+            return_value=_make_openai_stream_context(["one", "two"], 4, 6)
+        )
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        with ctx:
+            gen = await create_openai_messages_handler().stream(
+                CONFIG, "q", None, variables
+            )
+            # Read up to the end of the first turn's text, then stop before `done`.
+            async for event in gen:
+                if event.get("type") == "TEXT_MESSAGE_END":
+                    break
+            await gen.aclose()
+        assert sink["usage"] == {"input": 4, "output": 6, "total": 10}
+        assert rec.root.attributes["error.type"] == "cancelled"
 
 
 class TestEmptyOutputItemsDoNotHideTheAnswer:

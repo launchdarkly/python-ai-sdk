@@ -98,10 +98,11 @@ from launchdarkly_ai_server import (
 ```
 
 An experimental feature is exported only from its module under
-`launchdarkly_ai_server.experimental`, and its names may change in a minor release. Shadow
-requests (`shadow_config`, `run_shadow`) are experimental. No core public type, function or `init_client` option may name an
-experimental feature. Agent Skills and Evaluations from Code are core and are exported from
-the package root. `lifecycle` imports no Evaluations from Code module. For Agent Skills,
+`launchdarkly_ai_server.experimental`, and its names may change in a minor release. No core
+public type, function or `init_client` option may name an experimental feature. Agent Skills,
+Evaluations from Code and shadow requests are core and are exported from the package root.
+`launchdarkly_ai_server.experimental.shadow_requests` is a deprecated wrapper over core shadow
+requests, kept until the next major release; core never imports it. `lifecycle` imports no Evaluations from Code module. For Agent Skills,
 `shutdown` still reaches its state only through an internal hook (it clears the skill store),
 and an error there is logged, never raised into `shutdown`.
 
@@ -162,7 +163,8 @@ Handlers may return any of these — the client normalizes them before emitting 
       - Records wall-clock duration, emits `$ld:ai:duration:total`
       - Calls `handler(config, user_input, tool_handlers, variables)`
       - On success: emits `$ld:ai:generation:success` + token tracks
-      - On error: emits `$ld:ai:generation:error` then re-raises
+      - On error, or a cancellation (`asyncio.CancelledError`; for `.stream()` also the caller stopping, closing or cancelling the stream): emits `$ld:ai:generation:error` once, then the `$ld:ai:tokens:*` the handler reported through `_report_spent_usage` (none when it reported nothing), then re-raises
+      - Handlers get a spent-usage sink under the SDK-owned `variables` key `__ld_spent_usage`; a caller-supplied value is dropped. Judges pass `cancel_and_spent=False` to the private `_execute_and_track` and keep the earlier rule. Graph nodes use the new rule; `graph()` also tracks `$ld:ai:graph:invocation_failure` for a cancelled or abandoned run and sets `error.type` on the `launchdarkly.graph` span
 3. If `judge_configuration.judges` is present, runs each judge handler (sampled by `sampling_rate`) against the primary response, tracks `evaluation_metric_key`, and emits a `gen_ai.evaluation.result` span event on the judge's `invoke_agent` span (`gen_ai.evaluation.name` / `.score.value` / `.explanation`).
 4. Returns `ProviderResponse`: `{ response: str, usage: UsageDict, track_data: TrackData, judge_results?: dict[str, JudgeResult], judge_tasks?: list[JudgeTask] }`. `judge_results` is populated when `skip_judges=False` (default) and judges ran; `judge_tasks` is populated when `skip_judges=True`.
 

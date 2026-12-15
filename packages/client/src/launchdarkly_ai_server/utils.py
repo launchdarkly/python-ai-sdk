@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeGuard, cast
+
+from opentelemetry.trace import StatusCode
 
 from .sdk_usage import report_usage
 from .types import (
@@ -621,6 +624,69 @@ def set_model_identity_attributes(
     span.set_attribute("gen_ai.request.model", request_model)
 
 
+#: ``error.type`` on a run, or a span in it, that the application cancelled: a
+#: ``CancelledError`` (a timeout, ``task.cancel()``) or a stream the caller stopped reading.
+CANCELLED_ERROR_TYPE = "cancelled"
+
+
+def error_type_of(error: BaseException | None) -> str:
+    """The ``error.type`` a failure carries.
+
+    ``cancelled`` for a cancellation (``asyncio.CancelledError``, or the ``GeneratorExit`` a
+    stream gets when its caller stops reading), otherwise the exception's class name, the same
+    value the evaluation runner and code-defined runs write.
+    """
+    if error is None or isinstance(error, (asyncio.CancelledError, GeneratorExit)):
+        return CANCELLED_ERROR_TYPE
+    return type(error).__name__
+
+
+def status_code_of(error: BaseException | None) -> int | None:
+    """The HTTP status a provider error carries, when it has one.
+
+    Reads ``status_code`` or ``status`` on the error, then ``response.status_code``: the
+    OpenAI and Anthropic clients, LiteLLM and httpx all expose one of these.
+    """
+    for name in ("status_code", "status"):
+        value = getattr(error, name, None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    response = getattr(error, "response", None)
+    value = getattr(response, "status_code", None)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _set_error_attributes(
+    span: Any, error: BaseException | None, *, error_type: str | None = None
+) -> None:
+    """Writes ``error.type`` and, when the error has one, ``http.response.status_code``.
+
+    *error_type* overrides the value :func:`error_type_of` derives. A cancellation
+    (``CancelledError``, or the ``GeneratorExit`` of an abandoned stream) also gets
+    ``launchdarkly.run.cancelled``. Sets no status and ends nothing: each handler's own failure
+    helper does that, so this is the one line every one of them shares. A ``None`` span is a
+    no-op.
+    """
+    if span is None:
+        return
+    if error is not None and isinstance(error, (asyncio.CancelledError, GeneratorExit)):
+        span.set_attribute("launchdarkly.run.cancelled", True)
+    span.set_attribute("error.type", error_type or error_type_of(error))
+    status = status_code_of(error)
+    if status is not None:
+        span.set_attribute("http.response.status_code", status)
+
+
+def _mark_cancelled(span: Any) -> None:
+    """Sets *span* ERROR as a cancelled run: ``error.type`` ``cancelled`` and
+    ``launchdarkly.run.cancelled``. Does not end it."""
+    span.set_attribute("launchdarkly.run.cancelled", True)
+    span.set_attribute("error.type", CANCELLED_ERROR_TYPE)
+    span.set_status(StatusCode.ERROR, CANCELLED_ERROR_TYPE)
+
+
 def end_span_once(
     span: Any, tracker: set[int], abandoned: bool = False, cancelled: bool = False
 ) -> None:
@@ -635,18 +701,13 @@ def end_span_once(
     *tracker* holds ``id(span)`` rather than the span itself, because an OTel span is not guaranteed
     hashable across implementations.
 
-    *cancelled* wins over *abandoned*, because both can be true of the same unwind and only one of
-    them is the reason. A consumer that stops reading abandoned the stream. A ``CancelledError``
-    means something cancelled the run, usually a timeout, and the consumer never chose anything. The
-    blocking paths report that second case as ``launchdarkly.run.cancelled``, so the streaming paths
-    say the same thing rather than calling a timed-out run an abandoned one.
-
-    An abandoned span is marked with ``launchdarkly.stream.abandoned`` and deliberately left at
-    ``UNSET`` rather than ``ERROR``. Stopping early is a normal thing for a consumer to do, such as
-    rendering enough of a response and moving on, and nothing failed. Marking it ``ERROR`` would
-    also put the trace at odds with LaunchDarkly's own metrics, which record neither a success nor
-    an error for an abandoned stream: two dashboards would disagree about the same run. The
-    attribute keeps abandonment findable without asserting a failure.
+    A span ended with *abandoned* or *cancelled* belongs to a run the application cancelled: a
+    consumer that stopped reading the stream, or a ``CancelledError`` (a timeout, ``task.cancel()``).
+    Both are failures. The span is set ``ERROR`` with ``error.type`` ``cancelled`` and
+    ``launchdarkly.run.cancelled``, which agrees with LaunchDarkly's own metrics: ``config()``
+    tracks ``$ld:ai:generation:error`` for the same run. A consumer that stopped reading also gets
+    ``launchdarkly.stream.abandoned``, so the two causes stay distinguishable. A span another path
+    already ended is left as that path ended it.
 
     Ending the span is not always enough. Two handlers also hold a vendor generator or run that must
     be closed or cancelled in the same ``finally``. See TELEMETRY-CONTRACT.md section 6.
@@ -661,10 +722,10 @@ def end_span_once(
     if key in tracker:
         return
     tracker.add(key)
-    if cancelled:
-        span.set_attribute("launchdarkly.run.cancelled", True)
-    elif abandoned:
-        span.set_attribute("launchdarkly.stream.abandoned", True)
+    if cancelled or abandoned:
+        _mark_cancelled(span)
+        if abandoned and not cancelled:
+            span.set_attribute("launchdarkly.stream.abandoned", True)
     span.end()
 
 
@@ -680,10 +741,9 @@ def end_unfinished_spans(*spans: Any) -> None:
     Call this from a ``finally``, not from an ``except``. The point is the paths an ``except`` cannot
     see.
 
-    Spans are left at ``UNSET`` and marked ``launchdarkly.run.cancelled``. Nothing failed: the caller
-    went away. That is the same reasoning :func:`end_span_once` applies to an abandoned stream, and it
-    keeps the trace agreeing with LaunchDarkly's own metrics, which record neither a success nor an
-    error for a run that never finished.
+    A cancelled run is a failed run. Each span is set ``ERROR`` with ``error.type`` ``cancelled``
+    and marked ``launchdarkly.run.cancelled``, the same as :func:`end_span_once` does for a
+    cancelled stream, and the same run that ``config()`` tracks ``$ld:ai:generation:error`` for.
 
     A span another path already ended is skipped. ``is_recording()`` is ``False`` once ``end()`` has
     run, so this is a no-op on the success path and cannot end a span twice. Setting an attribute after
@@ -696,8 +756,52 @@ def end_unfinished_spans(*spans: Any) -> None:
     for span in spans:
         if span is None or not span.is_recording():
             continue
-        span.set_attribute("launchdarkly.run.cancelled", True)
+        _mark_cancelled(span)
         span.end()
+
+
+#: The SDK-owned ``variables`` key holding a call's spent-usage sink. ``execute_and_track`` and
+#: ``execute_and_stream`` set it; a caller-supplied value never reaches a handler.
+_SPENT_USAGE_KEY = "__ld_spent_usage"
+
+
+def _report_spent_usage(
+    variables: Mapping[str, Any] | None, usage: Mapping[str, Any] | SpanUsage | None
+) -> None:
+    """Tells ``config()`` the tokens a run had spent when it failed or was cancelled.
+
+    A handler calls this on every path that ends its run without returning: an exception, a
+    ``CancelledError``, or a stream its caller stopped reading. *usage* is the run total so far,
+    either the same raw usage bag the handler would have returned on success (parsed with
+    :func:`parse_usage`, so the cache rule is the same) or a :class:`SpanUsage` whose ``input``
+    already includes the cache. Each call replaces the last, so call it with the total, not a
+    delta. ``config()`` then tracks those tokens once, alongside ``$ld:ai:generation:error``.
+
+    Call it only when a turn reported usage (``RunUsage.reported``): a failure before any usage
+    sends no token events. A ``None`` *usage*, or *variables* that did not come from
+    ``config()``, is a no-op.
+    """
+    if usage is None or not variables:
+        return
+    sink = variables.get(_SPENT_USAGE_KEY)
+    if not isinstance(sink, dict):
+        return
+    if isinstance(usage, SpanUsage):
+        sink["usage"] = {
+            "input": number_or_zero(usage.input),
+            "output": number_or_zero(usage.output),
+            "total": number_or_zero(usage.input) + number_or_zero(usage.output),
+        }
+    else:
+        sink["usage"] = parse_usage(dict(usage))
+
+
+def _spent_usage(sink: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The parsed usage a handler reported through :func:`_report_spent_usage`, if any."""
+    if not sink:
+        return None
+    usage = sink.get("usage")
+    return usage if isinstance(usage, dict) else None
 
 
 def parse_template(template: str, variables: dict[str, Any]) -> str:
@@ -986,7 +1090,7 @@ def _without_span_attributes(variables: dict[str, Any] | None) -> dict[str, Any]
     return {
         k: v
         for k, v in (variables or {}).items()
-        if k not in (_SPAN_ATTRIBUTES_KEY, _NO_FEATURE_FLAG_EVENT_KEY)
+        if k not in (_SPAN_ATTRIBUTES_KEY, _NO_FEATURE_FLAG_EVENT_KEY, _SPENT_USAGE_KEY)
     }
 
 
@@ -1141,3 +1245,20 @@ def is_function_tool(handler: Any, name: str) -> TypeGuard[Callable[..., Any]]:
             )
         return False
     return callable(handler)
+
+
+def _resolve_output_format_response(
+    raw_response: Any, output_format: dict[str, Any] | None
+) -> Any:
+    """
+    Attempts to parse JSON from *raw_response* when ``output_format`` is set.
+    Returns the parsed dict when successful, or the raw string when the model
+    did not produce valid JSON (best-effort — agents and streaming responses
+    cannot guarantee structured output).
+    """
+    if not output_format:
+        return raw_response if raw_response is not None else ""
+    if not isinstance(raw_response, str):
+        return raw_response
+    parsed = parse_json_with_possible_fences(raw_response)
+    return parsed if parsed is not None else raw_response

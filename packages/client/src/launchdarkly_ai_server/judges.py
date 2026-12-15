@@ -256,6 +256,9 @@ async def _run_judges(
                         evaluated_value=variation.get("value"),
                         extra_track_data=judge_extra_track_data,
                         event_key=to_event_key,
+                        # Judges keep their own failure tracking: only an Exception, no
+                        # spent tokens.
+                        cancel_and_spent=False,
                     )
 
                     usage = to_usage_dict(result["usage"])
@@ -473,7 +476,7 @@ async def run_judge(
     be parsed as ``{"score": ..., "reasoning": ...}``.
     """
     report_usage("client.runJudge")
-    from .tracking import execute_and_track
+    from .tracking import _execute_and_track
 
     exact = select_mode_handler(handlers, task.judge_provider, task.judge_mode)
     agent_fallback = (
@@ -511,7 +514,8 @@ async def run_judge(
 
     with _judge_target(task.parent_track_data):
         async with with_judge_evaluation(task.config_key) as record_evaluation:
-            result = await execute_and_track(
+            # Judges keep their own failure tracking: only an Exception, no spent tokens.
+            result = await _execute_and_track(
                 config_key=task.config_key,
                 config=effective_config,
                 meta=task.judge_meta,
@@ -526,6 +530,7 @@ async def run_judge(
                     **({"input": task.user_input} if task.user_input else {}),
                 },
                 evaluated_value=task.judge_value,
+                cancel_and_spent=False,
             )
 
             usage = to_usage_dict(result["usage"])
