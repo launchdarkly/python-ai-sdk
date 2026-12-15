@@ -578,20 +578,35 @@ class TestEndOfRunFallback:
     def _assert_one_error(
         self, client: MagicMock, exporter: InMemorySpanExporter
     ) -> None:
+        """One failure with the run's completed turns, read from the transcript."""
         names = _names(client)
         assert names.count("$ld:ai:generation:error") == 1
+        assert names.count("$ld:ai:duration:total") == 1
         assert "$ld:ai:generation:success" not in names
+        tokens = {n: v for n, _, v in _events(client) if n.startswith("$ld:ai:tokens:")}
+        assert tokens == {
+            "$ld:ai:tokens:total": 115,
+            "$ld:ai:tokens:input": 110,
+            "$ld:ai:tokens:output": 5,
+        }
+        assert names.count("$ld:ai:tokens:input") == 1
         spans = exporter.get_finished_spans()
         (root,) = _by_name(spans, "invoke_agent")
         assert root.attributes["error.type"] == "run_unfinished"
+        assert root.attributes["gen_ai.usage.input_tokens"] == 110
+        assert root.attributes["gen_ai.usage.output_tokens"] == 5
+        assert len(_by_name(spans, "chat ")) == 1
         (tool,) = _by_name(spans, "execute_tool")
-        assert tool.attributes["error.type"] == "run_unfinished"
+        assert tool.attributes["error.type"] == "tool_error"
+        assert tool.status.status_code.name == "ERROR"
 
     async def _started(self, tmp_path: Path, **kwargs: Any) -> tuple[MagicMock, Any]:
         client = _client(_variation())
         options = await _resolve(**kwargs)
         session = Session(options, tmp_path)
         await session.prompt("hi")
+        # One completed response, whose tool call never returns.
+        session.write(_assistant("msg_1", _tool_use("t", "Read", {})))
         await session._ours("PreToolUse")(
             session._input(
                 "PreToolUse", tool_name="Read", tool_use_id="t", tool_input={}
@@ -624,6 +639,22 @@ class TestEndOfRunFallback:
         client, _ = await self._started(tmp_path)
         await shutdown()
         self._assert_one_error(client, exporter)
+        # The events were sent before the client was flushed and closed.
+        calls = [c[0] for c in client.mock_calls]
+        assert calls.index("flush") > max(
+            i for i, name in enumerate(calls) if name == "track"
+        )
+
+    async def test_process_exit(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        client, _ = await self._started(tmp_path)
+        core._at_exit()
+        self._assert_one_error(client, exporter)
+        calls = [c[0] for c in client.mock_calls]
+        assert calls.index("flush") > max(
+            i for i, name in enumerate(calls) if name == "track"
+        )
 
 
 class TestContentCapture:

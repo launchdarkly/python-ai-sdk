@@ -394,12 +394,22 @@ class _ResolvedClaudeHooks:
             )
             state.key = key
             self._runs[key] = state
+            path = input_data.get("transcript_path")
+            # A fallback end (timeout, release, shutdown, exit) first reads the turns
+            # the run completed, so its usage and chat spans are reported.
+            run.before_end = lambda: self._read_completed(state, path)
             run.set_input(prompt)
         except Exception:
             logger.warning(
                 "Code-defined tracking failed in UserPromptSubmit", exc_info=True
             )
         return {}
+
+    def _read_completed(self, state: _RunState, path: Any) -> None:
+        """Reads the run's completed turns from the transcript once, for a fallback
+        end. A plain file read: it never waits for Claude Code."""
+        consumed = self._consumed.setdefault(state.session_id, set())
+        self._emit_turns(state, _read_entries(path, state.offset), consumed)
 
     def _end_superseded(self, session_id: str, path: Any) -> None:
         """A new prompt on a session whose earlier run never ended: Claude Code moved
@@ -411,6 +421,7 @@ class _ResolvedClaudeHooks:
             del self._runs[key]
             if state.run.ended:
                 continue
+            state.run.before_end = None
             entries = _read_entries(path, state.offset)
             try:
                 self._emit_turns(
@@ -549,6 +560,7 @@ class _ResolvedClaudeHooks:
             if state.run.ended or self._runs.get(state.key) is not state:
                 return
             del self._runs[state.key]
+            state.run.before_end = None
             consumed = self._consumed.setdefault(state.session_id, set())
             self._emit_turns(state, entries, consumed)
             state.run.fail(
@@ -570,6 +582,7 @@ class _ResolvedClaudeHooks:
             if state is None or state.run.ended:
                 return {}
             run = state.run
+            run.before_end = None
             try:
                 consumed = self._consumed.setdefault(state.session_id, set())
                 entries = _read_entries(input_data.get("transcript_path"), state.offset)

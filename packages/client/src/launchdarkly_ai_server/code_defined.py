@@ -810,6 +810,10 @@ class _Run:
         #: decides on, a cancelled tool call). The fallback reports it instead of
         #: ``run_unfinished``; a later signal from the run clears it.
         self.pending_error: BaseException | None = None
+        #: Run once by the fallback before it ends the run: a package reads the
+        #: turns the run completed here, so their usage and spans are reported. It
+        #: must return promptly (the Claude form reads its transcript file once).
+        self.before_end: Callable[[], None] | None = None
         self._children: dict[str, Any] = {}
         self._tool_slots: dict[str, int] = {}
         self._invocations: list[ToolInvocation] = []
@@ -1063,29 +1067,52 @@ class _Run:
 
     def unfinished(self) -> None:
         """The end-of-run fallback: a run that started and never reported
-        success did not succeed. Ends the root and every open child with ERROR and
-        ``error.type`` ``run_unfinished``, and tracks the error with the duration up
-        to the last framework signal. A noted :attr:`pending_error` is reported instead,
-        with its own ``error.type``."""
-        if self.pending_error is not None and not self.ended:
+        success did not succeed. First runs :attr:`before_end`, through which a
+        package reads the turns the run completed (Claude reads its transcript), so the
+        root carries the run's usage. Then ends the root and every open child with
+        ERROR and ``error.type`` ``run_unfinished`` (``tool_error`` on an open
+        ``execute_tool`` span, §1.5), and tracks the error, the duration up to the last
+        framework signal and the tokens spent, once. A noted :attr:`pending_error` is
+        reported instead, with its own ``error.type``."""
+        if self.ended:
+            return
+        self._run_before_end()
+        if self.pending_error is not None:
             self.fail(self.pending_error)
             return
         try:
             if not self._finish():
                 return
             elapsed_ms = int((self._last_signal - self._started) * 1000)
-            for span in [*self._children.values(), self.root]:
-                if span is None:
-                    continue
-                span.set_attribute("error.type", RUN_UNFINISHED)
-                span.set_status(StatusCode.ERROR, RUN_UNFINISHED)
-                span.end()
+            for key, span in list(self._children.items()):
+                _mark_error(
+                    span,
+                    None,
+                    error_type=TOOL_ERROR
+                    if key.startswith("tool:")
+                    else RUN_UNFINISHED,
+                    message=RUN_UNFINISHED,
+                )
             self._children.clear()
+            if self.root is not None:
+                self._write_root_usage()
+                _mark_error(
+                    self.root, None, error_type=RUN_UNFINISHED, message=RUN_UNFINISHED
+                )
             self._track("$ld:ai:duration:total", elapsed_ms)
             self._track("$ld:ai:generation:error", 1)
             self._track_tokens()
         except Exception:
             logger.warning("Could not end a code-defined run", exc_info=True)
+
+    def _run_before_end(self) -> None:
+        hook, self.before_end = self.before_end, None
+        if hook is None:
+            return
+        try:
+            hook()
+        except Exception:
+            logger.warning("Could not read a run's completed turns", exc_info=True)
 
     # ── after success ──
 
