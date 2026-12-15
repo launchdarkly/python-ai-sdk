@@ -370,6 +370,9 @@ class TestRows:
         # allowed_tools only pre-approves: the unselected code tools are disallowed,
         # which takes them out of the model's tools.
         assert result.disallowed_tools == ["mcp__tools__lookup", "Read"]
+        # The code left ``tools`` unset, so Claude Code would offer its default
+        # built-ins: the built-ins offered become the selected ones, none here.
+        assert result.tools == []
         assert _snapshot(options) == before
 
     async def test_tool_selection_filters_a_code_tools_list_and_keeps_its_denials(
@@ -1119,3 +1122,5 @@ async def test_live_cli_drops_the_tools_a_variation_does_not_select(
     tools = await offered(served)
     assert "Read" in tools
     assert "Bash" not in tools
+    # With ``tools`` unset the selection also limits the default built-ins.
+    assert "Grep" not in tools

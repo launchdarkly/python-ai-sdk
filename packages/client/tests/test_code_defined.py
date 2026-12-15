@@ -580,6 +580,13 @@ class TestJudgesAndShadows:
             {"role": "system", "content": CODE_PROMPT},
             {"role": "user", "content": "earlier question"},
             {"role": "assistant", "content": "earlier answer"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "a block "},
+                    {"type": "text", "text": "turn"},
+                ],
+            },
         ]
         result = await _resolve(
             prompt,
@@ -594,6 +601,7 @@ class TestJudgesAndShadows:
         assert task.history == [
             {"role": "user", "content": "earlier question"},
             {"role": "assistant", "content": "earlier answer"},
+            {"role": "user", "content": "a block turn"},
         ]
 
     async def test_a_failed_call_runs_no_judge_or_shadow(self) -> None:

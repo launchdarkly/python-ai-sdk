@@ -290,6 +290,16 @@ def _variation_changes(
         ]
         if isinstance(options.tools, list):
             changes["tools"] = [name for name in code_tools if selected(name)]
+        else:
+            # No list (unset, or a preset): Claude Code would offer its default
+            # built-in tools, which the selection could not otherwise remove. The
+            # built-ins offered become the selected ones; MCP tools come from the
+            # code's MCP servers, which are kept.
+            changes["tools"] = [
+                name
+                for name in changes["allowed_tools"]
+                if not name.startswith("mcp__")
+            ]
     return changes
 
 

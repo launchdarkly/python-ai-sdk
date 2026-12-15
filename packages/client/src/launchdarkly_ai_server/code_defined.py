@@ -1330,16 +1330,19 @@ class ResolvedPrompt:
 
 def _prompt_history(prompt: Any) -> list[dict[str, Any]]:
     """The resolved prompt's non-system messages, the run's history that shadows
-    replay before *input* (as the TypeScript prompt form does). A string prompt has
-    none."""
+    replay before *input* (as the TypeScript prompt form does), each turn's content
+    as text (a block list's text blocks, joined). A string prompt has none."""
     if not isinstance(prompt, list):
         return []
     history = []
     for message in prompt:
         role = _get(message, "role")
+        if role not in ("user", "assistant"):
+            continue
         content = _get(message, "content")
-        if role in ("user", "assistant") and isinstance(content, str):
-            history.append({"role": role, "content": content})
+        # A block list is a valid prompt message: its text is the turn's content.
+        text = content if isinstance(content, str) else _text_blocks(content)
+        history.append({"role": role, "content": text})
     return history
 
 
