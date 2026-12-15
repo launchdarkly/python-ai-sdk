@@ -55,13 +55,11 @@ Never raises. Returns `{"enabled": bool, "config": dict | None, "meta": dict | N
 ## Agent Skills
 
 Agent Skills (`get_skill`, `write_skills`, `watch_skills` and the rest) are re-exported from this
-package's root. They need `launchdarkly-ai-server` 1.0.0 or later, the first release with Agent
-Skills in core. This package does not pin `launchdarkly-ai-server`, so upgrading it alone can leave
-an older one installed, and `from launchdarkly_ai_python import get_skill` then raises
-`ImportError`. Upgrade both:
+package's root. They come from `launchdarkly-ai-server`, which this package requires at 1.3.0 or
+later, so upgrading this package brings a new enough server along:
 
 ```bash
-pip install --upgrade launchdarkly-ai-python "launchdarkly-ai-server>=1.0.0"
+pip install --upgrade launchdarkly-ai-python
 ```
 
 ## Experimental features
@@ -69,8 +67,8 @@ pip install --upgrade launchdarkly-ai-python "launchdarkly-ai-server>=1.0.0"
 Experimental features are not re-exported from this package. They live in
 `launchdarkly-ai-server`, the package this one depends on, and need a `launchdarkly-ai-server`
 release that includes them. Import them from `launchdarkly_ai_server.experimental`; if that
-import fails, upgrade `launchdarkly-ai-server` itself, since upgrading this package alone can
-leave an older `launchdarkly-ai-server` in place.
+import fails, upgrade `launchdarkly-ai-server` itself: this package only requires 1.3.0 or
+later, and an experimental feature can need a newer release.
 
 Shadow requests is core, so this package re-exports `run_shadow`, `ShadowTask` and
 `ShadowResult`, and `config()` runs shadows itself. These re-exports need
