@@ -272,11 +272,24 @@ def _variation_changes(
     config_tools = config.get("tools")
     if isinstance(config_tools, Mapping):
         keys = set(config_tools)
-        changes["allowed_tools"] = [
-            name
-            for name in options.allowed_tools or []
-            if name in keys or _bare_tool_name(name) in keys
+
+        def selected(name: str) -> bool:
+            return name in keys or _bare_tool_name(name) in keys
+
+        allowed = list(options.allowed_tools or [])
+        code_tools = list(options.tools) if isinstance(options.tools, list) else []
+        changes["allowed_tools"] = [name for name in allowed if selected(name)]
+        # ``allowed_tools`` only pre-approves a tool; it stays offered to the model.
+        # So every code tool the variation does not select is also disallowed,
+        # which takes it out of the model's tools, and a code ``tools`` list (the
+        # built-in tools offered) is filtered the same way.
+        unselected = [name for name in [*allowed, *code_tools] if not selected(name)]
+        disallowed = list(options.disallowed_tools or [])
+        changes["disallowed_tools"] = disallowed + [
+            name for name in dict.fromkeys(unselected) if name not in disallowed
         ]
+        if isinstance(options.tools, list):
+            changes["tools"] = [name for name in code_tools if selected(name)]
     return changes
 
 

@@ -367,7 +367,38 @@ class TestRows:
         assert result.env == {"KEEP": "1", "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "200"}
         assert result.thinking is options.thinking
         assert result.allowed_tools == ["mcp__tools__add"]
+        # allowed_tools only pre-approves: the unselected code tools are disallowed,
+        # which takes them out of the model's tools.
+        assert result.disallowed_tools == ["mcp__tools__lookup", "Read"]
         assert _snapshot(options) == before
+
+    async def test_tool_selection_filters_a_code_tools_list_and_keeps_its_denials(
+        self,
+    ) -> None:
+        _client(
+            _variation(
+                "b",
+                tools={"Read": {"name": "Read", "type": "function", "parameters": {}}},
+            )
+        )
+        options = _code_options(
+            allowed_tools=["Read", "Bash"],
+            tools=["Read", "Bash", "Grep"],
+            disallowed_tools=["WebFetch"],
+        )
+        result = await _resolve(options)
+        assert result.allowed_tools == ["Read"]
+        assert result.tools == ["Read"]
+        assert result.disallowed_tools == ["WebFetch", "Bash", "Grep"]
+        assert options.tools == ["Read", "Bash", "Grep"]
+
+    async def test_no_tools_field_leaves_the_codes_tools(self) -> None:
+        _client(_variation("b"))
+        options = _code_options(tools=["Read", "Bash"])
+        result = await _resolve(options)
+        assert result.allowed_tools == options.allowed_tools
+        assert result.tools == ["Read", "Bash"]
+        assert result.disallowed_tools == []
 
     async def test_a_preset_prompt_keeps_the_preset_and_appends_the_text(self) -> None:
         _client(_variation("b", instructions="Extra."))
@@ -1043,3 +1074,48 @@ class TestInterrupt:
         await session.prompt("second", prompt_id="p2")
         assert _names(client).count("$ld:ai:generation:error") == 1
         assert _root_of(exporter).attributes["error.type"] == "run_unfinished"
+
+
+@pytest.mark.skipif(
+    not os.environ.get("LD_LIVE_CLAUDE_STOP_FAILURE"),
+    reason="live check against the bundled Claude Code; set LD_LIVE_CLAUDE_STOP_FAILURE=1",
+)
+async def test_live_cli_drops_the_tools_a_variation_does_not_select(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reads the tools Claude Code offers the model from its init message, which it
+    sends before any API call, so an invalid API key is enough. ``allowed_tools``
+    alone leaves ``Bash`` offered; the served copy disallows it."""
+    from claude_agent_sdk import SystemMessage, query
+
+    async def offered(options: ClaudeAgentOptions) -> list[str]:
+        tools: list[str] = []
+        try:
+            async for message in query(prompt="hi", options=options):
+                if isinstance(message, SystemMessage) and message.subtype == "init":
+                    tools = list(message.data.get("tools") or [])
+        except Exception:
+            pass
+        return tools
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-invalid-for-a-test")
+    _client(
+        _variation(
+            "b", tools={"Read": {"name": "Read", "type": "function", "parameters": {}}}
+        )
+    )
+    code = ClaudeAgentOptions(
+        cwd=str(tmp_path),
+        max_turns=1,
+        setting_sources=[],
+        allowed_tools=["Read", "Bash"],
+    )
+    assert "Bash" in await offered(
+        ClaudeAgentOptions(
+            cwd=str(tmp_path), max_turns=1, setting_sources=[], allowed_tools=["Read"]
+        )
+    )
+    served = await _resolve(code)
+    tools = await offered(served)
+    assert "Read" in tools
+    assert "Bash" not in tools

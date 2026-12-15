@@ -40,8 +40,7 @@ from launchdarkly_ai_server.code_defined import (
     _resolve,
     _Run,
     _sdk_failed,
-    _served_instructions,
-    _served_messages,
+    _served_prompt,
     _Tracker,
     _tracker_for,
 )
@@ -154,11 +153,7 @@ async def resolve_langchain_prompt(
             served_prompt: str | list[dict[str, Any]] = prompt
             served_model = model
         else:
-            served_prompt = (
-                _served_instructions(resolution) or ""
-                if isinstance(prompt, str)
-                else _served_messages(resolution)
-            )
+            served_prompt = _served_prompt(resolution, prompt)
             served_model = _variation_model(resolution, model)
             if (resolution.config or {}).get("tools"):
                 _log_once(

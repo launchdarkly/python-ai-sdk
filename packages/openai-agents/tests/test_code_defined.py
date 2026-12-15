@@ -1330,6 +1330,42 @@ class TestGraph:
         assert agent.model == "gpt-served"
         assert agent.tools is code.tools
 
+    async def test_code_agents_with_one_name_are_tracked_as_their_own_nodes(
+        self,
+    ) -> None:
+        """Two nodes built from code agents that share a ``name``: each entry is
+        tracked under its own node, because nodes are keyed by the agent, not by
+        its name."""
+        client = _client(_variation())
+        provider = ScriptedProvider()
+
+        def script(model: str, input: Any) -> list[Any]:
+            if model == "fake-root":
+                return [_call("transfer_to_dup", call_id="h1")]
+            return [_message("leaf answer")]
+
+        provider.script = script  # type: ignore[method-assign]
+        root = Agent(
+            name="dup", instructions="R", model=provider.get_model("fake-root")
+        )
+        leaf = Agent(
+            name="dup", instructions="L", model=provider.get_model("fake-leaf")
+        )
+        await to_openai_agents(
+            _ready(_graph("code")),
+            {
+                "context": CONTEXT,
+                "agents": {"root": root, "leaf": leaf},
+                "linked_variations": {"root": "code", "leaf": "v"},
+            },
+        ).invoke("hi")
+        generations = [
+            d["configKey"]
+            for n, d, _ in _events(client)
+            if n == "$ld:ai:generation:success"
+        ]
+        assert generations == ["root", "leaf"]
+
     def test_code_agent_needs_a_linked_variation(self) -> None:
         pending = _ready(None)
         with pytest.raises(ValueError, match="linked_variations"):
@@ -2216,3 +2252,118 @@ class TestRunnerEnd:
         names = _names(client)
         assert names.count("$ld:ai:generation:success") == 1
         assert "$ld:ai:generation:error" not in names
+
+
+class TestReviewFindings:
+    async def test_a_run_inside_an_earlier_agents_error_handler_succeeds(self) -> None:
+        """An earlier Agents error the app is still handling passed through the
+        ``agents`` package too; it is not this run's error."""
+        from agents.exceptions import MaxTurnsExceeded
+
+        client = _client(_variation())
+        agent = await _resolve()
+        try:
+            await Runner.run(
+                agent,
+                "use the tool",
+                run_config=_run_config(ScriptedProvider()),
+                max_turns=1,
+            )
+        except MaxTurnsExceeded:
+            result = await Runner.run(
+                agent, "hi", run_config=_run_config(ScriptedProvider())
+            )
+        assert result.final_output == "the answer"
+        names = _names(client)
+        assert names.count("$ld:ai:generation:error") == 1
+        assert names.count("$ld:ai:generation:success") == 1
+
+    async def test_a_caller_cancelling_an_output_guardrail_is_cancelled(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        from agents import GuardrailFunctionOutput, output_guardrail
+
+        started = asyncio.Event()
+
+        @output_guardrail
+        async def slow(ctx: Any, agent: Any, output: Any) -> Any:
+            started.set()
+            await asyncio.sleep(10)
+            return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+        client = _client(_variation())
+        agent = await _resolve(_code_agent(output_guardrails=[slow]))
+        task = asyncio.create_task(
+            Runner.run(agent, "hi", run_config=_run_config(ScriptedProvider()))
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        root = _assert_failed(client, exporter, "cancelled")
+        assert root.attributes["launchdarkly.run.cancelled"] is True
+
+    async def test_a_guardrail_cancelled_by_another_tripwire_is_a_tripwire(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        from agents import GuardrailFunctionOutput, output_guardrail
+        from agents.exceptions import OutputGuardrailTripwireTriggered
+
+        @output_guardrail
+        async def slow(ctx: Any, agent: Any, output: Any) -> Any:
+            await asyncio.sleep(10)
+            return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+        @output_guardrail
+        def trips(ctx: Any, agent: Any, output: Any) -> Any:
+            return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+        client = _client(_variation())
+        agent = await _resolve(_code_agent(output_guardrails=[slow]))
+        provider = ScriptedProvider()
+        _CURRENT[0] = provider
+        with pytest.raises(OutputGuardrailTripwireTriggered):
+            await Runner.run(
+                agent,
+                "hi",
+                run_config=RunConfig(
+                    model_provider=provider,
+                    tracing_disabled=True,
+                    output_guardrails=[trips],
+                ),
+            )
+        _assert_failed(client, exporter, "OutputGuardrailTripwireTriggered")
+
+    async def test_without_the_runner_span_a_handoff_does_not_release_judges(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With no ``Runner.run`` span to wait for, a handoff away is not the run's
+        end: the judges wait for the run's release (or its timeout), not for the
+        agent span's finish."""
+        from launchdarkly_ai_openai_agents import runner_spans
+
+        monkeypatch.setattr(runner_spans, "_task_span_above", lambda span: None)
+        _client(_judged_variation(), variations={"judge": JUDGE})
+        calls: list[float] = []
+        provider = ScriptedProvider()
+        other = Agent(name="b", instructions="B", model="fake-slow")
+        agent = await _resolve(
+            _code_agent(handoffs=[other]), handlers=[_judge_handler(calls)]
+        )
+        original = provider.script
+
+        def script(model: str, input: Any) -> list[Any]:
+            if model == "fake-code":
+                return [_message("handing off"), _call("transfer_to_b", call_id="h1")]
+            return original(model, input)
+
+        provider.script = script  # type: ignore[method-assign]
+        provider.delay = 0.05
+        result = await Runner.run(agent, "hi", run_config=_run_config(provider))
+        for _ in range(5):
+            await asyncio.sleep(0.01)
+        assert calls == []
+        del result
+        await _release()
+        await _settle()
+        assert len(calls) == 1

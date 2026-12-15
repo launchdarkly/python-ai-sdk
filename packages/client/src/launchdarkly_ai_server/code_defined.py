@@ -642,6 +642,19 @@ def _served_messages(
     return result
 
 
+def _served_prompt(
+    resolution: _Resolution, code_prompt: str | list[dict[str, Any]]
+) -> str | list[dict[str, Any]]:
+    """The served variation's prompt in the shape of *code_prompt*, or *code_prompt*
+    itself when the variation defines none: a copy replaces only what the variation
+    defines (§10.5), as the object forms keep the code's instructions."""
+    if isinstance(code_prompt, str):
+        served = _served_instructions(resolution)
+        return code_prompt if served is None else served
+    messages = _served_messages(resolution)
+    return messages if messages else code_prompt
+
+
 def _served_model(resolution: _Resolution) -> str | None:
     model = (resolution.config or {}).get("model") or {}
     name = model.get("name") if isinstance(model, dict) else None
@@ -1292,7 +1305,11 @@ class ResolvedPrompt:
         run = tracker.start_run() if tracker is not None else None
         chat = _start_chat_span(run, self) if run is not None else None
         if run is not None:
-            run.set_input(input, system_prompt=_system_text(self.prompt))
+            run.set_input(
+                input,
+                _prompt_history(self.prompt),
+                system_prompt=_system_text(self.prompt),
+            )
         try:
             response = call()
             if inspect.isawaitable(response):
@@ -1309,6 +1326,21 @@ class ResolvedPrompt:
         if run is not None:
             _finish_prompt_run(run, chat, self, response)
         return response
+
+
+def _prompt_history(prompt: Any) -> list[dict[str, Any]]:
+    """The resolved prompt's non-system messages, the run's history that shadows
+    replay before *input* (as the TypeScript prompt form does). A string prompt has
+    none."""
+    if not isinstance(prompt, list):
+        return []
+    history = []
+    for message in prompt:
+        role = _get(message, "role")
+        content = _get(message, "content")
+        if role in ("user", "assistant") and isinstance(content, str):
+            history.append({"role": role, "content": content})
+    return history
 
 
 def _system_text(prompt: Any) -> str | None:
@@ -1375,8 +1407,10 @@ def _finish_prompt_run(
             chat.end()
         run.succeed(text, judge_output=text is not None)
     except Exception:
+        # The provider call succeeded; only reading it failed. The run is still a
+        # success, with what was recorded, and its judges are skipped.
         logger.warning("Could not track the provider call", exc_info=True)
-        run.unfinished()
+        run.succeed(None, judge_output=False)
 
 
 def _response_usage(response: Any) -> SpanUsage | None:
@@ -1584,13 +1618,8 @@ async def resolve_prompt(
                 variation_key=resolution.variation_key,
             )
         else:
-            served: str | list[dict[str, Any]] = (
-                _served_instructions(resolution) or ""
-                if isinstance(prompt, str)
-                else _served_messages(resolution)
-            )
             result = ResolvedPrompt(
-                prompt=served,
+                prompt=_served_prompt(resolution, prompt),
                 model=_served_model(resolution) or model,
                 provider=_served_provider(resolution) or provider,
                 parameters={

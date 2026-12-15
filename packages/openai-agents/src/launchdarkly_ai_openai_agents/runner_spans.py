@@ -98,7 +98,9 @@ def _wrap_finish(cls: Any) -> None:
         del _watched[id(self)]
         try:
             entry[1]._agent_span_finished(entry[2], _runs_error(error))
-            if entry[2].task_span is None:
+            if entry[2].task_span is None and not entry[2].handed_off:
+                # No ``Runner.run`` span: the agent span's finish is the run's end,
+                # unless the copy handed off and the Runner went on.
                 entry[2].run.release_after_success()
         except Exception:
             logger.warning("Code-defined tracking failed at a run's end", exc_info=True)
@@ -108,14 +110,22 @@ def _wrap_finish(cls: Any) -> None:
 
 
 def _runs_error(error: BaseException | None) -> BaseException | None:
-    """*error*, when the Runner raised it: one the app is handling around its own
-    ``Runner.run`` call is not the run's. The run's error passed through the Agents
-    SDK's frames on its way here."""
+    """*error*, when this run raised it. An error raised during the run propagates
+    through the Runner frames now executing (those on the stack below this
+    ``finish``), so its traceback holds one of them. One the app is handling around
+    its own ``Runner.run`` call, even an earlier Agents error, was raised before
+    those frames existed, so it holds none of them, and it is not the run's."""
     if error is None:
         return None
+    running: set[int] = set()
+    frame = sys._getframe(1)
+    while frame is not None:
+        if frame.f_code.co_filename.startswith(_AGENTS_DIR):
+            running.add(id(frame))
+        frame = frame.f_back  # type: ignore[assignment]
     tb = error.__traceback__
     while tb is not None:
-        if tb.tb_frame.f_code.co_filename.startswith(_AGENTS_DIR):
+        if id(tb.tb_frame) in running:
             return error
         tb = tb.tb_next
     return None

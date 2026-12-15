@@ -360,12 +360,12 @@ def _observe_guardrail(
                 result = function(context, agent, value)
                 if inspect.isawaitable(result):
                     result = await result
-            except asyncio.CancelledError:
-                # The Runner cancels the other guardrails when one trips, so a
-                # cancelled guardrail means a tripwire, perhaps a RunConfig one.
-                hooks._guardrail_failed(
-                    context, None, _TRIPWIRE[output], name, output=output, start=False
-                )
+            except asyncio.CancelledError as error:
+                # Either another guardrail tripped (the Runner cancels the rest) or
+                # the caller cancelled the run. Only noted: the run's end tells them
+                # apart, with the error the Runner raises (``runner_spans``), and a
+                # fallback end reports it as ``cancelled``.
+                hooks._note_pending(context, error)
                 raise
             except Exception as error:
                 hooks._guardrail_failed(context, error, None, name, output=output)
@@ -413,6 +413,7 @@ class _RunState:
         #: (``runner_spans``), and what the Runner set on it.
         self.agent_span: Any = None
         self.task_span: Any = None
+        self.handed_off = False
         self.span_error_type: str | None = None
         self.span_error_message: str | None = None
         #: ``on_end`` fired; the run succeeds when the agent span finishes cleanly.
@@ -465,6 +466,9 @@ class _ResolvedAgentHooks(_AgentHooksBase):
         self._runs: dict[int, _RunState] = {}
         self._copy: weakref.ReferenceType[Any] | None = None
         self._output_guardrails = 0
+        #: Runs that handed off with no ``Runner.run`` span to wait for, by key id:
+        #: their judges wait for the run's release or its timeout.
+        self._held: dict[int, _Run] = {}
 
     def bind(self, copy: Any) -> None:
         self._copy = weakref.ref(copy)
@@ -529,6 +533,9 @@ class _ResolvedAgentHooks(_AgentHooksBase):
 
     def _released(self, key_id: int) -> None:
         """The run's context was released with the run still open."""
+        held = self._held.pop(key_id, None)
+        if held is not None:
+            held.release_after_success()
         try:
             state = self._runs.get(key_id)
             if state is None or state.run.ended:
@@ -692,6 +699,7 @@ class _ResolvedAgentHooks(_AgentHooksBase):
             )
 
     def _note_pending(self, ctx: Any, error: BaseException) -> None:
+        """Notes an error the run may have ended with, for its end to report."""
         try:
             state = self._state(ctx, start=False)
             if state is not None:
@@ -928,6 +936,11 @@ class _ResolvedAgentHooks(_AgentHooksBase):
                 return
             state = self._end(context)
             if state is not None:
+                # The Runner goes on with another agent, so the agent span's finish is
+                # not the run's end.
+                state.handed_off = True
+                if state.task_span is None and state.agent_span is not None:
+                    self._held[state.key_id] = state.run
                 state.run.succeed(
                     state.last_output, judge_output=state.last_output is not None
                 )

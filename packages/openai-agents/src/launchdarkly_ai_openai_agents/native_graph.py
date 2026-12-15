@@ -263,7 +263,19 @@ def to_openai_agents(
                     },
                 )
             path: list[str] = []
+            # Node agents by identity: a code agent keeps its own ``name``, which can
+            # repeat across nodes or match another node's generated name, so a name
+            # alone cannot say which node a hook is about.
+            agent_to_key: dict[int, str] = {}
             agent_name_to_key: dict[str, str] = {}
+
+            def node_of(agent: Any) -> str | None:
+                if agent is None:
+                    return None
+                return agent_to_key.get(id(agent)) or agent_name_to_key.get(
+                    getattr(agent, "name", None) or ""
+                )
+
             agent_ctx: dict[str, Any] = {}
             # Each entry into a node is its own model call, so it is tracked
             # under its own run id. The id is minted when the run enters the
@@ -313,7 +325,7 @@ def to_openai_agents(
                         tool_handlers,
                         child_handoffs,
                     )
-                    agent_name_to_key[agent.name] = node.key
+                    agent_to_key[id(agent)] = node.key
                     agent_ctx[node.key] = agent
                     return
 
@@ -339,6 +351,7 @@ def to_openai_agents(
                     **({"tools": tools} if tools else {}),
                     **({"handoffs": child_handoffs} if child_handoffs else {}),
                 )
+                agent_to_key[id(agent)] = node.key
                 agent_ctx[node.key] = agent
 
             await _visit(root.key)
@@ -374,17 +387,17 @@ def to_openai_agents(
                 async def on_agent_end(
                     self, context: Any, agent: Any, output: Any
                 ) -> None:
-                    node_key = agent_name_to_key.get(agent.name)
+                    node_key = node_of(agent)
                     if node_key:
                         _end_entry(node_key)
 
                 async def on_handoff(
                     self, context: Any, from_agent: Any, to_agent: Any
                 ) -> None:
-                    from_key = agent_name_to_key.get(from_agent.name)
+                    from_key = node_of(from_agent)
                     if from_key:
                         _end_entry(from_key)
-                    to_key = agent_name_to_key.get(to_agent.name)
+                    to_key = node_of(to_agent)
                     if to_key:
                         # A handoff always enters its target anew.
                         node_run_ids[to_key] = str(uuid.uuid4())
@@ -402,7 +415,7 @@ def to_openai_agents(
                 ) -> None:
                     # Each model call's usage, kept per node entry so a run that
                     # fails mid-node can still report what that node spent.
-                    node_key = agent_name_to_key.get(agent.name)
+                    node_key = node_of(agent)
                     usage = getattr(response, "usage", None)
                     if node_key is None or usage is None:
                         return
@@ -414,7 +427,7 @@ def to_openai_agents(
                     )
 
                 async def on_agent_start(self, context: Any, agent: Any) -> None:
-                    node_key = agent_name_to_key.get(agent.name)
+                    node_key = node_of(agent)
                     if not node_key:
                         return
                     # Keeps the id the handoff (or the run's start) minted for

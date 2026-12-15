@@ -571,6 +571,31 @@ class TestJudgesAndShadows:
         await _settle()
         assert len(tasks) == 1
 
+    async def test_a_shadow_gets_the_prompts_turns_as_history(self) -> None:
+        """The prompt form's input is the string given to ``track``, and its history
+        is the resolved prompt's non-system messages."""
+        _client(_shadowed())
+        tasks: list[Any] = []
+        prompt = [
+            {"role": "system", "content": CODE_PROMPT},
+            {"role": "user", "content": "earlier question"},
+            {"role": "assistant", "content": "earlier answer"},
+        ]
+        result = await _resolve(
+            prompt,
+            handlers=[_recording("ShadowProvider", "messages", "s", [])],
+            skip_shadows=True,
+            on_shadow_task=tasks.append,
+        )
+        await result.track(_chat_completion, input="q")
+        await _settle()
+        (task,) = tasks
+        assert task.user_input == "q"
+        assert task.history == [
+            {"role": "user", "content": "earlier question"},
+            {"role": "assistant", "content": "earlier answer"},
+        ]
+
     async def test_a_failed_call_runs_no_judge_or_shadow(self) -> None:
         value = _shadowed()
         value["judgeConfiguration"] = {"judges": [{"key": "judge", "samplingRate": 1}]}
@@ -588,6 +613,44 @@ class TestJudgesAndShadows:
             await (await _resolve(handlers=handlers)).track(call, input="q")
         await _settle()
         assert calls == []
+
+
+class TestReviewFindings:
+    @pytest.mark.parametrize(
+        "code_prompt", [CODE_PROMPT, [{"role": "system", "content": CODE_PROMPT}]]
+    )
+    @pytest.mark.parametrize("instructions", ["", None])
+    async def test_a_variation_without_a_prompt_keeps_the_codes(
+        self, code_prompt: Any, instructions: str | None
+    ) -> None:
+        """A copy replaces only what the variation defines (§10.5): a variation with
+        an empty prompt, or with classifiers and no prompt, keeps the code's."""
+        value = _variation(
+            "b",
+            model="gpt-other",
+            instructions=instructions,
+            classifiers=[{"key": "c", "type": "label"}],
+        )
+        _client(value)
+        result = await _resolve(code_prompt)
+        assert result.source == "variation"
+        assert result.prompt == code_prompt
+        assert result.model == "gpt-other"
+
+    async def test_a_tracking_error_after_a_successful_call_keeps_the_success(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = _client(_variation())
+
+        def broken(response: Any) -> Any:
+            raise RuntimeError("cannot read the response")
+
+        monkeypatch.setattr(core, "_response_text", broken)
+        response = await (await _resolve()).track(_chat_completion)
+        assert response is not None
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert "$ld:ai:generation:error" not in names
 
 
 class TestRunEndGate:
