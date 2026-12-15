@@ -449,8 +449,11 @@ it is fine.
 An abandoned stream is a failure. A caller that stops iterating, closes, or cancels the stream
 cancelled the run, so `config()` tracks `$ld:ai:generation:error` and `$ld:ai:duration:total`
 once, plus the tokens the handler reported through `_report_spent_usage`, and the spans say the
-same thing: ERROR with `error.type` `cancelled`. A stream the caller closes after it received
-`done` succeeded and stays successful.
+same thing: ERROR with `error.type` `cancelled`. The rule covers the handler's run only. Once the
+handler has finished and the caller has read its whole output, `$ld:ai:generation:success` is
+tracked and stands: a stream the caller
+closes after `done`, cancels while its judges run, or closes before `agui.stream()` sends
+`RUN_FINISHED` succeeded, and the judges' own runs are cancelled without token events.
 
 Graph runs follow the same rules. Each node of `graph()`, and of every native graph runner, tracks
 its own failure under its own run id: `$ld:ai:generation:error` once for a node that raised, was

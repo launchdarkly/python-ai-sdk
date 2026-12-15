@@ -18,6 +18,7 @@ from opentelemetry import context as otel_context
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 
 import launchdarkly_ai_server
 import launchdarkly_ai_server.client as client_module
@@ -1412,6 +1413,32 @@ class TestShadowFailureTracking:
         assert result.error == "timeout"
         assert names.count("$ld:ai-shadow:generation:error") == 1
         self._assert_spent(client)
+
+    async def test_a_timed_out_shadow_ends_its_span_cancelled(self) -> None:
+        # The deadline reaches the handler as a CancelledError, so its root span ends
+        # the way any cancelled run's does, while the result names the timeout.
+        async def fn(
+            cfg: Any, user_input: Any, tools: Any, variables: Any, history: Any = None
+        ) -> dict[str, Any]:
+            span = _span_provider.get_tracer("test").start_span("invoke_agent")
+            try:
+                await asyncio.sleep(1)
+                return {"output": "shadow"}
+            finally:
+                launchdarkly_ai_server.end_unfinished_spans(span)
+
+        client = _make_client(_variation_a())
+        task = dataclasses.replace(await _deferred_task(client), timeout_seconds=0.05)
+        _span_exporter.clear()
+        handler = ProviderHandler(fn=fn, provides_for=("ShadowProvider", "messages"))  # type: ignore[arg-type]
+        result = await run_shadow(task, [handler])
+        assert result.error == "timeout"
+        [span] = _span_exporter.get_finished_spans()
+        attributes = span.attributes or {}
+        assert span.status.status_code is StatusCode.ERROR
+        assert attributes.get("error.type") == "cancelled"
+        assert attributes.get("launchdarkly.run.cancelled") is True
+        _span_exporter.clear()
 
     async def test_a_cancelled_shadow_is_a_failure(self) -> None:
         client = _make_client(_variation_a())

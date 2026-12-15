@@ -6,15 +6,25 @@ stops reading, closes or cancels) is a failure: ``$ld:ai:generation:error`` and
 A failed or cancelled call also tracks the tokens its handler had already spent, once,
 when the handler reported any through ``_report_spent_usage``. A failure before any usage
 sends no token events.
+
+The handlers here open their spans the way the provider packages do, so the tests also
+check what each span ends as: a cancelled run ends ERROR with ``error.type`` ``cancelled``
+and ``launchdarkly.run.cancelled``, and a stream the caller stopped reading also gets
+``launchdarkly.stream.abandoned``. Work that runs after the handler finished (the
+judges, AG-UI's closing events) does not turn a finished generation into a failure.
 """
 
 import asyncio
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import aclosing
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 
 import launchdarkly_ai_server.lifecycle as lifecycle_module
 from launchdarkly_ai_server import (
@@ -23,6 +33,8 @@ from launchdarkly_ai_server import (
     _report_spent_usage,
     agui,
     config,
+    end_span_once,
+    end_unfinished_spans,
 )
 from launchdarkly_ai_server.sdk_usage import reset_sdk_usage
 from launchdarkly_ai_server.tracking import _execute_and_track
@@ -38,6 +50,11 @@ VARIATION = {
     "_ldMeta": {"enabled": True, "variationKey": "v1", "version": 1, "mode": "agent"},
 }
 
+_exporter = InMemorySpanExporter()
+_provider = TracerProvider()
+_provider.add_span_processor(SimpleSpanProcessor(_exporter))
+_tracer = _provider.get_tracer("test")
+
 
 @pytest.fixture(autouse=True)
 def client() -> Iterator[MagicMock]:
@@ -50,7 +67,9 @@ def client() -> Iterator[MagicMock]:
     c.close = AsyncMock()
     c.variation = AsyncMock(return_value=VARIATION)
     lifecycle_module._set_client_for_testing(c)
+    _exporter.clear()
     yield c
+    _exporter.clear()
     lifecycle_module._reset_for_testing()
 
 
@@ -89,6 +108,29 @@ def _assert_spent(client: MagicMock, total: int, inp: int, out: int) -> None:
 
 def _assert_no_tokens(client: MagicMock) -> None:
     assert not set(TOKENS) & set(_names(client))
+
+
+def _span() -> ReadableSpan:
+    [span] = _exporter.get_finished_spans()
+    return span
+
+
+def _assert_span_cancelled(*, abandoned: bool) -> None:
+    span = _span()
+    attributes = span.attributes or {}
+    assert span.status.status_code is StatusCode.ERROR
+    assert attributes.get("error.type") == "cancelled"
+    assert attributes.get("launchdarkly.run.cancelled") is True
+    if abandoned:
+        assert attributes.get("launchdarkly.stream.abandoned") is True
+    else:
+        assert "launchdarkly.stream.abandoned" not in attributes
+
+
+def _assert_span_ok() -> None:
+    span = _span()
+    assert span.status.status_code is StatusCode.OK
+    assert "error.type" not in (span.attributes or {})
 
 
 def _handler(fn: Any = None, stream_fn: Any = None) -> ProviderHandler:
@@ -418,6 +460,254 @@ class TestStreamFailed:
         await stream.aclose()
         _assert_one_failure(client)
         _assert_spent(client, total=8, inp=4, out=4)
+
+
+def _span_blocking(
+    *, hang: bool = False, started: asyncio.Event | None = None
+) -> ProviderHandler:
+    """A blocking handler with a root span, ended the way the provider packages end
+    theirs: OK on success, and through ``end_unfinished_spans`` for a cancellation."""
+
+    async def fn(cfg, user_input, tools, variables, history=None) -> dict:
+        span = _tracer.start_span("invoke_agent")
+        try:
+            if started is not None:
+                started.set()
+            if hang:
+                await asyncio.Event().wait()
+            span.set_status(StatusCode.OK)
+            span.end()
+            return {"output": "all", "usage": {"input_tokens": 4, "output_tokens": 4}}
+        finally:
+            _report_spent_usage(variables, {"input_tokens": 4, "output_tokens": 4})
+            end_unfinished_spans(span)
+
+    return _handler(fn)
+
+
+def _span_streaming(
+    *, hang_after_first: bool = False, started: asyncio.Event | None = None
+) -> ProviderHandler:
+    """A streaming handler with a root span, ended the way the provider packages end
+    theirs: OK before ``done``, and from ``finally`` through ``end_span_once`` when
+    the stream is cancelled or abandoned."""
+
+    async def stream_fn(
+        cfg, user_input, tools, variables, history=None
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        span = _tracer.start_span("invoke_agent")
+        ended: set[int] = set()
+        cancelled = False
+        try:
+            yield {"type": "chunk", "text": "Hel"}
+            if started is not None:
+                started.set()
+            if hang_after_first:
+                await asyncio.Event().wait()
+            yield {"type": "chunk", "text": "lo"}
+            span.set_status(StatusCode.OK)
+            end_span_once(span, ended)
+            yield {
+                "type": "done",
+                "output": "Hello",
+                "usage": {"input_tokens": 2, "output_tokens": 1},
+            }
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            end_span_once(span, ended, abandoned=True, cancelled=cancelled)
+
+    return _handler(stream_fn=stream_fn)
+
+
+class TestSpans:
+    async def test_a_cancelled_invoke_ends_its_span_cancelled(
+        self, client: MagicMock
+    ) -> None:
+        started = asyncio.Event()
+        handler = _span_blocking(hang=True, started=started)
+        task = asyncio.create_task(
+            config(key="flag", handler=handler).invoke("q", CONTEXT)
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        _assert_one_failure(client)
+        _assert_span_cancelled(abandoned=False)
+
+    async def test_a_closed_stream_ends_its_span_abandoned(
+        self, client: MagicMock
+    ) -> None:
+        stream = config(key="flag", handler=_span_streaming()).stream("q", CONTEXT)
+        await stream.__anext__()
+        await stream.aclose()
+        _assert_one_failure(client)
+        _assert_span_cancelled(abandoned=True)
+
+    async def test_a_cancelled_stream_ends_its_span_cancelled(
+        self, client: MagicMock
+    ) -> None:
+        started = asyncio.Event()
+        handler = _span_streaming(hang_after_first=True, started=started)
+
+        async def consume() -> None:
+            async for _ in config(key="flag", handler=handler).stream("q", CONTEXT):
+                pass
+
+        task = asyncio.create_task(consume())
+        await started.wait()
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        _assert_one_failure(client)
+        _assert_span_cancelled(abandoned=False)
+
+    async def test_a_consumer_that_raises_in_the_loop_abandons_the_stream(
+        self, client: MagicMock
+    ) -> None:
+        with pytest.raises(ValueError, match="consumer failed"):
+            async with aclosing(
+                config(key="flag", handler=_span_streaming()).stream("q", CONTEXT)
+            ) as stream:
+                async for _ in stream:
+                    raise ValueError("consumer failed")
+        _assert_one_failure(client)
+        _assert_span_cancelled(abandoned=True)
+
+    async def test_the_blocking_fallback_keeps_the_handler_span_ok(
+        self, client: MagicMock
+    ) -> None:
+        # No stream_fn: the handler has finished before the first chunk is yielded, so
+        # closing the stream fails the call but leaves the handler's span as it ended.
+        stream = config(key="flag", handler=_span_blocking()).stream("q", CONTEXT)
+        await stream.__anext__()
+        await stream.aclose()
+        _assert_one_failure(client)
+        _assert_spent(client, total=8, inp=4, out=4)
+        _assert_span_ok()
+
+    async def test_a_closed_agui_stream_ends_its_span_abandoned(
+        self, client: MagicMock
+    ) -> None:
+        stream = agui.stream(
+            config(key="flag", handler=_span_streaming()), "q", CONTEXT
+        )
+        await stream.__anext__()  # RUN_STARTED
+        await stream.__anext__()
+        await stream.aclose()
+        _assert_one_failure(client)
+        _assert_span_cancelled(abandoned=True)
+
+
+class TestCancelledAfterTheHandlerFinished:
+    """The handler's generation completed, so ``$ld:ai:generation:success`` stands:
+    a cancel while the judges run, or a close before AG-UI's closing events, is not
+    a second outcome for the same generation."""
+
+    @staticmethod
+    def _hanging_judges(judging: asyncio.Event) -> Any:
+        async def run_judges(*args: Any, **kwargs: Any) -> dict:
+            judging.set()
+            await asyncio.Event().wait()
+            return {}
+
+        return run_judges
+
+    def _assert_success_kept(self, client: MagicMock) -> None:
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert names.count("$ld:ai:duration:total") == 1
+        assert "$ld:ai:generation:error" not in names
+        _assert_span_ok()
+
+    async def test_a_stream_cancelled_while_its_judges_run_keeps_the_success(
+        self, client: MagicMock
+    ) -> None:
+        judging = asyncio.Event()
+        received: list[dict[str, Any]] = []
+
+        async def consume() -> None:
+            async for event in config(key="flag", handler=_span_streaming()).stream(
+                "q", CONTEXT
+            ):
+                received.append(event)
+
+        with patch(
+            "launchdarkly_ai_server.judges.run_judges", self._hanging_judges(judging)
+        ):
+            task = asyncio.create_task(consume())
+            await asyncio.wait_for(judging.wait(), timeout=2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert all(event["type"] != "done" for event in received)
+        self._assert_success_kept(client)
+
+    async def test_an_agui_stream_cancelled_while_its_judges_run_keeps_the_success(
+        self, client: MagicMock
+    ) -> None:
+        judging = asyncio.Event()
+        received: list[dict[str, Any]] = []
+
+        async def consume() -> None:
+            async for event in agui.stream(
+                config(key="flag", handler=_span_streaming()), "q", CONTEXT
+            ):
+                received.append(event)
+
+        with patch(
+            "launchdarkly_ai_server.judges.run_judges", self._hanging_judges(judging)
+        ):
+            task = asyncio.create_task(consume())
+            await asyncio.wait_for(judging.wait(), timeout=2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert all(event["type"] != "RUN_FINISHED" for event in received)
+        self._assert_success_kept(client)
+
+    async def test_an_agui_stream_closed_before_run_finished_keeps_the_success(
+        self, client: MagicMock
+    ) -> None:
+        # TEXT_MESSAGE_END comes from AG-UI's closing events, after the handler's done.
+        closed_at = None
+        async with aclosing(
+            agui.stream(config(key="flag", handler=_span_streaming()), "q", CONTEXT)
+        ) as stream:
+            async for event in stream:
+                if event["type"] == "TEXT_MESSAGE_END":
+                    closed_at = event["type"]
+                    break
+        assert closed_at == "TEXT_MESSAGE_END"
+        self._assert_success_kept(client)
+
+
+class TestDirectHandlerCalls:
+    """A handler called outside ``config()`` has no tracking around it: cancelling it
+    sends no events, even when it reports what it spent."""
+
+    async def test_a_cancelled_direct_call_never_tracks(
+        self, client: MagicMock
+    ) -> None:
+        started = asyncio.Event()
+        handler = _span_blocking(hang=True, started=started)
+        task = asyncio.create_task(handler(VARIATION, "q", {}, {}, None))  # type: ignore[arg-type]
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        client.track.assert_not_called()
+        _assert_span_cancelled(abandoned=False)
+
+    async def test_a_closed_direct_stream_never_tracks(self, client: MagicMock) -> None:
+        stream = await _span_streaming().stream(VARIATION, "q", {}, {}, None)  # type: ignore[arg-type]
+        await stream.__anext__()
+        await stream.aclose()
+        client.track.assert_not_called()
+        _assert_span_cancelled(abandoned=True)
 
 
 # ─── AG-UI ───────────────────────────────────────────────────────────────────
