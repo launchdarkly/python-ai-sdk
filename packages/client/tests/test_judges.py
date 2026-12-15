@@ -670,7 +670,7 @@ class TestRunJudgeModeAliases:
             }
 
         monkeypatch.setattr(
-            tracking_module, "execute_and_track", fake_execute_and_track
+            tracking_module, "_execute_and_track", fake_execute_and_track
         )
 
         async def completion_fn(
@@ -778,7 +778,7 @@ class TestRunJudgeScoreReporting:
             }
 
         monkeypatch.setattr(
-            tracking_module, "execute_and_track", fake_execute_and_track
+            tracking_module, "_execute_and_track", fake_execute_and_track
         )
 
         async def judge_fn(
@@ -856,7 +856,7 @@ class TestRunJudgeTrackData:
             }
 
         monkeypatch.setattr(
-            tracking_module, "execute_and_track", fake_execute_and_track
+            tracking_module, "_execute_and_track", fake_execute_and_track
         )
 
         async def judge_fn(

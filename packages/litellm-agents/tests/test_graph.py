@@ -627,8 +627,13 @@ class TestNativeGraphAdapter:
                     _definition_awaitable(),
                     opts={"model_factory": lambda *_: object()},
                 ).invoke("hello")
+        from opentelemetry.trace import StatusCode as SpanStatusCode
+
         span.end.assert_called_once_with()
         span.set_attribute.assert_any_call("launchdarkly.run.cancelled", True)
+        span.set_attribute.assert_any_call("error.type", "cancelled")
+        assert span.set_status.call_args.args[0] is SpanStatusCode.ERROR
+        span.record_exception.assert_not_called()
         span.set_attribute.assert_any_call("launchdarkly.config.key", "litellm-graph")
         attrs = [c.args[0] for c in span.set_attribute.call_args_list]
         assert "launchdarkly.run.id" in attrs
@@ -855,10 +860,173 @@ class TestNativeGraphTelemetry:
 
         client = await self._invoke(self._agents(run), model_factory=broken_factory)
         assert str(client.raised) == "no proxy"
+        # The run never started, so no node entry was open.
         assert self._events(client) == [
-            ("$ld:ai:graph:invocation_failure", "litellm-graph")
+            ("$ld:ai:graph:duration:total", "litellm-graph"),
+            ("$ld:ai:graph:invocation_failure", "litellm-graph"),
         ]
         run.assert_not_awaited()
+
+
+class TestNativeGraphFailedAndCancelledNodes:
+    """A failed or cancelled native graph run ends each node entry still open with
+    ``$ld:ai:generation:error`` under that entry's run id, plus the tokens it had
+    spent, and fails the graph span and graph events, the same as ``config()``."""
+
+    @staticmethod
+    def _llm(input_tokens: int, output_tokens: int) -> Any:
+        return SimpleNamespace(
+            usage=SimpleNamespace(
+                input_tokens=input_tokens, output_tokens=output_tokens
+            )
+        )
+
+    async def _run(self, fire_hooks: Any) -> tuple[Any, Any, BaseException]:
+        """Runs root -> child with a run that calls ``fire_hooks(hooks, root, child)``,
+        which raises. Returns the LD client double, the graph span and the error."""
+
+        async def run(agent: Any, _input: Any, *, hooks: Any, run_config: Any) -> Any:
+            return await fire_hooks(hooks, agent, SimpleNamespace(name="child"))
+
+        agents = SimpleNamespace(
+            Agent=MagicMock(
+                side_effect=lambda **kwargs: SimpleNamespace(
+                    name=kwargs["name"], **kwargs
+                )
+            ),
+            Runner=SimpleNamespace(run=run),
+            handoff=MagicMock(side_effect=lambda target: target),
+            FunctionTool=MagicMock(),
+            RunHooks=_FakeRunHooks,
+        )
+        span = MagicMock()
+        fake_trace = MagicMock()
+        fake_trace.get_tracer.return_value.start_span.return_value = span
+        client = MagicMock()
+        real_import = __import__
+        raised: BaseException | None = None
+        with (
+            patch(
+                "importlib.import_module",
+                side_effect=lambda name: (
+                    agents if name == "agents" else real_import(name)
+                ),
+            ),
+            patch.object(native_graph_mod, "trace", fake_trace),
+            patch.object(native_graph_mod, "_HAS_OTEL", True),
+            patch.object(native_graph_mod, "get_client", return_value=client),
+            patch.object(native_graph_mod, "to_ld_context", lambda _c, ctx: ctx),
+        ):
+            try:
+                await to_litellm_agents(
+                    _definition_awaitable(),
+                    opts={
+                        "model_factory": lambda *_: object(),
+                        "context": {"key": "u"},
+                    },
+                ).invoke("hello")
+            except BaseException as exc:
+                raised = exc
+        assert raised is not None
+        span.end.assert_called_once_with()
+        return client, span, raised
+
+    @staticmethod
+    def _node(client: Any, key: str) -> list[tuple[str, Any]]:
+        return [
+            (c.args[0], c.args[3])
+            for c in client.track.call_args_list
+            if not c.args[0].startswith("$ld:ai:graph:")
+            and c.args[2]["configKey"] == key
+        ]
+
+    @staticmethod
+    def _graph(client: Any) -> list[str]:
+        return [
+            c.args[0]
+            for c in client.track.call_args_list
+            if c.args[0].startswith("$ld:ai:graph:")
+        ]
+
+    @staticmethod
+    def _attrs(span: Any) -> dict[str, Any]:
+        return {c.args[0]: c.args[1] for c in span.set_attribute.call_args_list}
+
+    async def test_a_later_node_failure_fails_only_that_node(self) -> None:
+        from opentelemetry.trace import StatusCode as SpanStatusCode
+
+        class RateLimitError(Exception):
+            status_code = 429
+
+        async def fire(hooks: Any, root: Any, child: Any) -> Any:
+            await hooks.on_agent_start(None, root)
+            await hooks.on_llm_end(None, root, self._llm(4, 1))
+            await hooks.on_handoff(None, root, child)
+            await hooks.on_agent_start(None, child)
+            await hooks.on_llm_end(None, child, self._llm(7, 3))
+            raise RateLimitError("slow down")
+
+        client, span, raised = await self._run(fire)
+        assert isinstance(raised, RateLimitError)
+        assert self._node(client, "root") == [("$ld:ai:generation:success", 1)]
+        assert self._node(client, "child") == [
+            ("$ld:ai:generation:error", 1),
+            ("$ld:ai:tokens:total", 10),
+            ("$ld:ai:tokens:input", 7),
+            ("$ld:ai:tokens:output", 3),
+        ]
+        child_ids = {
+            c.args[2]["runId"]
+            for c in client.track.call_args_list
+            if c.args[2]["configKey"] == "child"
+            and not c.args[0].startswith("$ld:ai:graph:")
+        }
+        assert len(child_ids) == 1
+        assert self._graph(client)[-2:] == [
+            "$ld:ai:graph:duration:total",
+            "$ld:ai:graph:invocation_failure",
+        ]
+        assert self._graph(client).count("$ld:ai:graph:invocation_failure") == 1
+        attrs = self._attrs(span)
+        assert attrs["error.type"] == "RateLimitError"
+        assert attrs["http.response.status_code"] == 429
+        assert span.set_status.call_args.args[0] is SpanStatusCode.ERROR
+        span.record_exception.assert_called_once_with(raised)
+
+    async def test_a_failure_before_any_usage_sends_no_tokens(self) -> None:
+        async def fire(hooks: Any, root: Any, child: Any) -> Any:
+            await hooks.on_agent_start(None, root)
+            raise RuntimeError("first call failed")
+
+        client, span, _ = await self._run(fire)
+        assert self._node(client, "root") == [("$ld:ai:generation:error", 1)]
+        assert self._attrs(span)["error.type"] == "RuntimeError"
+
+    async def test_a_cancelled_run_is_a_failure_and_still_raises(self) -> None:
+        from opentelemetry.trace import StatusCode as SpanStatusCode
+
+        async def fire(hooks: Any, root: Any, child: Any) -> Any:
+            await hooks.on_agent_start(None, root)
+            await hooks.on_llm_end(None, root, self._llm(2, 2))
+            raise asyncio.CancelledError()
+
+        client, span, raised = await self._run(fire)
+        assert isinstance(raised, asyncio.CancelledError)
+        assert self._node(client, "root") == [
+            ("$ld:ai:generation:error", 1),
+            ("$ld:ai:tokens:total", 4),
+            ("$ld:ai:tokens:input", 2),
+            ("$ld:ai:tokens:output", 2),
+        ]
+        graph = self._graph(client)
+        assert graph.count("$ld:ai:graph:invocation_failure") == 1
+        assert graph.count("$ld:ai:graph:duration:total") == 1
+        assert "$ld:ai:graph:invocation_success" not in graph
+        attrs = self._attrs(span)
+        assert attrs["error.type"] == "cancelled"
+        assert attrs["launchdarkly.run.cancelled"] is True
+        assert span.set_status.call_args.args[0] is SpanStatusCode.ERROR
+        span.record_exception.assert_not_called()
 
 
 class TestNativeGraphForwarding:

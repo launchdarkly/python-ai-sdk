@@ -25,6 +25,7 @@ from launchdarkly_ai_server import (
     SpanMessage,
     SpanUsage,
     _config,
+    _report_spent_usage,
     add_cached_tokens_to_input,
     compose_history,
     content_to_text,
@@ -473,8 +474,11 @@ class _Reducer:
             return
         set_tool_call_content_attributes(span, self._capture, result=result)
         if failed:
-            span.set_attribute("error.type", "tool_error")
-            fail_span(span, OpenCodeSessionError(f"tool call {call_id} failed"))
+            fail_span(
+                span,
+                OpenCodeSessionError(f"tool call {call_id} failed"),
+                error_type="tool_error",
+            )
             return
         succeed_span(span)
 
@@ -937,7 +941,11 @@ class OpenCodeHandler(ProviderHandler):
         # CancelledError is a timeout or task.cancel(); except Exception
         # does not see it, so the finally would otherwise stamp
         # launchdarkly.stream.abandoned. cancelled wins in end_span_once.
+        # Both fail the run as cancelled.
         cancelled = False
+        # Outside the try, so every path that ends the run without succeeding can
+        # still report what its completed assistant messages spent.
+        created = _Created()
         system = _system_text(config, variables)
         prompt = _user_prompt(config, user_input, history, variables)
         plan = _plan_tools(config, tool_handlers)
@@ -992,7 +1000,6 @@ class OpenCodeHandler(ProviderHandler):
                     plan.offered_names.append(composed)
                     plan.tool_display_names[composed] = key
             permission = _build_tool_ruleset(plan.offered_names)
-            created = _Created()
             async with aclosing(
                 _reduce_session(
                     created,
@@ -1041,6 +1048,7 @@ class OpenCodeHandler(ProviderHandler):
             raise
         except Exception as exc:
             close_open_spans(open_tool_spans, open_model_spans, exc)
+            self._report_spent(span, config, variables, created, ended)
             fail_span(span, exc, ended)
             raise
         finally:
@@ -1055,7 +1063,32 @@ class OpenCodeHandler(ProviderHandler):
             abandon_open_spans(
                 open_tool_spans, open_model_spans, ended, cancelled=cancelled
             )
-            end_span_once(span, ended, cancelled=cancelled)
+            self._report_spent(span, config, variables, created, ended)
+            # A no-op after success or failure. Otherwise the stream was abandoned or
+            # cancelled, and the root fails as cancelled.
+            end_span_once(span, ended, abandoned=True, cancelled=cancelled)
+
+    @staticmethod
+    def _report_spent(
+        span: Any,
+        config: AiConfigRep,
+        variables: dict[str, Any] | None,
+        created: _Created,
+        ended: set[int],
+    ) -> None:
+        """For a run that ends without succeeding: writes what its completed assistant
+        messages spent onto the still-open root, and reports it to ``config()``. Nothing
+        when no message completed, or when the root already ended."""
+        usage = created.usage
+        if usage is None or span is None or id(span) in ended:
+            return
+        finish_root_span(
+            span,
+            config,
+            add_cached_tokens_to_input(usage),
+            include_response_model=False,
+        )
+        _report_spent_usage(variables, usage)
 
     async def _call_impl(
         self,
@@ -1113,39 +1146,45 @@ async def _reduce_session(
     """Reduce events from the session created by ``POST /session``."""
     session_ids: list[str] = []
     reducer: _Reducer | None = None
-    async with aclosing(
-        session_events(
-            base_url=base_url,
-            password=password,
-            parameters=parameters,
-            prompt=prompt,
-            system=system,
-            provider_id=provider_id,
-            model_id=model_id,
-            agent=agent,
-            session_ids=session_ids,
-            permission=permission,
-            message_timeout_seconds=message_timeout_seconds,
-        )
-    ) as raw_events:
-        async for raw in raw_events:
-            if reducer is None:
-                reducer = _Reducer(
-                    capture_content=capture,
-                    session_id=session_ids[0],
-                    config=config,
-                    bedrock_request_model=model_id
-                    if provider_id == "amazon-bedrock"
-                    else None,
-                    parent=parent,
-                    open_tool_spans=open_tool_spans,
-                    open_model_spans=open_model_spans,
-                    tool_display_names=tool_display_names,
-                    tool_native_stubs=tool_native_stubs,
-                )
-            async with aclosing(reducer.reduce(_once(raw))) as reduced:
-                async for event in reduced:
-                    yield event
+    try:
+        async with aclosing(
+            session_events(
+                base_url=base_url,
+                password=password,
+                parameters=parameters,
+                prompt=prompt,
+                system=system,
+                provider_id=provider_id,
+                model_id=model_id,
+                agent=agent,
+                session_ids=session_ids,
+                permission=permission,
+                message_timeout_seconds=message_timeout_seconds,
+            )
+        ) as raw_events:
+            async for raw in raw_events:
+                if reducer is None:
+                    reducer = _Reducer(
+                        capture_content=capture,
+                        session_id=session_ids[0],
+                        config=config,
+                        bedrock_request_model=model_id
+                        if provider_id == "amazon-bedrock"
+                        else None,
+                        parent=parent,
+                        open_tool_spans=open_tool_spans,
+                        open_model_spans=open_model_spans,
+                        tool_display_names=tool_display_names,
+                        tool_native_stubs=tool_native_stubs,
+                    )
+                async with aclosing(reducer.reduce(_once(raw))) as reduced:
+                    async for event in reduced:
+                        yield event
+    finally:
+        # Whatever ended the session, a run that fails, is cancelled or is abandoned
+        # part way still knows what its completed assistant messages spent.
+        if reducer is not None:
+            created.usage = reducer.usage_payload()
     if reducer is None:
         return
     for event in reducer.close():

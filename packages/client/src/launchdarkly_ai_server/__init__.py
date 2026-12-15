@@ -171,6 +171,10 @@ from .utils import (
     to_usage_dict,
 )
 from .utils import _create_handler as _create_handler
+
+# Internal: shared by the handler packages, not public API.
+from .utils import _report_spent_usage as _report_spent_usage
+from .utils import _set_error_attributes as _set_error_attributes
 from .utils import validate_max_retries as validate_max_retries
 
 # Deprecated: the 0.5.0 name. Removed in the next major release.

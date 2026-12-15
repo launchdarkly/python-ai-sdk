@@ -32,7 +32,14 @@ ModelResolver = Callable[[dict[str, Any]], tuple[str, str]]
 
 
 class OpenCodeHTTPError(RuntimeError):
-    """The OpenCode server rejected a session or message call."""
+    """The OpenCode server rejected a session or message call.
+
+    ``status_code`` is the HTTP status of the rejected call, when there was one, so a
+    failed span carries ``http.response.status_code``."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def default_model(config: dict[str, Any]) -> tuple[str, str]:
@@ -118,7 +125,10 @@ async def session_events(
                 timeout=HTTP_TIMEOUT_SECONDS,
             )
             if created.status_code >= 400:
-                raise OpenCodeHTTPError(f"POST /session -> {created.status_code}")
+                raise OpenCodeHTTPError(
+                    f"POST /session -> {created.status_code}",
+                    status_code=created.status_code,
+                )
             session_id = _session_id(created.json())
             session_ids.append(session_id)
             # Forwarded parameters go first, so the handler's own fields always win.
@@ -148,7 +158,8 @@ async def session_events(
             response = await post
             if response.status_code >= 400:
                 raise OpenCodeHTTPError(
-                    f"POST /session/{session_id}/message -> {response.status_code}"
+                    f"POST /session/{session_id}/message -> {response.status_code}",
+                    status_code=response.status_code,
                 )
             succeeded = True
     finally:
@@ -196,7 +207,10 @@ async def register_mcp_bridge(
             },
         )
         if response.status_code >= 400:
-            raise OpenCodeHTTPError(f"POST /mcp -> {response.status_code}")
+            raise OpenCodeHTTPError(
+                f"POST /mcp -> {response.status_code}",
+                status_code=response.status_code,
+            )
         # HTTP 200 is the status map MCP.add stored, not a connection. The
         # route returns that map keyed by server name; a server whose status
         # is anything but "connected" is not callable.
@@ -306,7 +320,8 @@ def _raise_if_message_failed(
     response = post.result()
     if response.status_code >= 400:
         raise OpenCodeHTTPError(
-            f"POST /session/{session_id}/message -> {response.status_code}"
+            f"POST /session/{session_id}/message -> {response.status_code}",
+            status_code=response.status_code,
         )
 
 

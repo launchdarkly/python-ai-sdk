@@ -2117,11 +2117,11 @@ class TestStreamingTelemetry:
         assert rec.root.ended == 1
         assert [s.ended for s in rec.spans] == [1] * len(rec.spans)
 
-    async def test_an_abandoned_stream_is_marked_but_not_failed(
+    async def test_an_abandoned_stream_is_a_cancelled_failure(
         self, mock_anthropic: MagicMock
     ) -> None:
-        # Stopping early is normal, and LaunchDarkly's own metrics record neither a success nor an
-        # error for it, so ERROR here would put two dashboards in disagreement about one run.
+        # A caller that stops reading cancelled the run. config() tracks
+        # $ld:ai:generation:error for it, so the root says ERROR with error.type cancelled.
         from opentelemetry.trace import StatusCode
 
         self._patch_stream(mock_anthropic, ["one", "two", "three"])
@@ -2134,8 +2134,10 @@ class TestStreamingTelemetry:
                 break
             await gen.aclose()
         assert rec.root.attributes["launchdarkly.stream.abandoned"] is True
-        assert StatusCode.ERROR not in rec.root.statuses
-        assert rec.root.exceptions == []
+        assert rec.root.attributes["launchdarkly.run.cancelled"] is True
+        assert rec.root.attributes["error.type"] == "cancelled"
+        assert StatusCode.ERROR in rec.root.statuses
+        assert rec.root.ended == 1
 
     async def test_fails_the_spans_when_the_stream_raises(
         self, mock_anthropic: MagicMock
@@ -2773,12 +2775,13 @@ class TestCancellationEndsEverySpan:
         assert names[1].startswith("chat ")
         assert all(s.ended == 1 for s in rec.spans)
 
-    async def test_a_cancelled_run_reports_unset_not_error(
+    async def test_a_cancelled_run_is_a_cancelled_failure(
         self, mock_anthropic: MagicMock
     ) -> None:
-        # Nothing failed. The caller went away. ERROR would disagree with LaunchDarkly's own metrics,
-        # which record neither a success nor an error for a run that never finished.
+        # A cancelled run is a failed run: config() tracks $ld:ai:generation:error for it.
         import asyncio
+
+        from opentelemetry.trace import StatusCode
 
         async def never_returns(*args: Any, **kwargs: Any) -> Any:
             await asyncio.sleep(3600)
@@ -2797,8 +2800,124 @@ class TestCancellationEndsEverySpan:
                 await task
 
         for span in rec.spans:
-            assert span.statuses == []
+            assert span.statuses == [StatusCode.ERROR]
+            assert span.attributes["error.type"] == "cancelled"
             assert span.attributes["launchdarkly.run.cancelled"] is True
+
+
+class TestFailedAndCancelledRunsReportWhatTheySpent:
+    """A failed or cancelled run reports the tokens its completed turns spent, both on the
+    root and to config() through _report_spent_usage, and its root carries error.type."""
+
+    @staticmethod
+    def _sink_variables() -> tuple[dict[str, Any], dict[str, Any]]:
+        from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY
+
+        sink: dict[str, Any] = {}
+        return sink, {_SPENT_USAGE_KEY: sink}
+
+    @staticmethod
+    def _first_turn() -> Any:
+        # Cache fields unfolded, as Anthropic reports them: the sink folds them once.
+        return _anthropic_response(
+            [_tool_use_block("myTool")],
+            stop_reason="tool_use",
+            input_tokens=10,
+            output_tokens=5,
+            cache_read=100,
+        )
+
+    async def test_a_second_turn_failure_reports_the_first_turn(
+        self, mock_anthropic: MagicMock
+    ) -> None:
+        from launchdarkly_ai_claude_messages import create_claude_messages_handler
+
+        class RateLimitError(Exception):
+            status_code = 429
+
+        mock_anthropic.messages.create = AsyncMock(
+            side_effect=[self._first_turn(), RateLimitError("slow down")]
+        )
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        with ctx, pytest.raises(RateLimitError):
+            await create_claude_messages_handler()(
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda args: "ok"}, variables
+            )
+        assert sink["usage"]["input"] == 110
+        assert sink["usage"]["output"] == 5
+        assert sink["usage"]["total"] == 115
+        assert rec.root.attributes["gen_ai.usage.input_tokens"] == 110
+        assert rec.root.attributes["error.type"] == "RateLimitError"
+        assert rec.root.attributes["http.response.status_code"] == 429
+        assert rec.named("chat ")[1].attributes["error.type"] == "RateLimitError"
+
+    async def test_a_first_turn_failure_reports_nothing(
+        self, mock_anthropic: MagicMock
+    ) -> None:
+        from launchdarkly_ai_claude_messages import create_claude_messages_handler
+
+        mock_anthropic.messages.create = AsyncMock(side_effect=ValueError("bad"))
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        with ctx, pytest.raises(ValueError):
+            await create_claude_messages_handler()(CONFIG, "q", {}, variables)
+        assert sink == {}
+        assert rec.root.attributes["error.type"] == "ValueError"
+        assert "gen_ai.usage.input_tokens" not in rec.root.attributes
+
+    async def test_a_run_cancelled_after_its_first_turn_reports_it(
+        self, mock_anthropic: MagicMock
+    ) -> None:
+        import asyncio
+
+        from launchdarkly_ai_claude_messages import create_claude_messages_handler
+
+        calls = iter([self._first_turn()])
+
+        async def create(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return next(calls)
+            except StopIteration:
+                await asyncio.sleep(3600)
+
+        mock_anthropic.messages.create = create
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        with ctx:
+            task = asyncio.create_task(
+                create_claude_messages_handler()(
+                    CONFIG_WITH_TOOL, "q", {"myTool": lambda args: "ok"}, variables
+                )
+            )
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert sink["usage"]["total"] == 115
+        assert rec.root.attributes["gen_ai.usage.input_tokens"] == 110
+        assert rec.root.attributes["error.type"] == "cancelled"
+
+    async def test_an_abandoned_stream_reports_the_turns_it_completed(
+        self, mock_anthropic: MagicMock
+    ) -> None:
+        from launchdarkly_ai_claude_messages import create_claude_messages_handler
+
+        stream_ctx, _ = _make_stream_context(["one", "two"], 4, 6)
+        mock_anthropic.messages.stream = MagicMock(return_value=stream_ctx)
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        with ctx:
+            gen = await create_claude_messages_handler().stream(
+                CONFIG, "q", None, variables
+            )
+            # Read up to the end of the first turn's text, then stop before `done`.
+            async for event in gen:
+                if event.get("type") == "TEXT_MESSAGE_END":
+                    break
+            await gen.aclose()
+        assert sink["usage"] == {"input": 4, "output": 6, "total": 10}
+        assert rec.root.attributes["error.type"] == "cancelled"
 
 
 class TestStreamingInputWriteIsGuarded:

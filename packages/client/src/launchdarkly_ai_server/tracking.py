@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import os
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from typing import Any
 
 from .agui import HANDLER_RICH_TYPES, TEXT_MESSAGE_CONTENT, TEXT_TYPES
@@ -23,6 +24,8 @@ from .types import (
 from .utils import (
     _NO_FEATURE_FLAG_EVENT_KEY,
     _SPAN_ATTRIBUTES_KEY,
+    _SPENT_USAGE_KEY,
+    _spent_usage,
     _without_span_attributes,
     model_stamps_from_meta,
     parse_usage,
@@ -61,6 +64,61 @@ def _try_get_environment_id() -> str | None:
 
 def _same_event_key(key: str) -> str:
     return key
+
+
+def _is_reported_failure(error: BaseException, cancel_and_spent: bool) -> bool:
+    """Whether *error* ends a call that is tracked as failed.
+
+    Every ``Exception`` is. With *cancel_and_spent*, so is a cancellation: an
+    ``asyncio.CancelledError`` (a timeout, ``task.cancel()``) or the ``GeneratorExit`` a
+    stream gets when its caller stops reading or closes it. Anything else that is a bare
+    ``BaseException`` (``KeyboardInterrupt``, ``SystemExit``) is the process going away and
+    sends nothing.
+    """
+    if isinstance(error, Exception):
+        return True
+    return cancel_and_spent and isinstance(
+        error, (asyncio.CancelledError, GeneratorExit)
+    )
+
+
+def _track_tokens(
+    client: Any,
+    event_key: Callable[[str], str],
+    ld_ctx: Any,
+    track_data: TrackData,
+    usage: Mapping[str, Any],
+) -> None:
+    """Tracks the ``$ld:ai:tokens:*`` events of a parsed usage, each only when non-zero."""
+    if usage.get("total", 0) > 0:
+        client.track(
+            event_key("$ld:ai:tokens:total"), ld_ctx, track_data, usage["total"]
+        )
+    if usage.get("input", 0) > 0:
+        client.track(
+            event_key("$ld:ai:tokens:input"), ld_ctx, track_data, usage["input"]
+        )
+    if usage.get("output", 0) > 0:
+        client.track(
+            event_key("$ld:ai:tokens:output"), ld_ctx, track_data, usage["output"]
+        )
+
+
+def _track_failure(
+    client: Any,
+    event_key: Callable[[str], str],
+    ld_ctx: Any,
+    track_data: TrackData,
+    start_time: float,
+    spent: Mapping[str, Any] | None,
+) -> None:
+    """Tracks one failed or cancelled call: its duration, the error, then the tokens it had
+    already spent, when a handler reported any. Sent once per call."""
+    elapsed_ms = int((time.monotonic() - start_time) * 1000)
+    client.track(event_key("$ld:ai:duration:total"), ld_ctx, track_data, elapsed_ms)
+    client.track(event_key("$ld:ai:generation:error"), ld_ctx, track_data, 1)
+    if spent:
+        _track_tokens(client, event_key, ld_ctx, track_data, spent)
 
 
 def wrap_tool_handlers(
@@ -256,6 +314,11 @@ async def execute_and_track(
     the LD SDK returned it; with content capture on it becomes the root
     span's ``feature_flag.result.value``. ``feature_flag_event=False`` keeps
     the ``feature_flag`` event off the handler's root span.
+
+    A handler that raises, or a call that is cancelled (``asyncio.CancelledError``),
+    tracks ``$ld:ai:duration:total`` and ``$ld:ai:generation:error`` once, then the
+    ``$ld:ai:tokens:*`` the handler reported through :func:`_report_spent_usage`, if
+    any, and re-raises.
     """
     return await _execute_and_track(
         config_key=config_key,
@@ -294,10 +357,17 @@ async def _execute_and_track(
     feature_flag_event: bool = True,
     evaluated_value: Any = None,
     event_key: Callable[[str], str] | None = None,
+    cancel_and_spent: bool = True,
 ) -> dict[str, Any]:
     """:func:`execute_and_track`, with each event key passed through
     *event_key* before it is tracked. By default every key is sent as is. The
-    handler's tool-call events are not mapped."""
+    handler's tool-call events are not mapped.
+
+    With *cancel_and_spent* (the default, and what ``config()``, shadows and graph
+    nodes use) a cancelled call is tracked as a failure, and a failed or cancelled call
+    also tracks the tokens its handler reported through :func:`_report_spent_usage`.
+    ``False`` keeps the earlier behaviour, for judges: only an ``Exception`` is
+    tracked, with no token events."""
     event_key = event_key or _same_event_key
     from .lifecycle import get_client
 
@@ -339,6 +409,12 @@ async def _execute_and_track(
     merged_variables.pop("__ldValue", None)
     if evaluated_value is not None and _handler_captures_content(handler):
         merged_variables["__ldValue"] = evaluated_value
+    # Filled by the handler, through _report_spent_usage, when the run ends without
+    # returning: the tokens the turns that did complete were billed for.
+    spent_sink: dict[str, Any] | None = None
+    if cancel_and_spent:
+        spent_sink = {}
+        merged_variables[_SPENT_USAGE_KEY] = spent_sink
 
     start_time = time.monotonic()
 
@@ -346,10 +422,18 @@ async def _execute_and_track(
         result = await handler(
             config, user_input, tracked_tool_handlers, merged_variables, history
         )
-    except Exception:
-        elapsed_ms = int((time.monotonic() - start_time) * 1000)
-        client.track(event_key("$ld:ai:duration:total"), ld_ctx, track_data, elapsed_ms)
-        client.track(event_key("$ld:ai:generation:error"), ld_ctx, track_data, 1)
+    except BaseException as err:
+        # BaseException, not Exception: a CancelledError walks past `except Exception`,
+        # and a call the application cancelled is a failed call.
+        if _is_reported_failure(err, cancel_and_spent):
+            _track_failure(
+                client,
+                event_key,
+                ld_ctx,
+                track_data,
+                start_time,
+                _spent_usage(spent_sink),
+            )
         raise
 
     elapsed_ms = int((time.monotonic() - start_time) * 1000)
@@ -357,19 +441,7 @@ async def _execute_and_track(
     client.track(event_key("$ld:ai:generation:success"), ld_ctx, track_data, 1)
 
     usage = parse_usage(result.get("usage") or {})
-
-    if usage["total"] > 0:
-        client.track(
-            event_key("$ld:ai:tokens:total"), ld_ctx, track_data, usage["total"]
-        )
-    if usage["input"] > 0:
-        client.track(
-            event_key("$ld:ai:tokens:input"), ld_ctx, track_data, usage["input"]
-        )
-    if usage["output"] > 0:
-        client.track(
-            event_key("$ld:ai:tokens:output"), ld_ctx, track_data, usage["output"]
-        )
+    _track_tokens(client, event_key, ld_ctx, track_data, usage)
 
     raw_output = result.get("output")
     response = raw_output if raw_output is not None else ""
@@ -409,7 +481,49 @@ async def execute_and_stream(
 
     Falls back to calling the blocking handler when the handler has no
     ``stream`` implementation.
+
+    A stream that fails, or that the application cancels or stops reading,
+    tracks ``$ld:ai:duration:total`` and ``$ld:ai:generation:error`` once, plus
+    the tokens already spent when the handler reported any, and the error
+    propagates.
     """
+    async with aclosing(
+        _execute_and_stream(
+            config_key=config_key,
+            config=config,
+            meta=meta,
+            user_context=user_context,
+            handler=handler,
+            user_input=user_input,
+            tool_handlers=tool_handlers,
+            variables=variables,
+            graph_key=graph_key,
+            history=history,
+            evaluated_value=evaluated_value,
+        )
+    ) as source:
+        async for event in source:
+            yield event
+
+
+async def _execute_and_stream(
+    *,
+    config_key: str,
+    config: AiConfigRep,
+    meta: VariationMeta,
+    user_context: LDContext,
+    handler: ProviderHandler,
+    user_input: str | None = None,
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
+    variables: dict[str, Any] | None = None,
+    graph_key: str | None = None,
+    history: list[dict[str, Any]] | None = None,
+    evaluated_value: Any = None,
+    cancel_and_spent: bool = True,
+) -> AsyncGenerator[ExecuteStreamEvent, None]:
+    """:func:`execute_and_stream`. *cancel_and_spent* is as for
+    :func:`_execute_and_track`: ``False`` tracks only an ``Exception``, with no
+    token events."""
     from .lifecycle import get_client
 
     track_data = make_track_data(
@@ -437,6 +551,10 @@ async def execute_and_stream(
     merged_variables.pop("__ldValue", None)
     if evaluated_value is not None and _handler_captures_content(handler):
         merged_variables["__ldValue"] = evaluated_value
+    spent_sink: dict[str, Any] | None = None
+    if cancel_and_spent:
+        spent_sink = {}
+        merged_variables[_SPENT_USAGE_KEY] = spent_sink
 
     start_time = time.monotonic()
     full_text = ""
@@ -488,10 +606,24 @@ async def execute_and_stream(
                 had_usage = True
             if full_text:
                 yield {"type": "chunk", "text": full_text}
-    except Exception:
-        elapsed_ms = int((time.monotonic() - start_time) * 1000)
-        client.track("$ld:ai:duration:total", ld_ctx, track_data, elapsed_ms)
-        client.track("$ld:ai:generation:error", ld_ctx, track_data, 1)
+    except BaseException as err:
+        # GeneratorExit (the caller stopped reading or closed the stream) and
+        # CancelledError both walk past `except Exception`. By the time either lands
+        # here, `_closing_stream` has closed the handler's generator, so its cleanup
+        # has already reported what the run spent.
+        if _is_reported_failure(err, cancel_and_spent):
+            spent = _spent_usage(spent_sink)
+            if spent is None and cancel_and_spent and had_usage:
+                # The handler's `done` arrived, so its usage is the run's spend.
+                spent = parse_usage(raw_usage)
+            _track_failure(
+                client,
+                _same_event_key,
+                ld_ctx,
+                track_data,
+                start_time,
+                spent,
+            )
         raise
 
     elapsed_ms = int((time.monotonic() - start_time) * 1000)
@@ -499,12 +631,7 @@ async def execute_and_stream(
     client.track("$ld:ai:generation:success", ld_ctx, track_data, 1)
 
     usage = parse_usage(raw_usage)
-    if usage["total"] > 0:
-        client.track("$ld:ai:tokens:total", ld_ctx, track_data, usage["total"])
-    if usage["input"] > 0:
-        client.track("$ld:ai:tokens:input", ld_ctx, track_data, usage["input"])
-    if usage["output"] > 0:
-        client.track("$ld:ai:tokens:output", ld_ctx, track_data, usage["output"])
+    _track_tokens(client, _same_event_key, ld_ctx, track_data, usage)
 
     yield {
         "type": "done",
