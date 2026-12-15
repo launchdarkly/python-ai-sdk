@@ -1026,13 +1026,14 @@ async def test_run_failing_with_a_tool_call_open_labels_the_span_tool_error(
     assert tool.attributes["error.type"] == "tool_error"
     assert [event.name for event in tool.events] == ["exception"]
     assert "gen_ai.tool.call.result" not in tool.attributes
-    # The open model span fails too, but it is not a tool failure.
+    # The open model span fails too, but it is not a tool failure: it carries the error's own
+    # class name (TESTING.md section 3.10a), never `tool_error`.
     (chat,) = [span for span in spans if span.name.startswith("chat ")]
     assert chat.status.status_code == StatusCode.ERROR
-    assert "error.type" not in chat.attributes
+    assert chat.attributes["error.type"] == "OpenCodeSessionError"
 
 
-async def test_abandoned_tool_span_has_no_error_type(
+async def test_abandoned_tool_span_ends_cancelled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from opentelemetry.trace import StatusCode
@@ -1051,10 +1052,37 @@ async def test_abandoned_tool_span_has_no_error_type(
     spans = exporter.get_finished_spans()
 
     (tool,) = [span for span in spans if span.name == "execute_tool bash"]
-    assert tool.status.status_code == StatusCode.UNSET
-    assert "error.type" not in tool.attributes
+    assert tool.status.status_code == StatusCode.ERROR
+    assert tool.attributes["error.type"] == "cancelled"
+    assert tool.attributes["launchdarkly.run.cancelled"] is True
+    assert tool.attributes["launchdarkly.stream.abandoned"] is True
     assert "gen_ai.tool.call.result" not in tool.attributes
-    assert tool.events == ()
+
+
+async def test_a_cancelled_run_with_a_tool_call_open_ends_the_span_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Cancellation wins over tool_error when both apply (TESTING.md section 1.5): the same
+    # teardown that labels a failed run's open call `tool_error` labels a cancelled run's
+    # `cancelled`.
+    import asyncio
+
+    from opentelemetry.trace import StatusCode
+
+    from launchdarkly_ai_opencode_agents.spans import close_open_spans, start_tool_span
+
+    exporter = _otel_exporter(monkeypatch)
+    tools = {"c1": start_tool_span("bash", "c1", None)}
+    close_open_spans(tools, {}, asyncio.CancelledError())
+
+    (tool,) = [
+        span
+        for span in exporter.get_finished_spans()
+        if span.name == "execute_tool bash"
+    ]
+    assert tool.status.status_code == StatusCode.ERROR
+    assert tool.attributes["error.type"] == "cancelled"
+    assert tool.attributes["launchdarkly.run.cancelled"] is True
 
 
 @pytest.mark.parametrize("custom_resolver", [False, True])

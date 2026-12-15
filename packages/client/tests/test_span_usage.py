@@ -591,6 +591,25 @@ class TestSetErrorAttributes:
         assert span.attributes["error.type"] == "cancelled"
         assert span.attributes["launchdarkly.run.cancelled"] is True
 
+    def test_an_override_replaces_an_ordinary_failure_type(self) -> None:
+        from launchdarkly_ai_server import _set_error_attributes
+
+        span = FakeSpan()
+        _set_error_attributes(span, RuntimeError(), error_type="tool_error")
+        assert span.attributes["error.type"] == "tool_error"
+        assert "launchdarkly.run.cancelled" not in span.attributes
+
+    def test_a_cancellation_wins_over_an_override(self) -> None:
+        import asyncio
+
+        from launchdarkly_ai_server import _set_error_attributes
+
+        for error in (asyncio.CancelledError(), GeneratorExit()):
+            span = FakeSpan()
+            _set_error_attributes(span, error, error_type="tool_error")
+            assert span.attributes["error.type"] == "cancelled"
+            assert span.attributes["launchdarkly.run.cancelled"] is True
+
     def test_an_ordinary_failure_is_not_marked_cancelled(self) -> None:
         from launchdarkly_ai_server import _set_error_attributes
 

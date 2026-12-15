@@ -4430,7 +4430,7 @@ class TestFailedToolSpanErrorType:
         assert "gen_ai.tool.call.result" not in bad.attributes
 
     @pytest.mark.parametrize("path", ["invoke", "stream"])
-    async def test_a_cancelled_tool_call_gets_no_error_type(self, path: str) -> None:
+    async def test_a_cancelled_tool_call_ends_cancelled(self, path: str) -> None:
         import asyncio
 
         from opentelemetry.trace import StatusCode
@@ -4453,6 +4453,6 @@ class TestFailedToolSpanErrorType:
                     pass
 
         tool = _tool_spans(exporter)["good"]
-        assert tool.status.status_code is StatusCode.UNSET
+        assert tool.status.status_code is StatusCode.ERROR
         assert tool.attributes["launchdarkly.run.cancelled"] is True
-        assert "error.type" not in tool.attributes
+        assert tool.attributes["error.type"] == "cancelled"

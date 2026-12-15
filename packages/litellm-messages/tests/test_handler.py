@@ -1103,7 +1103,7 @@ class TestFailedToolSpanErrorType:
         assert failed.attributes["error.type"] == "tool_error"
         assert "gen_ai.tool.call.result" not in failed.attributes
 
-    async def test_a_cancelled_tool_call_gets_no_error_type(self) -> None:
+    async def test_a_cancelled_tool_call_ends_cancelled(self) -> None:
         from opentelemetry.trace import StatusCode
 
         h = create_litellm_messages_handler(
@@ -1123,8 +1123,8 @@ class TestFailedToolSpanErrorType:
         tools = _tool_spans(exporter)
         assert set(tools) == {"good", "bad"}
         for tool in tools.values():
-            assert tool.status.status_code is StatusCode.UNSET
-            assert "error.type" not in tool.attributes
+            assert tool.status.status_code is StatusCode.ERROR
+            assert tool.attributes["error.type"] == "cancelled"
             assert tool.attributes.get("launchdarkly.run.cancelled") is True
             assert "launchdarkly.stream.abandoned" not in tool.attributes
 

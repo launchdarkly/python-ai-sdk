@@ -3597,7 +3597,7 @@ class TestFailedToolSpanErrorType:
         assert bad.attributes["error.type"] == "tool_error"
         assert "gen_ai.tool.call.result" not in bad.attributes
 
-    async def test_a_cancelled_tool_call_gets_no_error_type(
+    async def test_a_cancelled_tool_call_ends_cancelled(
         self, mock_anthropic: MagicMock
     ) -> None:
         import asyncio
@@ -3627,6 +3627,6 @@ class TestFailedToolSpanErrorType:
                 await task
 
         tool = _tool_spans(exporter)["good"]
-        assert tool.status.status_code is StatusCode.UNSET
+        assert tool.status.status_code is StatusCode.ERROR
         assert tool.attributes["launchdarkly.run.cancelled"] is True
-        assert "error.type" not in tool.attributes
+        assert tool.attributes["error.type"] == "cancelled"

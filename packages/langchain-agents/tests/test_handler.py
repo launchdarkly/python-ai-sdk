@@ -3559,9 +3559,21 @@ _GOOD_BAD_CONFIG: dict[str, Any] = {
 }
 
 
+def _refuse_unrecordable_result(real: Any) -> Any:
+    """Wraps the shared content writer so a bare ``object()`` result cannot be recorded: the
+    shared encoder no longer raises, so this stands in for any failure while recording."""
+
+    def _write(span: Any, capture: bool, **kwargs: Any) -> None:
+        if type(kwargs.get("result")) is object:
+            raise TypeError("cannot record")
+        real(span, capture, **kwargs)
+
+    return _write
+
+
 class TestFailedToolSpanErrorType:
     """TELEMETRY-CONTRACT.md sections 4 and 6: an ERROR tool span carries `error.type`
-    `tool_error` and no result; an OK or abandoned one carries no `error.type`."""
+    `tool_error` and no result; an OK one carries no `error.type`, and an abandoned or cancelled one is `cancelled`."""
 
     @pytest.mark.asyncio
     async def test_marks_only_the_failed_call(self) -> None:
@@ -3595,8 +3607,18 @@ class TestFailedToolSpanErrorType:
         assert "gen_ai.tool.call.result" not in bad.attributes
 
     @pytest.mark.asyncio
-    async def test_teardown_and_unrecordable_results_are_marked(self) -> None:
+    async def test_teardown_and_unrecordable_results_are_marked(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # An ordinary run failure (not a cancellation) leaves its open call `tool_error`
+        # (TESTING.md section 1.5). A cancelled run is the next test.
         from opentelemetry.trace import StatusCode
+
+        monkeypatch.setattr(
+            spans_mod,
+            "set_tool_call_content_attributes",
+            _refuse_unrecordable_result(spans_mod.set_tool_call_content_attributes),
+        )
 
         from launchdarkly_ai_langchain_agents.spans import build_span_callbacks
 
@@ -3617,7 +3639,7 @@ class TestFailedToolSpanErrorType:
         assert set(_tool_spans(exporter)) == {"unrecordable", "open"}
 
     @pytest.mark.asyncio
-    async def test_an_abandoned_call_gets_no_error_type(self) -> None:
+    async def test_an_abandoned_call_ends_cancelled(self) -> None:
         from opentelemetry.trace import StatusCode
 
         from launchdarkly_ai_langchain_agents.spans import build_span_callbacks
@@ -3629,6 +3651,27 @@ class TestFailedToolSpanErrorType:
             callbacks.abandon_open_spans(set())
 
         tool = _tool_spans(exporter)["open"]
-        assert tool.status.status_code is StatusCode.UNSET
+        assert tool.status.status_code is StatusCode.ERROR
+        assert tool.attributes["error.type"] == "cancelled"
+        assert tool.attributes["launchdarkly.run.cancelled"] is True
         assert tool.attributes["launchdarkly.stream.abandoned"] is True
-        assert "error.type" not in tool.attributes
+
+    @pytest.mark.asyncio
+    async def test_a_tool_that_failed_and_a_cancelled_run_end_cancelled(self) -> None:
+        # Cancellation wins over tool_error when both apply (TESTING.md section 1.5).
+        import asyncio
+
+        from opentelemetry.trace import StatusCode
+
+        from launchdarkly_ai_langchain_agents.spans import build_span_callbacks
+
+        ctx, exporter = _exported_spans()
+        with ctx:
+            callbacks = build_span_callbacks(BASE_CONFIG, None, capture_content=True)
+            await callbacks._handler.on_tool_start({"name": "open"}, "{}", run_id="r1")
+            callbacks.close_open_spans(asyncio.CancelledError())
+
+        tool = _tool_spans(exporter)["open"]
+        assert tool.status.status_code is StatusCode.ERROR
+        assert tool.attributes["error.type"] == "cancelled"
+        assert tool.attributes["launchdarkly.run.cancelled"] is True

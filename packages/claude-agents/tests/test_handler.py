@@ -3442,7 +3442,8 @@ def _assert_good_ok_bad_tool_error() -> None:
 
 class TestFailedToolSpanErrorType:
     """TELEMETRY-CONTRACT.md sections 4 and 6: an ERROR tool span carries `error.type`
-    `tool_error` and no result; an OK or abandoned one carries no `error.type`."""
+    `tool_error` and no result; an OK one carries no `error.type`; an abandoned or cancelled one is
+    `cancelled`."""
 
     async def test_a_failure_hook_marks_only_the_failed_call(
         self, monkeypatch: pytest.MonkeyPatch
@@ -3489,13 +3490,21 @@ class TestFailedToolSpanErrorType:
             )
         _assert_good_ok_bad_tool_error()
 
-    async def test_a_result_that_cannot_be_recorded_is_marked(self) -> None:
+    async def test_a_result_that_cannot_be_recorded_is_marked(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         from launchdarkly_ai_claude_agents.handler import build_tool_hooks
 
         hooks, _, _, _ = build_tool_hooks({}, None, True)
         await hooks["PreToolUse"][0].hooks[0](
             _hook_input("PreToolUse", "bad"), None, None
         )
+
+        # The shared encoder no longer raises, so make recording the result fail directly.
+        def _refuse(*_a: Any, **_k: Any) -> None:
+            raise TypeError("cannot record")
+
+        monkeypatch.setattr(handler_mod, "set_tool_call_content_attributes", _refuse)
         with pytest.raises(TypeError):
             await hooks["PostToolUse"][0].hooks[0](
                 _hook_input("PostToolUse", "bad", tool_response=object()), None, None
@@ -3505,7 +3514,7 @@ class TestFailedToolSpanErrorType:
         assert bad.attributes["error.type"] == "tool_error"
         assert "gen_ai.tool.call.result" not in bad.attributes
 
-    async def test_an_abandoned_call_gets_no_error_type(self) -> None:
+    async def test_an_abandoned_call_ends_cancelled(self) -> None:
         from launchdarkly_ai_claude_agents.handler import build_tool_hooks
 
         hooks, _, abandon_open_spans, _ = build_tool_hooks({}, None, True)
@@ -3514,6 +3523,23 @@ class TestFailedToolSpanErrorType:
         )
         abandon_open_spans(set())
         tool = _tool_spans_by_id()["open"]
-        assert tool.status.status_code is StatusCode.UNSET
+        assert tool.status.status_code is StatusCode.ERROR
+        assert tool.attributes["error.type"] == "cancelled"
+        assert tool.attributes["launchdarkly.run.cancelled"] is True
         assert tool.attributes["launchdarkly.stream.abandoned"] is True
-        assert "error.type" not in tool.attributes
+
+    async def test_a_tool_that_failed_and_a_cancelled_run_end_cancelled(self) -> None:
+        # Cancellation wins over tool_error when both apply (TESTING.md section 1.5).
+        import asyncio
+
+        from launchdarkly_ai_claude_agents.handler import build_tool_hooks
+
+        hooks, close_open_spans, _, _ = build_tool_hooks({}, None, True)
+        await hooks["PreToolUse"][0].hooks[0](
+            _hook_input("PreToolUse", "open"), None, None
+        )
+        close_open_spans(asyncio.CancelledError())
+        tool = _tool_spans_by_id()["open"]
+        assert tool.status.status_code is StatusCode.ERROR
+        assert tool.attributes["error.type"] == "cancelled"
+        assert tool.attributes["launchdarkly.run.cancelled"] is True

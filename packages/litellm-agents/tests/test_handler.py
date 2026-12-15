@@ -858,15 +858,34 @@ def _tool_context(name: str, call_id: str) -> Any:
     return SimpleNamespace(tool_call_id=call_id, tool_name=name, tool_arguments="{}")
 
 
+def _refuse_unrecordable_result(real: Any) -> Any:
+    """Wraps the shared content writer so a bare ``object()`` result cannot be recorded: the
+    shared encoder no longer raises, so this stands in for any failure while recording."""
+
+    def _write(span: Any, capture: bool, **kwargs: Any) -> None:
+        if type(kwargs.get("result")) is object:
+            raise TypeError("cannot record")
+        real(span, capture, **kwargs)
+
+    return _write
+
+
 class TestFailedToolSpanErrorType:
     """TELEMETRY-CONTRACT.md sections 4 and 6: an ERROR tool span carries `error.type`
-    `tool_error` and no result; an OK or abandoned one carries no `error.type`.
+    `tool_error` and no result; an OK one carries no `error.type`, and an abandoned or cancelled one is `cancelled`.
 
     A tool's raise propagates out of the run before ``on_tool_end``, so the failed call is the
     one ``fail_open`` finds still open."""
 
     @pytest.mark.parametrize("bad_call", ["raises", "unrecordable"])
-    async def test_marks_only_the_failed_call(self, bad_call: str) -> None:
+    async def test_marks_only_the_failed_call(
+        self, bad_call: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            handler_mod,
+            "set_tool_call_content_attributes",
+            _refuse_unrecordable_result(handler_mod.set_tool_call_content_attributes),
+        )
         from opentelemetry.trace import StatusCode
 
         async def run(agent: Any, prompt: Any, *, hooks: Any, **_kwargs: Any) -> Any:
@@ -897,7 +916,7 @@ class TestFailedToolSpanErrorType:
         assert failed.attributes["error.type"] == "tool_error"
         assert "gen_ai.tool.call.result" not in failed.attributes
 
-    async def test_an_abandoned_call_gets_no_error_type(self) -> None:
+    async def test_an_abandoned_call_ends_cancelled(self) -> None:
         from opentelemetry.trace import StatusCode
 
         ctx, exporter = _exported_spans()
@@ -909,9 +928,29 @@ class TestFailedToolSpanErrorType:
             hooks.close_open(abandoned=True)
 
         tool = _tool_spans(exporter)["open"]
-        assert tool.status.status_code is StatusCode.UNSET
+        assert tool.status.status_code is StatusCode.ERROR
+        assert tool.attributes["error.type"] == "cancelled"
+        assert tool.attributes["launchdarkly.run.cancelled"] is True
         assert tool.attributes["launchdarkly.stream.abandoned"] is True
-        assert "error.type" not in tool.attributes
+
+    async def test_a_tool_that_failed_and_a_cancelled_run_end_cancelled(self) -> None:
+        # Cancellation wins over tool_error when both apply (TESTING.md section 1.5).
+        import asyncio
+
+        from opentelemetry.trace import StatusCode
+
+        ctx, exporter = _exported_spans()
+        with ctx:
+            hooks = handler_mod._SpanningHooks(CONFIG, None, True, set())
+            await hooks.on_tool_start(
+                _tool_context("open", "c1"), MagicMock(), SimpleNamespace(name="open")
+            )
+            hooks.fail_open(asyncio.CancelledError())
+
+        tool = _tool_spans(exporter)["open"]
+        assert tool.status.status_code is StatusCode.ERROR
+        assert tool.attributes["error.type"] == "cancelled"
+        assert tool.attributes["launchdarkly.run.cancelled"] is True
 
 
 class TestFailedAndCancelledRunsReportWhatTheySpent:
