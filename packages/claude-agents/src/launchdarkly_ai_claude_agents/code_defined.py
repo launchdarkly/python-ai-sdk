@@ -297,20 +297,14 @@ def _variation_changes(
         else:
             # No list (unset, or a preset): Claude Code would offer its default
             # built-in tools, which the selection could not otherwise remove. The
-            # built-ins offered become every selected name that is not one of the
-            # code's MCP tools, also a default built-in the code never pre-approved
-            # (``Task``). Bundled Claude Code 2.1.316 ignores a name in ``tools``
-            # that is not a built-in. MCP tools come from the code's MCP servers,
-            # which are kept.
-            mcp_tools = {
-                _bare_tool_name(name) for name in allowed if name.startswith("mcp__")
-            }
+            # built-ins offered become every selected name, also a default built-in
+            # the code never pre-approved (``Task``). A bare key can name a
+            # built-in and one of the code's MCP tools at once (``Read`` and
+            # ``mcp__x__Read``), so no key is left out: bundled Claude Code 2.1.316
+            # ignores a name in ``tools`` that is not a built-in. MCP tools come
+            # from the code's MCP servers, which are kept.
             listed = [n for n in changes["allowed_tools"] if not n.startswith("mcp__")]
-            chosen = [
-                str(k)
-                for k in config_tools
-                if not str(k).startswith("mcp__") and str(k) not in mcp_tools
-            ]
+            chosen = [str(k) for k in config_tools if not str(k).startswith("mcp__")]
             changes["tools"] = list(dict.fromkeys([*listed, *chosen]))
     return changes
 

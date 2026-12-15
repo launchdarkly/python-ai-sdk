@@ -371,8 +371,9 @@ class TestRows:
         # which takes them out of the model's tools.
         assert result.disallowed_tools == ["mcp__tools__lookup", "Read"]
         # The code left ``tools`` unset, so Claude Code would offer its default
-        # built-ins: the built-ins offered become the selected ones, none here.
-        assert result.tools == []
+        # built-ins: the built-ins offered become the selected names. ``add`` is
+        # no built-in, and Claude Code ignores it there.
+        assert result.tools == ["add"]
         assert _snapshot(options) == before
 
     async def test_tool_selection_filters_a_code_tools_list_and_keeps_its_denials(
@@ -510,8 +511,21 @@ class TestRows:
             )
         )
         result = await _resolve(_code_options())
-        assert result.tools == ["Read", "Task"]
+        assert result.tools == ["Read", "Task", "add"]
         assert result.allowed_tools == ["mcp__tools__add", "Read"]
+
+    async def test_a_built_in_sharing_an_mcp_tools_name_stays_offered(self) -> None:
+        """``Read`` selects the built-in and the code's ``mcp__files__Read`` alike;
+        the built-in is still offered."""
+        _client(
+            _variation(
+                "b",
+                tools={"Read": {"name": "Read", "type": "function", "parameters": {}}},
+            )
+        )
+        result = await _resolve(_code_options(allowed_tools=["mcp__files__Read"]))
+        assert result.allowed_tools == ["mcp__files__Read"]
+        assert result.tools == ["Read"]
 
     async def test_no_tools_field_leaves_the_codes_tools(self) -> None:
         _client(_variation("b"))
