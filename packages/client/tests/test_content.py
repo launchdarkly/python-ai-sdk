@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
+
 from launchdarkly_ai_server.content import (
     SpanMessage,
     SpanMessagePart,
@@ -616,7 +618,161 @@ class TestToolCallContentAttributes:
     def test_anything_else_becomes_json(self) -> None:
         span = FakeSpan()
         set_tool_call_content_attributes(span, True, arguments={"city": "NYC"})
-        assert span.attributes["gen_ai.tool.call.arguments"] == '{"city": "NYC"}'
+        assert span.attributes["gen_ai.tool.call.arguments"] == '{"city":"NYC"}'
+
+    def test_the_shared_encoding_vector(self) -> None:
+        # The shared vector: compact JSON, raw UTF-8, no HTML escaping.
+        span = FakeSpan()
+        set_tool_call_content_attributes(
+            span, True, arguments={"city": "Zürich", "q": "a<b"}, result={"s": "<a>&"}
+        )
+        assert (
+            span.attributes["gen_ai.tool.call.arguments"]
+            == '{"city":"Zürich","q":"a<b"}'
+        )
+        assert span.attributes["gen_ai.tool.call.result"] == '{"s":"<a>&"}'
+
+    def test_a_string_result_is_written_unchanged(self) -> None:
+        span = FakeSpan()
+        set_tool_call_content_attributes(span, True, result="a<b")
+        assert span.attributes["gen_ai.tool.call.result"] == "a<b"
+
+    def test_a_none_result_writes_no_attribute(self) -> None:
+        span = FakeSpan()
+        set_tool_call_content_attributes(span, True, arguments={"a": 1}, result=None)
+        assert "gen_ai.tool.call.result" not in span.attributes
+
+    def test_a_result_json_cannot_encode_falls_back_to_str_without_raising(
+        self,
+    ) -> None:
+        cycle: dict = {}
+        cycle["self"] = cycle
+        span = FakeSpan()
+        set_tool_call_content_attributes(span, True, result=cycle)
+        assert span.attributes["gen_ai.tool.call.result"] == str(cycle)
+
+    def test_a_cycle_behind_an_unencodable_value_falls_back_to_str(self) -> None:
+        # The set raises first (TypeError), so the cycle is only ever met by str().
+        mixed: dict[str, Any] = {"s": {1, 2}}
+        mixed["self"] = mixed
+        span = FakeSpan()
+        set_tool_call_content_attributes(span, True, arguments=mixed, result=mixed)
+        assert span.attributes["gen_ai.tool.call.arguments"] == str(mixed)
+        assert (
+            span.attributes["gen_ai.tool.call.result"] == "{'s': {1, 2}, 'self': {...}}"
+        )
+
+    def test_a_nested_nan_or_infinity_is_written_as_null_like_json_stringify(
+        self,
+    ) -> None:
+        span = FakeSpan()
+        set_tool_call_content_attributes(
+            span,
+            True,
+            arguments={"x": float("nan"), "ok": 1.5},
+            result=[float("inf"), {"y": (float("-inf"), 2)}],
+        )
+        assert span.attributes["gen_ai.tool.call.arguments"] == '{"x":null,"ok":1.5}'
+        assert span.attributes["gen_ai.tool.call.result"] == '[null,{"y":[null,2]}]'
+        assert tool_result_string([float("nan")]) == "[null]"
+        assert tool_result_string({"t": float("-inf")}) == '{"t":null}'
+
+    def test_a_top_level_nan_or_infinity_keeps_the_plain_string_fallback(
+        self,
+    ) -> None:
+        # JSON.stringify(NaN) is "NaN"; Python's plain-string form is "nan". Not JSON either way.
+        span = FakeSpan()
+        set_tool_call_content_attributes(
+            span, True, arguments=float("nan"), result=float("inf")
+        )
+        assert span.attributes["gen_ai.tool.call.arguments"] == "nan"
+        assert span.attributes["gen_ai.tool.call.result"] == "inf"
+        assert tool_result_string(float("-inf")) == "-inf"
+
+    def test_a_cycle_holding_a_nan_still_falls_back_to_str(self) -> None:
+        cycle: dict[str, Any] = {"x": float("nan")}
+        cycle["self"] = cycle
+        assert tool_result_string(cycle) == str(cycle)
+
+    def test_a_lone_surrogate_is_escaped_like_json_stringify(self) -> None:
+        # What json.loads returns for provider JSON holding the escape on its own.
+        value = json.loads('{"s": "\\ud800", "t": "\\udfff\\u00e9"}')
+        expected = '{"s":"\\ud800","t":"\\udfffé"}'
+        span = FakeSpan()
+        set_tool_call_content_attributes(span, True, arguments=value, result=value)
+        assert span.attributes["gen_ai.tool.call.arguments"] == expected
+        assert span.attributes["gen_ai.tool.call.result"] == expected
+        assert tool_result_string(value) == expected
+        # The provider text is valid UTF-8 and decodes back to the original value.
+        assert json.loads(expected.encode("utf-8")) == value
+
+    def test_the_otlp_encoder_keeps_an_attribute_with_an_escaped_surrogate(
+        self,
+    ) -> None:
+        otlp = pytest.importorskip("opentelemetry.exporter.otlp.proto.common._internal")
+        span = FakeSpan()
+        set_tool_call_content_attributes(
+            span, True, arguments={"s": "\ud800"}, result=["\udbff"]
+        )
+        encoded = otlp._encode_attributes(span.attributes)
+        assert {a.key: a.value.string_value for a in encoded} == {
+            "gen_ai.tool.call.arguments": '{"s":"\\ud800"}',
+            "gen_ai.tool.call.result": '["\\udbff"]',
+        }
+
+    def test_a_2000_deep_list_never_raises(self) -> None:
+        # Whether json.dumps manages this depth depends on the Python version; either way the
+        # write succeeds, as JSON or as the plain-string fallback.
+        deep: list[Any] = []
+        for _ in range(2000):
+            deep = [deep]
+        span = FakeSpan()
+        set_tool_call_content_attributes(span, True, result=deep)
+        result = span.attributes["gen_ai.tool.call.result"]
+        assert result.startswith("[[[")
+        assert tool_result_string(deep) == result
+
+    def test_a_recursion_error_from_json_falls_back_to_str(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import launchdarkly_ai_server.content as content_mod
+
+        def _too_deep(value: Any) -> str:
+            raise RecursionError("maximum recursion depth exceeded")
+
+        monkeypatch.setattr(content_mod, "_compact_json", _too_deep)
+        assert tool_result_string([[1]]) == "[[1]]"
+
+    def test_nesting_too_deep_even_for_str_falls_back_to_the_type_name(self) -> None:
+        deep: list[Any] = []
+        for _ in range(100_000):
+            deep = [deep]
+        assert tool_result_string(deep) == "list"
+
+    def test_a_value_whose_str_raises_falls_back_to_repr_then_the_type_name(
+        self,
+    ) -> None:
+        class StrRaises:
+            def __str__(self) -> str:
+                raise RuntimeError("no str")
+
+            def __repr__(self) -> str:
+                return "<StrRaises>"
+
+        class NothingRenders:
+            def __str__(self) -> str:
+                raise RuntimeError("no str")
+
+            def __repr__(self) -> str:
+                raise RuntimeError("no repr")
+
+        span = FakeSpan()
+        set_tool_call_content_attributes(
+            span, True, arguments=StrRaises(), result=NothingRenders()
+        )
+        assert span.attributes["gen_ai.tool.call.arguments"] == "<StrRaises>"
+        assert span.attributes["gen_ai.tool.call.result"] == "NothingRenders"
+        assert tool_result_string(NothingRenders()) == "NothingRenders"
 
     def test_writes_only_the_side_it_was_given(self) -> None:
         span = FakeSpan()
@@ -637,9 +793,9 @@ def test_tool_result_string_passes_strings_maps_none_to_empty_and_json_encodes_t
     assert tool_result_string(None) == ""
     assert (
         tool_result_string({"temp": 72, "city": "Zürich"})
-        == '{"temp": 72, "city": "Zürich"}'
+        == '{"temp":72,"city":"Zürich"}'
     )
-    assert tool_result_string([1, "two"]) == '[1, "two"]'
+    assert tool_result_string([1, "two"]) == '[1,"two"]'
     assert tool_result_string(3) == "3"
 
 

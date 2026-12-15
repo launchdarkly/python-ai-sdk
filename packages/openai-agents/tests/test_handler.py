@@ -598,7 +598,7 @@ class TestToolConversion:
             {"my-tool": {"description": "d"}}, {"my-tool": _sync}
         )
         out = await tools[0].on_invoke_tool(MagicMock(), '{"order_id": "A19"}')
-        assert out == json.dumps({"order_id": "A19", "status": "shipped"})
+        assert out == '{"order_id":"A19","status":"shipped"}'
 
     async def test_async_tool_handler_result_is_returned(self) -> None:
         async def _async(args: Any) -> str:
@@ -1154,7 +1154,7 @@ class TestContentCapture:
                 CONFIG, "q", {"search": AsyncMock()}, {}
             )
         tool_span = rec.named("execute_tool ")[0]
-        assert tool_span.attributes["gen_ai.tool.call.arguments"] == '{"q": "x"}'
+        assert tool_span.attributes["gen_ai.tool.call.arguments"] == '{"q":"x"}'
         assert tool_span.attributes["gen_ai.tool.call.result"] == "found"
 
     async def test_closes_the_tool_span_when_the_sdk_reports_no_call_id(self) -> None:
@@ -2557,9 +2557,26 @@ class TestToolSpanSurvivesAContentFailure:
                 ],
             },
         ]
+        # The encoder never raises on its own, so force the failure in the span write itself. That
+        # write runs after on_tool_end pops the span; failing the provider text instead would raise
+        # while the span is still tracked, and close_open_spans would end it for us.
+        real_write = handler_mod.set_tool_call_content_attributes
+
+        def _write_refuses(span: Any, capture: bool, **kwargs: Any) -> None:
+            if isinstance(kwargs.get("result"), Unserialisable):
+                raise TypeError("not renderable")
+            real_write(span, capture, **kwargs)
+
         ctx, rec = _recording()
         agents_mod = _fake_agents_module(run=_make_run(turns))
-        with ctx, _patched_agents(agents_mod), pytest.raises(TypeError):
+        with (
+            ctx,
+            _patched_agents(agents_mod),
+            patch.object(
+                handler_mod, "set_tool_call_content_attributes", _write_refuses
+            ),
+            pytest.raises(TypeError),
+        ):
             await create_openai_agents_handler(capture_content=True)(
                 CONFIG, "q", {"search": AsyncMock()}, {}
             )
