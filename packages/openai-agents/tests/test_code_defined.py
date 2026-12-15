@@ -2432,11 +2432,11 @@ class TestReviewFindings:
         from agents.run import AgentRunner
 
         calls, returned = await self._handoff_run(
-            monkeypatch, AgentRunner().run, run_timeout_seconds=0.3
+            monkeypatch, AgentRunner().run, run_timeout_seconds=1.0
         )
         await asyncio.sleep(0.1)
         assert calls == []
         await _settle()
         # The bound runs from the copy's success, at the handoff.
-        assert len(calls) == 1 and calls[0][0] - self.handed_off_at >= 0.29
+        assert len(calls) == 1 and calls[0][0] - self.handed_off_at >= 0.99
         assert calls[0][0] > returned
