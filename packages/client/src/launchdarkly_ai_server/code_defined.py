@@ -1291,23 +1291,37 @@ class ResolvedPrompt:
     variation_key: str | None = None
     _tracker: Any = field(default=None, init=False, repr=False, compare=False)
 
-    async def track(self, call: Callable[[], Any], *, input: str | None = None) -> Any:
+    async def track(
+        self,
+        call: Callable[[], Any],
+        *,
+        input: str | None = None,
+        history: Sequence[Mapping[str, Any]] | None = None,
+    ) -> Any:
         """Runs *call*, the application's own provider call, and tracks it as one run.
 
         *call* takes no arguments and returns the provider's response, or an awaitable
         of it. The response is returned unchanged, and an error *call* raises is raised
         unchanged, after the run is tracked as ``$ld:ai:generation:error`` with
-        ``error.type`` set to the error's class (``cancelled`` for a cancellation). Usage and output text are read from the OpenAI Chat Completions and
+        ``error.type`` set to the error's class (``cancelled`` for a cancellation).
+        Usage and output text are read from the OpenAI Chat Completions and
         Responses, Anthropic Messages, Bedrock Converse and LangChain ``AIMessage``
-        shapes. Pass *input*, the user's input, for judges and shadows to read. On a
-        ``fallback`` result, *call* runs and nothing is recorded."""
+        shapes.
+
+        Pass *input*, the user's input, for judges and shadows to read. A shadow runs
+        the candidate variation on *input*, after *history* when given: the earlier
+        conversation turns, as ``{"role": "user" | "assistant", "content": ...}``
+        messages. The resolved prompt's own messages are never used as history:
+        when another variation is served they are its template, not the
+        conversation. On a ``fallback`` result, *call* runs and nothing is
+        recorded."""
         tracker: _Tracker | None = self._tracker
         run = tracker.start_run() if tracker is not None else None
         chat = _start_chat_span(run, self) if run is not None else None
         if run is not None:
             run.set_input(
                 input,
-                _prompt_history(self.prompt),
+                _conversation(history),
                 system_prompt=_system_text(self.prompt),
             )
         try:
@@ -1328,22 +1342,21 @@ class ResolvedPrompt:
         return response
 
 
-def _prompt_history(prompt: Any) -> list[dict[str, Any]]:
-    """The resolved prompt's non-system messages, the run's history that shadows
-    replay before *input* (as the TypeScript prompt form does), each turn's content
-    as text (a block list's text blocks, joined). A string prompt has none."""
-    if not isinstance(prompt, list):
-        return []
-    history = []
-    for message in prompt:
+def _conversation(
+    history: Sequence[Mapping[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """The app's earlier conversation turns, given to ``track(history=...)``, as the
+    text messages shadows replay before the input. A turn whose content is a block
+    list keeps its text blocks, joined. Turns of any other role are dropped."""
+    turns = []
+    for message in history or ():
         role = _get(message, "role")
         if role not in ("user", "assistant"):
             continue
         content = _get(message, "content")
-        # A block list is a valid prompt message: its text is the turn's content.
         text = content if isinstance(content, str) else _text_blocks(content)
-        history.append({"role": role, "content": text})
-    return history
+        turns.append({"role": role, "content": text})
+    return turns
 
 
 def _system_text(prompt: Any) -> str | None:

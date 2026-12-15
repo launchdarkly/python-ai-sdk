@@ -308,7 +308,7 @@ ResolvedPrompt  [class, @dataclass(frozen=True)]
   prompt: str | list[dict[str, Any]]
   provider: str | None
   source: ResolvedSource
-  track(call: Callable[[], Any], *, input: str | None = None) -> Any  [async]
+  track(call: Callable[[], Any], *, input: str | None = None, history: Sequence[Mapping[str, Any]] | None = None) -> Any  [async]
   variation_key: str | None = None
 ResolvedSource = Literal['linked', 'variation', 'fallback']
 run_judge(task: JudgeTask, handlers: list[ProviderHandler]) -> JudgeRunResult | None  [async]

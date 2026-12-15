@@ -571,13 +571,41 @@ class TestJudgesAndShadows:
         await _settle()
         assert len(tasks) == 1
 
-    async def test_a_shadow_gets_the_prompts_turns_as_history(self) -> None:
-        """The prompt form's input is the string given to ``track``, and its history
-        is the resolved prompt's non-system messages."""
-        _client(_shadowed())
+    async def _shadow_task(
+        self, value: dict[str, Any], prompt: Any, **track: Any
+    ) -> Any:
+        _client(value)
         tasks: list[Any] = []
-        prompt = [
-            {"role": "system", "content": CODE_PROMPT},
+        result = await _resolve(
+            prompt,
+            handlers=[_recording("ShadowProvider", "messages", "s", [])],
+            skip_shadows=True,
+            on_shadow_task=tasks.append,
+        )
+        await result.track(_chat_completion, input="q", **track)
+        await _settle()
+        (task,) = tasks
+        assert task.user_input == "q"
+        return task
+
+    async def test_a_served_variations_template_turns_never_reach_the_shadow(
+        self,
+    ) -> None:
+        """Another variation is served, with template turns in its messages: the
+        shadow gets the input, not those turns."""
+        value = _shadowed()
+        value["_ldMeta"]["variationKey"] = "served"
+        value.pop("instructions", None)
+        value["messages"] = [
+            {"role": "system", "content": "Served."},
+            {"role": "user", "content": "template example"},
+            {"role": "assistant", "content": "template reply"},
+        ]
+        task = await self._shadow_task(value, [{"role": "system", "content": "x"}])
+        assert task.history is None
+
+    async def test_an_explicit_history_reaches_the_shadow(self) -> None:
+        history = [
             {"role": "user", "content": "earlier question"},
             {"role": "assistant", "content": "earlier answer"},
             {
@@ -588,21 +616,35 @@ class TestJudgesAndShadows:
                 ],
             },
         ]
-        result = await _resolve(
-            prompt,
-            handlers=[_recording("ShadowProvider", "messages", "s", [])],
-            skip_shadows=True,
-            on_shadow_task=tasks.append,
-        )
-        await result.track(_chat_completion, input="q")
-        await _settle()
-        (task,) = tasks
-        assert task.user_input == "q"
+        task = await self._shadow_task(_shadowed(), CODE_PROMPT, history=history)
         assert task.history == [
             {"role": "user", "content": "earlier question"},
             {"role": "assistant", "content": "earlier answer"},
             {"role": "user", "content": "a block turn"},
         ]
+
+    async def test_no_history_gives_the_shadow_none(self) -> None:
+        prompt = [
+            {"role": "system", "content": CODE_PROMPT},
+            {"role": "user", "content": "a code turn"},
+        ]
+        task = await self._shadow_task(_shadowed(), prompt)
+        assert task.history is None
+
+    async def test_an_explicit_history_reaches_a_background_shadow(self) -> None:
+        _client(_shadowed())
+        seen: list[Any] = []
+
+        async def fn(config: Any, user_input: Any, *args: Any) -> dict[str, Any]:
+            seen.append((user_input, args[2] if len(args) > 2 else None))
+            return {"output": "s", "usage": {}}
+
+        handler = ProviderHandler(fn=fn, provides_for=("ShadowProvider", "messages"))
+        result = await _resolve(handlers=[handler])
+        history = [{"role": "user", "content": "before"}]
+        await result.track(_chat_completion, input="q", history=history)
+        await _settle()
+        assert seen == [("q", [{"role": "user", "content": "before"}])]
 
     async def test_a_failed_call_runs_no_judge_or_shadow(self) -> None:
         value = _shadowed()

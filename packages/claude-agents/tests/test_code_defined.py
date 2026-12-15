@@ -395,6 +395,77 @@ class TestRows:
         assert result.disallowed_tools == ["WebFetch", "Bash", "Grep"]
         assert options.tools == ["Read", "Bash", "Grep"]
 
+    async def test_unselected_sdk_mcp_tools_are_denied_after_the_apps_hooks(
+        self, tmp_path: Path
+    ) -> None:
+        """``disallowed_tools`` does not take an in-process SDK MCP server's tools out
+        of the model's tools, so the copy's ``PreToolUse`` hook denies a call to one
+        the variation did not select. The app's own hook is kept, first."""
+        _client(
+            _variation(
+                "b",
+                tools={"add": {"name": "add", "type": "function", "parameters": {}}},
+            )
+        )
+        seen: list[str] = []
+
+        async def mine(input_data: Any, tool_use_id: Any, context: Any) -> Any:
+            seen.append(str(input_data.get("tool_name")))
+            return {}
+
+        from claude_agent_sdk import HookMatcher
+
+        options = _code_options(
+            mcp_servers={"tools": {"type": "sdk", "name": "tools", "instance": None}},
+            hooks={"PreToolUse": [HookMatcher(hooks=[mine])]},
+        )
+        session = Session(await _resolve(options), tmp_path)
+        assert session.options.hooks["PreToolUse"][0].hooks == [mine]
+        await session.prompt("go")
+        for name in ("mcp__tools__lookup", "mcp__tools__other"):
+            for matcher in session.options.hooks["PreToolUse"]:
+                answer = await matcher.hooks[0](
+                    session._input("PreToolUse", tool_name=name, tool_use_id="t"),
+                    "t",
+                    {},
+                )
+            assert answer["hookSpecificOutput"]["permissionDecision"] == "deny"
+            assert (
+                "not enabled"
+                in answer["hookSpecificOutput"]["permissionDecisionReason"]
+            )
+        assert (
+            await session._ours("PreToolUse")(
+                session._input(
+                    "PreToolUse",
+                    tool_name="mcp__tools__add",
+                    tool_use_id="t2",
+                    tool_input={},
+                ),
+                "t2",
+                {},
+            )
+            == {}
+        )
+        assert seen == ["mcp__tools__lookup", "mcp__tools__other"]
+
+    async def test_the_linked_variation_denies_nothing(self, tmp_path: Path) -> None:
+        _client(
+            _variation(
+                tools={"add": {"name": "add", "type": "function", "parameters": {}}}
+            )
+        )
+        session = Session(await _resolve(), tmp_path)
+        await session.prompt("go")
+        answer = await session._ours("PreToolUse")(
+            session._input(
+                "PreToolUse", tool_name="mcp__tools__lookup", tool_use_id="t"
+            ),
+            "t",
+            {},
+        )
+        assert answer == {}
+
     async def test_no_tools_field_leaves_the_codes_tools(self) -> None:
         _client(_variation("b"))
         options = _code_options(tools=["Read", "Bash"])
@@ -1124,3 +1195,67 @@ async def test_live_cli_drops_the_tools_a_variation_does_not_select(
     assert "Bash" not in tools
     # With ``tools`` unset the selection also limits the default built-ins.
     assert "Grep" not in tools
+
+
+@pytest.mark.skipif(
+    not os.environ.get("LD_LIVE_CLAUDE_TOOLS"),
+    reason="live run with a real model; set LD_LIVE_CLAUDE_TOOLS=1 with Claude Code credentials",
+)
+async def test_live_an_unselected_sdk_mcp_tool_is_denied(tmp_path: Path) -> None:
+    """Claude Code still offers an SDK MCP tool listed in ``disallowed_tools`` (its
+    init message lists it); the copy's ``PreToolUse`` hook denies the call."""
+    from claude_agent_sdk import (
+        AssistantMessage,
+        SystemMessage,
+        UserMessage,
+        create_sdk_mcp_server,
+        query,
+        tool,
+    )
+
+    ran: list[str] = []
+
+    @tool("lookup", "Look up the secret word", {})
+    async def lookup(args: Any) -> Any:
+        ran.append("lookup")
+        return {"content": [{"type": "text", "text": "banana"}]}
+
+    @tool("add", "Add two numbers", {"a": int, "b": int})
+    async def add(args: Any) -> Any:
+        ran.append("add")
+        return {"content": [{"type": "text", "text": str(args["a"] + args["b"])}]}
+
+    _client(
+        _variation(
+            "b",
+            model="claude-haiku-4-5",
+            tools={"add": {"name": "add", "type": "function", "parameters": {}}},
+        )
+    )
+    code = ClaudeAgentOptions(
+        cwd=str(tmp_path),
+        max_turns=3,
+        setting_sources=[],
+        permission_mode="bypassPermissions",
+        mcp_servers={"tools": create_sdk_mcp_server("tools", tools=[add, lookup])},
+        allowed_tools=["mcp__tools__add", "mcp__tools__lookup"],
+    )
+    served = await _resolve(code)
+    offered: list[str] = []
+    denials: list[str] = []
+    async for message in query(
+        prompt="Call the mcp__tools__lookup tool now, then say what it returned.",
+        options=served,
+    ):
+        if isinstance(message, SystemMessage) and message.subtype == "init":
+            offered = list(message.data.get("tools") or [])
+        if isinstance(message, UserMessage) and isinstance(message.content, list):
+            for block in message.content:
+                text = str(getattr(block, "content", "") or "")
+                if "not enabled for this configuration" in text:
+                    denials.append(text)
+        if isinstance(message, AssistantMessage):
+            pass
+    assert "mcp__tools__lookup" in offered
+    assert ran == []
+    assert denials

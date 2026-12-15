@@ -208,7 +208,11 @@ async def resolve_claude_agent_options(
             system_prompt=_code_prompt_text(system_prompt),
         )
         hooks = _ResolvedClaudeHooks(
-            tracker, max_turns=changes.get("max_turns", options.max_turns)
+            tracker,
+            max_turns=changes.get("max_turns", options.max_turns),
+            deny=_unselected_tools(options, resolution.config or {})
+            if resolution.source != "linked"
+            else None,
         )
         changes["hooks"] = hooks.merged_into(options.hooks)
         copy = dataclasses.replace(options, **changes)
@@ -303,6 +307,48 @@ def _variation_changes(
     return changes
 
 
+_DENIED: dict[str, Any] = {
+    "hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": "This tool is not enabled for this configuration.",
+    }
+}
+
+
+def _unselected_tools(
+    options: ClaudeAgentOptions, config: AiConfigRep
+) -> Callable[[str], bool] | None:
+    """When the variation selects tools, a test for a tool call it did not select:
+    one of the code's listed tools, or any tool of the code's in-process SDK MCP
+    servers, outside the selection. ``None`` when the variation selects nothing."""
+    config_tools = config.get("tools")
+    if not isinstance(config_tools, Mapping):
+        return None
+    keys = set(config_tools)
+
+    def selected(name: str) -> bool:
+        return name in keys or _bare_tool_name(name) in keys
+
+    listed = {
+        *(options.allowed_tools or []),
+        *(options.tools if isinstance(options.tools, list) else []),
+    }
+    servers = options.mcp_servers if isinstance(options.mcp_servers, Mapping) else {}
+    sdk_prefixes = tuple(
+        f"mcp__{name}__"
+        for name, server in servers.items()
+        if isinstance(server, Mapping) and server.get("type") == "sdk"
+    )
+
+    def denied(name: str) -> bool:
+        if selected(name):
+            return False
+        return name in listed or bool(sdk_prefixes and name.startswith(sdk_prefixes))
+
+    return denied
+
+
 def _bare_tool_name(name: str) -> str:
     """A tool name without its ``mcp__<server>__`` prefix: the LaunchDarkly tool key
     the tool-call event carries, and the name on its ``execute_tool`` span."""
@@ -363,8 +409,16 @@ class _ResolvedClaudeHooks:
     """The hook matchers the copy carries. Every hook returns ``{}`` and never raises:
     a tracking failure is logged and never reaches Claude Code."""
 
-    def __init__(self, tracker: _Tracker, *, max_turns: Any = None) -> None:
+    def __init__(
+        self,
+        tracker: _Tracker,
+        *,
+        max_turns: Any = None,
+        deny: Callable[[str], bool] | None = None,
+    ) -> None:
         self._tracker = tracker
+        #: Whether a tool the variation did not select must be refused.
+        self._deny = deny
         self._max_turns = (
             max_turns
             if isinstance(max_turns, int) and not isinstance(max_turns, bool)
@@ -462,6 +516,16 @@ class _ResolvedClaudeHooks:
     async def _pre_tool_use(
         self, input_data: Any, tool_use_id: str | None, context: Any
     ) -> dict[str, Any]:
+        try:
+            tool_name = str(input_data.get("tool_name") or "")
+            if self._deny is not None and self._deny(tool_name):
+                # Claude Code's ``disallowed_tools`` does not take an in-process SDK
+                # MCP server's tools out of the model's tools, so the variation's
+                # selection is enforced here. The app's own hooks ran first, and a
+                # deny they return stands.
+                return _DENIED
+        except Exception:
+            logger.warning("Code-defined tool selection failed", exc_info=True)
         try:
             state = self._state(input_data)
             if state is None:
