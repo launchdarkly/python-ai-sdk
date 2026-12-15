@@ -363,11 +363,11 @@ async def _execute_and_track(
     *event_key* before it is tracked. By default every key is sent as is. The
     handler's tool-call events are not mapped.
 
-    With *cancel_and_spent* (the default, and what ``config()`` and shadows use) a
-    cancelled call is tracked as a failure, and a failed or cancelled call also tracks
-    the tokens its handler reported through :func:`report_spent_usage`. ``False`` keeps
-    the earlier behaviour, for the callers this does not cover yet (judges and graph
-    nodes): only an ``Exception`` is tracked, with no token events."""
+    With *cancel_and_spent* (the default, and what ``config()``, shadows and graph
+    nodes use) a cancelled call is tracked as a failure, and a failed or cancelled call
+    also tracks the tokens its handler reported through :func:`report_spent_usage`.
+    ``False`` keeps the earlier behaviour, for judges: only an ``Exception`` is
+    tracked, with no token events."""
     event_key = event_key or _same_event_key
     from .lifecycle import get_client
 
@@ -523,7 +523,7 @@ async def _execute_and_stream(
 ) -> AsyncGenerator[ExecuteStreamEvent, None]:
     """:func:`execute_and_stream`. *cancel_and_spent* is as for
     :func:`_execute_and_track`: ``False`` tracks only an ``Exception``, with no
-    token events, for the graph streams this does not cover yet."""
+    token events."""
     from .lifecycle import get_client
 
     track_data = make_track_data(

@@ -5,6 +5,7 @@ query() calls, mirroring the TypeScript toClaudeAgents implementation.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -25,6 +26,7 @@ from launchdarkly_ai_server import (
     get_client,
     make_track_data,
     report_usage,
+    set_error_attributes,
     set_ld_span_attributes,
     to_ld_context,
 )
@@ -123,7 +125,11 @@ async def _run_query(
     child_subagent_tools: list[Any],
     history: list[dict[str, Any]] | None = None,
     host_options: dict[str, Any] | None = None,
+    spent: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Runs one node's ``query()``. *spent*, when given, receives the node's usage as soon
+    as its ``ResultMessage`` arrives, so a node whose result is a failure still reports the
+    tokens it spent."""
     import importlib
 
     sdk = importlib.import_module("claude_agent_sdk")
@@ -206,6 +212,8 @@ async def _run_query(
     try:
         async for message in gen:
             if isinstance(message, ResultMessage):
+                if spent is not None and message.usage:
+                    spent["usage"] = _node_usage(message.usage)
                 # Raising fails the graph at the root, and fails the tool call at a sub-agent,
                 # instead of answering with an empty string or with the API's error text.
                 _raise_if_run_failed(message)
@@ -215,16 +223,29 @@ async def _run_query(
     finally:
         await gen.aclose()
 
-    input_tokens = int(raw_usage.get("input_tokens", 0))
-    output_tokens = int(raw_usage.get("output_tokens", 0))
+    return {"output": output, "usage": _node_usage(raw_usage)}
+
+
+def _node_usage(raw_usage: Mapping[str, Any]) -> dict[str, int]:
+    """A node's ``{input, output, total}``, the same on success and on failure."""
+    input_tokens = int(raw_usage.get("input_tokens", 0) or 0)
+    output_tokens = int(raw_usage.get("output_tokens", 0) or 0)
     return {
-        "output": output,
-        "usage": {
-            "input": input_tokens,
-            "output": output_tokens,
-            "total": input_tokens + output_tokens,
-        },
+        "input": input_tokens,
+        "output": output_tokens,
+        "total": input_tokens + output_tokens,
     }
+
+
+def _track_node_tokens(
+    client: Any, ld_context: Any, td: dict[str, Any], usage: Mapping[str, int]
+) -> None:
+    if usage["total"] > 0:
+        client.track("$ld:ai:tokens:total", ld_context, td, usage["total"])
+    if usage["input"] > 0:
+        client.track("$ld:ai:tokens:input", ld_context, td, usage["input"])
+    if usage["output"] > 0:
+        client.track("$ld:ai:tokens:output", ld_context, td, usage["output"])
 
 
 class ClaudeNativeGraphOptions(TypedDict, total=False):
@@ -294,6 +315,26 @@ def to_claude_agents(
         total_usage = {"input": 0, "output": 0, "total": 0}
         subagent_tool_ctx: dict[str, Any] = {}
 
+        def _track_node_failure(
+            node: GraphNode,
+            node_run_id: str,
+            node_start: float,
+            spent: dict[str, Any],
+        ) -> None:
+            """A node entry that ended by an exception or a cancellation: its duration and
+            ``$ld:ai:generation:error`` under the entry's run id, then the tokens it had
+            spent, if its result reported any."""
+            if not ld_context:
+                return
+            td = make_track_data(node, def_obj.key, node_run_id)
+            client = get_client()
+            dur = int((time.monotonic() - node_start) * 1000)
+            client.track("$ld:ai:duration:total", ld_context, td, dur)
+            client.track("$ld:ai:generation:error", ld_context, td, 1)
+            usage = spent.get("usage")
+            if usage:
+                _track_node_tokens(client, ld_context, td, usage)
+
         # One try covers setup and the run, so a setup error (a sub-agent tool
         # that fails to build) is recorded on the span and tracked as an
         # invocation failure, like a run error. The span ends exactly once, in
@@ -351,17 +392,23 @@ def to_claude_agents(
                     # graph's.
                     node_run_id = str(uuid.uuid4())
                     node_start = time.monotonic()
-                    result = await _run_query(
-                        _node,
-                        sub_input,
-                        vs,
-                        raw_handlers,
-                        ld_context,
-                        def_obj.key,
-                        node_run_id,
-                        child_tools,
-                        host_options=host_options,
-                    )
+                    node_spent: dict[str, Any] = {}
+                    try:
+                        result = await _run_query(
+                            _node,
+                            sub_input,
+                            vs,
+                            raw_handlers,
+                            ld_context,
+                            def_obj.key,
+                            node_run_id,
+                            child_tools,
+                            host_options=host_options,
+                            spent=node_spent,
+                        )
+                    except (Exception, asyncio.CancelledError):
+                        _track_node_failure(_node, node_run_id, node_start, node_spent)
+                        raise
                     total_usage["input"] += result["usage"]["input"]
                     total_usage["output"] += result["usage"]["output"]
                     total_usage["total"] += result["usage"]["total"]
@@ -372,19 +419,7 @@ def to_claude_agents(
                         client = get_client()
                         client.track("$ld:ai:duration:total", ld_context, td, dur)
                         client.track("$ld:ai:generation:success", ld_context, td, 1)
-                        u = result["usage"]
-                        if u["total"] > 0:
-                            client.track(
-                                "$ld:ai:tokens:total", ld_context, td, u["total"]
-                            )
-                        if u["input"] > 0:
-                            client.track(
-                                "$ld:ai:tokens:input", ld_context, td, u["input"]
-                            )
-                        if u["output"] > 0:
-                            client.track(
-                                "$ld:ai:tokens:output", ld_context, td, u["output"]
-                            )
+                        _track_node_tokens(client, ld_context, td, result["usage"])
 
                     return {"content": [{"type": "text", "text": result["output"]}]}
 
@@ -417,19 +452,25 @@ def to_claude_agents(
                     )
             root_run_id = str(uuid.uuid4())
             root_start = time.monotonic()
+            root_spent: dict[str, Any] = {}
 
-            result = await _run_query(
-                root,
-                input_text,
-                vs,
-                raw_handlers,
-                ld_context,
-                def_obj.key,
-                root_run_id,
-                root_child_tools,
-                history,
-                host_options=host_options,
-            )
+            try:
+                result = await _run_query(
+                    root,
+                    input_text,
+                    vs,
+                    raw_handlers,
+                    ld_context,
+                    def_obj.key,
+                    root_run_id,
+                    root_child_tools,
+                    history,
+                    host_options=host_options,
+                    spent=root_spent,
+                )
+            except (Exception, asyncio.CancelledError):
+                _track_node_failure(root, root_run_id, root_start, root_spent)
+                raise
 
             final_output = result["output"]
             root_usage = result["usage"]
@@ -443,18 +484,7 @@ def to_claude_agents(
                 dur = int((time.monotonic() - root_start) * 1000)
                 client.track("$ld:ai:duration:total", ld_context, td, dur)
                 client.track("$ld:ai:generation:success", ld_context, td, 1)
-                if root_usage["total"] > 0:
-                    client.track(
-                        "$ld:ai:tokens:total", ld_context, td, root_usage["total"]
-                    )
-                if root_usage["input"] > 0:
-                    client.track(
-                        "$ld:ai:tokens:input", ld_context, td, root_usage["input"]
-                    )
-                if root_usage["output"] > 0:
-                    client.track(
-                        "$ld:ai:tokens:output", ld_context, td, root_usage["output"]
-                    )
+                _track_node_tokens(client, ld_context, td, root_usage)
 
             graph_dur = int((time.monotonic() - start_time) * 1000)
 
@@ -481,16 +511,27 @@ def to_claude_agents(
             if span:
                 span.set_status(SpanStatusCode.OK)
             return {"response": final_output, "usage": total_usage}
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            # A cancelled run is a failed run: the same invocation_failure, and the span ends
+            # ERROR with error.type cancelled and launchdarkly.run.cancelled. The
+            # CancelledError still propagates.
             if span:
-                span.record_exception(exc)
-                span.set_status(SpanStatusCode.ERROR, str(exc))
+                if isinstance(exc, Exception):
+                    span.record_exception(exc)
+                set_error_attributes(span, exc)
+                span.set_status(SpanStatusCode.ERROR, str(exc) or "cancelled")
             if ld_context:
-                get_client().track(
-                    "$ld:ai:graph:invocation_failure",
+                # Duration then failure, as core graph() and the other runners send them.
+                failed_td = make_graph_track_data(def_obj.key, run_id)
+                client = get_client()
+                client.track(
+                    "$ld:ai:graph:duration:total",
                     ld_context,
-                    make_graph_track_data(def_obj.key, run_id),
-                    1,
+                    failed_td,
+                    int((time.monotonic() - start_time) * 1000),
+                )
+                client.track(
+                    "$ld:ai:graph:invocation_failure", ld_context, failed_td, 1
                 )
             raise
         finally:

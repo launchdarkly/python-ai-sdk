@@ -20,11 +20,14 @@ from launchdarkly_ai_server import (
     LDContext,
     NativeGraphRunner,
     NativeTool,
+    RunUsage,
+    SpanUsage,
     compose_history,
     get_client,
     make_track_data,
     parse_template,
     report_usage,
+    set_error_attributes,
     set_ld_span_attributes,
     to_ld_context,
 )
@@ -49,6 +52,38 @@ except ImportError:
     _HAS_OTEL = False
 
 logger = logging.getLogger(__name__)
+
+
+def _fail_open_entries(
+    client: Any,
+    ld_context: Any,
+    graph: GraphDefinition,
+    node_run_ids: Mapping[str, str],
+    entry_usage: Mapping[str, RunUsage],
+) -> None:
+    """Ends every node entry still open when the run failed or was cancelled.
+
+    Each one tracks ``$ld:ai:generation:error`` once under that entry's own run id,
+    then the tokens its model calls had already spent, when any reported usage. An
+    entry that already ended is not here, so it keeps its success."""
+    for node_key, node_run_id in node_run_ids.items():
+        node = graph.get_node(node_key)
+        if node is None:
+            continue
+        td = make_track_data(node, graph.key, node_run_id)
+        client.track("$ld:ai:generation:error", ld_context, td, 1)
+        usage = entry_usage.get(node_key)
+        if usage is None or not usage.reported:
+            continue
+        spent = usage.total
+        if spent.input + spent.output > 0:
+            client.track(
+                "$ld:ai:tokens:total", ld_context, td, spent.input + spent.output
+            )
+        if spent.input > 0:
+            client.track("$ld:ai:tokens:input", ld_context, td, spent.input)
+        if spent.output > 0:
+            client.track("$ld:ai:tokens:output", ld_context, td, spent.output)
 
 
 def _name(value: str) -> str:
@@ -124,6 +159,10 @@ def to_litellm_agents(
         # a later entry gets a new one. Graph-level events keep the graph's run
         # id.
         node_run_ids: dict[str, str] = {graph.root.key: str(uuid.uuid4())}
+        # What each open entry's model calls spent, for a run that fails mid-node.
+        entry_usage: dict[str, RunUsage] = {}
+        # Set once the run starts at the root: before that, no node entry is open.
+        run_started = False
         raw_ld_context = options.get("context")
         ld_context = (
             to_ld_context(get_client(), raw_ld_context)
@@ -245,6 +284,7 @@ def to_litellm_agents(
                 """Ends the node's current entry: tracks its generation under the
                 entry's run id and clears the id."""
                 node_run_id = node_run_ids.pop(node_key, None)
+                entry_usage.pop(node_key, None)
                 if node_run_id is None:
                     logger.warning(
                         'Node "%s" ended without being entered; not tracking it',
@@ -281,6 +321,7 @@ def to_litellm_agents(
                     if to_key:
                         # A handoff always enters its target anew.
                         node_run_ids[to_key] = str(uuid.uuid4())
+                        entry_usage.pop(to_key, None)
                     _enter(to_agent.name)
                     if from_key and ld_context:
                         from_node = graph.get_node(from_key)
@@ -291,6 +332,22 @@ def to_litellm_agents(
                                 make_track_data(from_node, graph.key, run_id),
                                 1,
                             )
+
+                async def on_llm_end(
+                    self, context: Any, agent: Any, response: Any
+                ) -> None:
+                    # Each model call's usage, kept per node entry so a run that
+                    # fails mid-node can still report what that node spent.
+                    node_key = agent_name_to_key.get(agent.name)
+                    usage = getattr(response, "usage", None)
+                    if node_key is None or usage is None:
+                        return
+                    entry_usage.setdefault(node_key, RunUsage()).add(
+                        SpanUsage(
+                            input=int(getattr(usage, "input_tokens", 0) or 0),
+                            output=int(getattr(usage, "output_tokens", 0) or 0),
+                        )
+                    )
 
                 async def on_agent_start(self, context: Any, agent: Any) -> None:
                     node_key = agent_name_to_key.get(agent.name)
@@ -303,6 +360,8 @@ def to_litellm_agents(
             # Only the root node's `max_turns` applies. The whole graph is one `Runner.run`, and
             # the Agents SDK counts turns once for that run, across every handoff.
             root_max_turns = _model_config(graph.root.config)[1].get("max_turns")
+            # From here the root's entry is open, so a failure ends it as failed.
+            run_started = True
             result = await agents.Runner.run(
                 built[graph.root.key],
                 runner_input,
@@ -345,21 +404,28 @@ def to_litellm_agents(
                     "total": total_tokens,
                 },
             }
-        except asyncio.CancelledError:
-            if span is not None:
-                span.set_attribute("launchdarkly.run.cancelled", True)
-            raise
-        except BaseException as exc:
-            if span and isinstance(exc, Exception):
-                span.record_exception(exc)
-                span.set_status(SpanStatusCode.ERROR, str(exc))
-            if ld_context and isinstance(exc, Exception):
-                get_client().track(
-                    "$ld:ai:graph:invocation_failure",
+        except (Exception, asyncio.CancelledError) as exc:
+            # A cancelled run is a failed run, the same as for config(). The
+            # CancelledError still propagates.
+            if span:
+                if isinstance(exc, Exception):
+                    span.record_exception(exc)
+                set_error_attributes(span, exc)
+                span.set_status(SpanStatusCode.ERROR, str(exc) or type(exc).__name__)
+            if ld_context:
+                client = get_client()
+                if run_started:
+                    _fail_open_entries(
+                        client, ld_context, graph, node_run_ids, entry_usage
+                    )
+                graph_td = make_graph_track_data(graph.key, run_id)
+                client.track(
+                    "$ld:ai:graph:duration:total",
                     ld_context,
-                    make_graph_track_data(graph.key, run_id),
-                    1,
+                    graph_td,
+                    int((time.monotonic() - start_time) * 1000),
                 )
+                client.track("$ld:ai:graph:invocation_failure", ld_context, graph_td, 1)
             raise
         finally:
             if span:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
@@ -19,6 +20,7 @@ from launchdarkly_ai_server import (
     get_client,
     make_track_data,
     report_usage,
+    set_error_attributes,
     set_ld_span_attributes,
     to_ld_context,
 )
@@ -81,6 +83,33 @@ def _track(
         data.update(extra)
     client = get_client()
     client.track(name, to_ld_context(client, context), data, value)
+
+
+def _fail_open_entry(
+    context: Any,
+    node: GraphNode,
+    definition: GraphDefinition,
+    node_run_id: str,
+    stream: Any,
+) -> None:
+    """Ends the node entry that was running when the run failed or was cancelled:
+    ``$ld:ai:generation:error`` once under the entry's run id, then the tokens the
+    messages it had completed already spent, when any reported usage."""
+    _track("$ld:ai:generation:error", context, node, definition, node_run_id, 1)
+    if stream is None:
+        return
+    try:
+        usage = usage_of(stream)
+    except Exception:
+        return
+    spent_in, spent_out = usage["input_tokens"], usage["output_tokens"]
+    for key, value in (
+        ("$ld:ai:tokens:total", spent_in + spent_out),
+        ("$ld:ai:tokens:input", spent_in),
+        ("$ld:ai:tokens:output", spent_out),
+    ):
+        if value > 0:
+            _track(key, context, node, definition, node_run_id, value)
 
 
 class VercelNativeGraphOptions(TypedDict, total=False):
@@ -161,6 +190,11 @@ def to_vercel_agents(
         current = definition.root
         current_input = input_text
         final_text = ""
+        # The node entry running now, its run id, and its agent stream, so a run that
+        # fails or is cancelled mid-node can end that entry with what it had spent.
+        open_node: GraphNode | None = None
+        open_run_id = ""
+        open_stream: Any = None
         try:
             set_ld_span_attributes(
                 span,
@@ -186,6 +220,7 @@ def to_vercel_agents(
                 # Each entry into a node is its own model call, so it is tracked
                 # under its own run id; graph-level events keep the graph's.
                 node_run_id = str(uuid.uuid4())
+                open_node, open_run_id, open_stream = current, node_run_id, None
                 selected[current.key] = None
                 node_history = history if current.key == definition.root.key else None
                 messages = build_messages(
@@ -200,6 +235,7 @@ def to_vercel_agents(
                     messages=messages,
                     params=build_request_params(current.config, ai),
                 ) as stream:
+                    open_stream = stream
                     async for _ in stream:
                         pass
                 usage = usage_of(stream)
@@ -215,6 +251,7 @@ def to_vercel_agents(
                         node_run_id,
                         1,
                     )
+                open_node = None
                 target = selected[current.key]
                 if target is None:
                     break
@@ -272,21 +309,34 @@ def to_vercel_agents(
                     "total": total,
                 },
             }
-        except BaseException as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            # A cancelled run is a failed run, the same as for config(). The
+            # CancelledError still propagates.
             if isinstance(exc, Exception):
                 span.record_exception(exc)
-                span.set_status(StatusCode.ERROR, str(exc))
-                if context is not None:
-                    _track(
-                        "$ld:ai:graph:invocation_failure",
-                        context,
-                        None,
-                        definition,
-                        run_id,
-                        1,
+            set_error_attributes(span, exc)
+            span.set_status(StatusCode.ERROR, str(exc) or type(exc).__name__)
+            if context is not None:
+                if open_node is not None:
+                    _fail_open_entry(
+                        context, open_node, definition, open_run_id, open_stream
                     )
-            else:
-                span.set_attribute("launchdarkly.run.cancelled", True)
+                _track(
+                    "$ld:ai:graph:duration:total",
+                    context,
+                    None,
+                    definition,
+                    run_id,
+                    (time.monotonic() - start) * 1000,
+                )
+                _track(
+                    "$ld:ai:graph:invocation_failure",
+                    context,
+                    None,
+                    definition,
+                    run_id,
+                    1,
+                )
             raise
         finally:
             span.end()

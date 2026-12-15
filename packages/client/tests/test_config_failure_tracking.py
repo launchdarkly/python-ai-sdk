@@ -475,8 +475,8 @@ class TestAgUiStream:
 
 
 class TestOptedOutCallers:
-    """Judges and graph nodes keep their earlier tracking: only an ``Exception``
-    is a failure, and no token events are sent for one."""
+    """Judges keep their earlier tracking: only an ``Exception`` is a failure, and
+    no token events are sent for one."""
 
     async def _run(self, client: MagicMock, fn: Any) -> None:
         await _execute_and_track(

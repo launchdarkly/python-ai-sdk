@@ -425,7 +425,7 @@ A shadow runs as a plain `invoke()`, even when the served call streamed, with no
 
 Runs a multi-agent workflow defined in a LaunchDarkly agent graph flag. The SDK uses a **model-driven router**: it starts at the root node, presents outgoing edges as handoff choices to the model, and follows whichever edge the model selects. The loop terminates when the model produces a final answer, a leaf is reached, a cycle is detected, or the step cap is hit.
 
-Each node runs through the same tracked path as `config().invoke()`, so every node emits its own telemetry and judges. Graph-level `$ld:ai:graph:*` events wrap the full run.
+Each node runs through the same tracked path as `config().invoke()`, so every node emits its own telemetry and judges. Graph-level `$ld:ai:graph:*` events wrap the full run. A node that fails, is cancelled, or whose stream the caller abandons reports that failure the way a `config()` call does, including the tokens it had spent, under the node's own run id. The run then sends `$ld:ai:graph:duration:total` and `$ld:ai:graph:invocation_failure` once, and the `launchdarkly.graph` span ends ERROR with `error.type` (`cancelled`, with `launchdarkly.run.cancelled`, when a cancellation ended it). The native graph runners follow the same rules for their nodes.
 
 ```python
 import asyncio

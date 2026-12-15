@@ -452,9 +452,13 @@ once, plus the tokens the handler reported through `report_spent_usage`, and the
 same thing: ERROR with `error.type` `cancelled`. A stream the caller closes after it received
 `done` succeeded and stays successful.
 
-`graph()` is not covered yet. Its own `launchdarkly.graph` span keeps the earlier teardown, marked
-and left UNSET, and graph nodes and judges track only an `Exception` as a failure, with no token
-events.
+Graph runs follow the same rules. Each node of `graph()`, and of every native graph runner, tracks
+its own failure under its own run id: `$ld:ai:generation:error` once for a node that raised, was
+cancelled, or whose stream the caller abandoned, plus the tokens it had spent. The graph run tracks
+`$ld:ai:graph:invocation_failure` once, also for a cancellation, and its `launchdarkly.graph` span
+ends ERROR with `error.type`: the exception's class name, or `cancelled` with
+`launchdarkly.run.cancelled`. A graph stream closed after its `done` event stays successful. Judges
+keep the earlier rule: only an `Exception` is a failure, with no token events.
 
 ---
 

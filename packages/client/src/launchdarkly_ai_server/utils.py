@@ -663,12 +663,16 @@ def set_error_attributes(
 ) -> None:
     """Writes ``error.type`` and, when the error has one, ``http.response.status_code``.
 
-    *error_type* overrides the value :func:`error_type_of` derives. Sets no status and ends
-    nothing: each handler's own failure helper does that, so this is the one line every one of
-    them shares. A ``None`` span is a no-op.
+    *error_type* overrides the value :func:`error_type_of` derives. A cancellation
+    (``CancelledError``, or the ``GeneratorExit`` of an abandoned stream) also gets
+    ``launchdarkly.run.cancelled``. Sets no status and ends nothing: each handler's own failure
+    helper does that, so this is the one line every one of them shares. A ``None`` span is a
+    no-op.
     """
     if span is None:
         return
+    if error is not None and isinstance(error, (asyncio.CancelledError, GeneratorExit)):
+        span.set_attribute("launchdarkly.run.cancelled", True)
     span.set_attribute("error.type", error_type or error_type_of(error))
     status = status_code_of(error)
     if status is not None:

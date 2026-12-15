@@ -5,6 +5,7 @@ mirroring the TypeScript toLangGraph implementation.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import re
@@ -28,6 +29,7 @@ from launchdarkly_ai_server import (
     make_track_data,
     parse_template,
     report_usage,
+    set_error_attributes,
     set_ld_span_attributes,
     to_ld_context,
     tool_result_string,
@@ -190,6 +192,17 @@ def _build_node_tools(
     return result
 
 
+def _track_node_tokens(
+    client: Any, ld_context: Any, td: Any, usage: Mapping[str, int]
+) -> None:
+    if usage["total"] > 0:
+        client.track("$ld:ai:tokens:total", ld_context, td, usage["total"])
+    if usage["input"] > 0:
+        client.track("$ld:ai:tokens:input", ld_context, td, usage["input"])
+    if usage["output"] > 0:
+        client.track("$ld:ai:tokens:output", ld_context, td, usage["output"])
+
+
 def _extract_usage(msg: Any) -> dict[str, int]:
     meta = getattr(msg, "usage_metadata", None)
     if not meta:
@@ -305,6 +318,25 @@ def to_lang_graph(
             path: list[str] = []
             total_usage = {"input": 0, "output": 0, "total": 0}
             edges_from = def_obj.edges_from
+
+            def _track_node_failure(
+                node: GraphNode,
+                node_run_id: str | None,
+                node_start: float,
+                spent: Mapping[str, int] | None,
+            ) -> None:
+                """A node entry whose model call ended by an exception or a cancellation:
+                its duration and ``$ld:ai:generation:error`` under the entry's run id,
+                then the tokens it had spent, if its call had returned usage."""
+                if not ld_context or node_run_id is None:
+                    return
+                td = make_track_data(node, def_obj.key, node_run_id)
+                client = get_client()
+                dur = int((time.monotonic() - node_start) * 1000)
+                client.track("$ld:ai:duration:total", ld_context, td, dur)
+                client.track("$ld:ai:generation:error", ld_context, td, 1)
+                if spent:
+                    _track_node_tokens(client, ld_context, td, spent)
 
             # WorkflowState must reference add_messages from module-level scope.
             # With `from __future__ import annotations`, LangGraph resolves annotations
@@ -441,21 +473,29 @@ def to_lang_graph(
                         chat_model.bind_tools(all_tools) if all_tools else chat_model
                     )
 
-                    result_msg = await bound.ainvoke(full_messages)
-                    routing["first"] = next(
-                        (
+                    # Read as soon as the call returns, so a node that fails after the
+                    # provider billed it still reports what it spent.
+                    spent: dict[str, int] | None = None
+                    try:
+                        result_msg = await bound.ainvoke(full_messages)
+                        usage = _extract_usage(result_msg)
+                        spent = usage
+                        routing["first"] = next(
+                            (
+                                tc.get("id")
+                                for tc in getattr(result_msg, "tool_calls", None) or []
+                                if tc.get("name", "").startswith("transfer_to_")
+                            ),
+                            None,
+                        )
+                        routing["handed_off"] = False
+                        routing["call_ids"] = {
                             tc.get("id")
                             for tc in getattr(result_msg, "tool_calls", None) or []
-                            if tc.get("name", "").startswith("transfer_to_")
-                        ),
-                        None,
-                    )
-                    routing["handed_off"] = False
-                    routing["call_ids"] = {
-                        tc.get("id")
-                        for tc in getattr(result_msg, "tool_calls", None) or []
-                    }
-                    usage = _extract_usage(result_msg)
+                        }
+                    except (Exception, asyncio.CancelledError):
+                        _track_node_failure(_node, routing["run_id"], node_start, spent)
+                        raise
                     total_usage["input"] += usage["input"]
                     total_usage["output"] += usage["output"]
                     total_usage["total"] += usage["total"]
@@ -466,18 +506,7 @@ def to_lang_graph(
                         client = get_client()
                         client.track("$ld:ai:duration:total", ld_context, td, dur)
                         client.track("$ld:ai:generation:success", ld_context, td, 1)
-                        if usage["total"] > 0:
-                            client.track(
-                                "$ld:ai:tokens:total", ld_context, td, usage["total"]
-                            )
-                        if usage["input"] > 0:
-                            client.track(
-                                "$ld:ai:tokens:input", ld_context, td, usage["input"]
-                            )
-                        if usage["output"] > 0:
-                            client.track(
-                                "$ld:ai:tokens:output", ld_context, td, usage["output"]
-                            )
+                        _track_node_tokens(client, ld_context, td, usage)
 
                     return {"messages": [result_msg]}
 
@@ -589,16 +618,27 @@ def to_lang_graph(
             if span:
                 span.set_status(SpanStatusCode.OK)
             return {"response": final_output, "usage": total_usage}
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            # A cancelled run is a failed run: the same invocation_failure, and the span ends
+            # ERROR with error.type cancelled and launchdarkly.run.cancelled. The
+            # CancelledError still propagates.
             if span:
-                span.record_exception(exc)
-                span.set_status(SpanStatusCode.ERROR, str(exc))
+                if isinstance(exc, Exception):
+                    span.record_exception(exc)
+                set_error_attributes(span, exc)
+                span.set_status(SpanStatusCode.ERROR, str(exc) or "cancelled")
             if ld_context:
-                get_client().track(
-                    "$ld:ai:graph:invocation_failure",
+                # Duration then failure, as core graph() and the other runners send them.
+                failed_td = make_graph_track_data(def_obj.key, run_id)
+                client = get_client()
+                client.track(
+                    "$ld:ai:graph:duration:total",
                     ld_context,
-                    make_graph_track_data(def_obj.key, run_id),
-                    1,
+                    failed_td,
+                    int((time.monotonic() - start_time) * 1000),
+                )
+                client.track(
+                    "$ld:ai:graph:invocation_failure", ld_context, failed_td, 1
                 )
             raise
         finally:

@@ -598,7 +598,9 @@ The tokens a failed or cancelled call had already spent are still reported: a st
 usage and then errored, or an agent run whose first turn succeeded and whose second failed, sends
 its `$ld:ai:tokens:*` events once, alongside the error, and the root span carries that usage. A call
 that failed before any usage was reported sends no token events. Shadow requests follow the same
-rules under their `$ld:ai-shadow:` keys.
+rules under their `$ld:ai-shadow:` keys, and so does each node of a graph run, under the node's own
+run id. A graph run that fails or is cancelled sends `$ld:ai:graph:invocation_failure` once and its
+`launchdarkly.graph` span carries the same `error.type`.
 
 ### Graph runs
 

@@ -589,6 +589,14 @@ class TestSetErrorAttributes:
         span = FakeSpan()
         set_error_attributes(span, asyncio.CancelledError())
         assert span.attributes["error.type"] == "cancelled"
+        assert span.attributes["launchdarkly.run.cancelled"] is True
+
+    def test_an_ordinary_failure_is_not_marked_cancelled(self) -> None:
+        from launchdarkly_ai_server import set_error_attributes
+
+        span = FakeSpan()
+        set_error_attributes(span, RuntimeError())
+        assert "launchdarkly.run.cancelled" not in span.attributes
 
     def test_writes_the_http_status_when_the_error_has_one(self) -> None:
         from launchdarkly_ai_server import set_error_attributes
