@@ -515,8 +515,8 @@ class TestRows:
         assert result.allowed_tools == ["mcp__tools__add", "Read"]
 
     async def test_a_built_in_sharing_an_mcp_tools_name_stays_offered(self) -> None:
-        """``Read`` selects the built-in and the code's ``mcp__files__Read`` alike;
-        the built-in is still offered."""
+        """``Read`` is the own name of a built-in, so it selects the built-in only:
+        the code's ``mcp__files__Read`` is not pre-approved and is disallowed."""
         _client(
             _variation(
                 "b",
@@ -524,8 +524,9 @@ class TestRows:
             )
         )
         result = await _resolve(_code_options(allowed_tools=["mcp__files__Read"]))
-        assert result.allowed_tools == ["mcp__files__Read"]
+        assert result.allowed_tools == []
         assert result.tools == ["Read"]
+        assert result.disallowed_tools == ["mcp__files__Read"]
 
     async def test_no_tools_field_leaves_the_codes_tools(self) -> None:
         _client(_variation("b"))
@@ -545,12 +546,27 @@ class TestRows:
         )
         assert (await _resolve()).system_prompt == "From messages."
 
+    async def test_an_empty_system_message_defines_an_empty_system_prompt(
+        self,
+    ) -> None:
+        _client(
+            _variation(
+                "b",
+                instructions="",
+                messages=[{"role": "system", "content": ""}],
+            )
+        )
+        assert (await _resolve()).system_prompt == ""
+
     async def test_only_non_system_messages_keep_the_codes(self) -> None:
         _client(
             _variation(
                 "b",
                 instructions="",
-                messages=[{"role": "user", "content": "An example."}],
+                messages=[
+                    {"role": "user", "content": "An example."},
+                    {"role": "assistant", "content": "An answer."},
+                ],
             )
         )
         assert (await _resolve()).system_prompt == CODE_PROMPT
@@ -1455,3 +1471,84 @@ class TestToolKeys:
         if "allowed_tools" in enable:
             assert "Skill" in options.allowed_tools
         assert not await _deny_of(options, "Skill", tmp_path)
+
+    @pytest.mark.parametrize("tools", [None, ["Read", "Bash"]])
+    async def test_skills_keep_skill_offered_when_the_selection_omits_it(
+        self, tools: list[str] | None, tmp_path: Path
+    ) -> None:
+        """With skills enabled, ``Skill`` is added to ``tools`` (for an unset
+        ``tools`` and for an explicit list that omits it), never disallowed, never
+        denied, and ``allowed_tools`` and ``skills`` stay as the code set them."""
+        _client(_selecting("Read"))
+        code = _code_options(allowed_tools=["Read"], skills="all", tools=tools)
+        options = await _resolve(code)
+        assert options.tools == ["Read", "Skill"]
+        assert options.disallowed_tools == ([] if tools is None else ["Bash"])
+        assert options.allowed_tools == ["Read"]
+        assert options.skills == "all"
+        assert not await _deny_of(options, "Skill", tmp_path)
+        assert code.tools == tools
+
+    @pytest.mark.parametrize("with_mcp", [False, True])
+    async def test_a_built_in_key_selects_only_the_built_in(
+        self, with_mcp: bool, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """``Read`` is the own name of a built-in and the short name of
+        ``mcp__files__Read``: the exact own name wins, the MCP tool is selectable
+        only by its qualified key, and the clash is logged once."""
+        servers = {"files": _server("files", "Read", "write")} if with_mcp else {}
+        _client(_selecting("Read"))
+        with caplog.at_level(logging.WARNING):
+            options = await _resolve(
+                _code_options(allowed_tools=["Read"], mcp_servers=servers)
+            )
+            await _resolve(_code_options(allowed_tools=["Read"], mcp_servers=servers))
+        assert options.tools == ["Read"]
+        assert options.allowed_tools == ["Read"]
+        assert not await _deny_of(options, "Read", tmp_path)
+        clashes = [r for r in caplog.records if "name of a built-in" in r.message]
+        if with_mcp:
+            assert "mcp__files__Read" in options.disallowed_tools
+            assert await _deny_of(options, "mcp__files__Read", tmp_path)
+            assert len(clashes) == 1
+        else:
+            assert options.disallowed_tools == []
+            assert clashes == []
+
+    async def test_a_qualified_key_selects_the_mcp_tool_sharing_a_built_ins_name(
+        self, tmp_path: Path
+    ) -> None:
+        servers = {"files": _server("files", "Read")}
+        _client(_selecting("mcp__files__Read"))
+        options = await _resolve(
+            _code_options(allowed_tools=["Read"], mcp_servers=servers)
+        )
+        assert not await _deny_of(options, "mcp__files__Read", tmp_path)
+        assert await _deny_of(options, "Read", tmp_path)
+        assert "Read" in options.disallowed_tools
+        assert "mcp__files__Read" not in options.disallowed_tools
+
+    async def test_unlisted_servers_keep_pre_approvals_by_short_name(self) -> None:
+        """Stdio servers' tools cannot be listed. Each qualified ``allowed_tools``
+        entry whose short name is a selected key stays, also when two servers
+        share the short name; the others are dropped."""
+        stdio = {"type": "stdio", "command": "true"}
+        _client(_selecting("read", "write"))
+        options = await _resolve(
+            _code_options(
+                allowed_tools=[
+                    "mcp__files__read",
+                    "mcp__files__write",
+                    "mcp__files__delete",
+                    "mcp__db__read",
+                    "mcp__db__drop",
+                ],
+                mcp_servers={"files": stdio, "db": stdio},
+            )
+        )
+        assert options.allowed_tools == [
+            "mcp__files__read",
+            "mcp__files__write",
+            "mcp__db__read",
+        ]
+        assert options.disallowed_tools == ["mcp__files__delete", "mcp__db__drop"]

@@ -306,13 +306,51 @@ def _qualified(name: str) -> tuple[str, str] | None:
     return (server, tool) if sep and server and tool else None
 
 
-async def _mcp_tools(options: ClaudeAgentOptions) -> dict[str, set[str]]:
+#: Claude Code's own tool names (checked against 2.1.316). A variation key that is
+#: one of them, or a name the code offers unqualified, is the own name of a
+#: built-in: it selects the built-in only, never an MCP tool with that short name.
+_BUILT_INS = frozenset(
+    {
+        "Agent",
+        "AskUserQuestion",
+        "Bash",
+        "BashOutput",
+        "Edit",
+        "EnterPlanMode",
+        "ExitPlanMode",
+        "Glob",
+        "Grep",
+        "KillShell",
+        "ListMcpResourcesTool",
+        "LSP",
+        "MultiEdit",
+        "NotebookEdit",
+        "Read",
+        "ReadMcpResourceTool",
+        "Skill",
+        "SlashCommand",
+        "Task",
+        "TaskOutput",
+        "TaskStop",
+        "TodoWrite",
+        "ToolSearch",
+        "WebFetch",
+        "WebSearch",
+        "Write",
+    }
+)
+
+
+async def _mcp_tools(
+    options: ClaudeAgentOptions,
+) -> tuple[dict[str, set[str]], set[str]]:
     """The code's MCP tools by short name: each short name with the qualified
-    ``mcp__<server>__<tool>`` names it has. Read from the tools of the code's
-    in-process SDK MCP servers (listed through the server, best effort) and from
-    every qualified name the code lists in ``allowed_tools``, ``tools`` or
-    ``disallowed_tools``."""
+    ``mcp__<server>__<tool>`` names it has, and the servers whose tools were
+    listed. Read from the tools of the code's in-process SDK MCP servers (listed
+    through the server, best effort) and from every qualified name the code lists
+    in ``allowed_tools``, ``tools`` or ``disallowed_tools``."""
     index: dict[str, set[str]] = {}
+    listed_servers: set[str] = set()
 
     def add(qualified: str) -> None:
         parts = _qualified(qualified)
@@ -339,9 +377,10 @@ async def _mcp_tools(options: ClaudeAgentOptions) -> dict[str, set[str]]:
             listed = await handler(mcp_types.ListToolsRequest(method="tools/list"))
             for tool in getattr(getattr(listed, "root", listed), "tools", []) or []:
                 add(f"mcp__{server_name}__{tool.name}")
+            listed_servers.add(str(server_name))
         except Exception:
             logger.debug("Could not list the tools of MCP server %r", server_name)
-    return index
+    return index, listed_servers
 
 
 class _ToolSelection:
@@ -349,10 +388,13 @@ class _ToolSelection:
 
     A variation key selects a built-in by its name, and a custom tool on the code's
     MCP servers by its short ``<tool>`` name or its qualified
-    ``mcp__<server>__<tool>`` name. A short name two servers define is ambiguous:
-    it selects neither, and only a qualified key does (logged once). When the code
-    enables skills, ``Skill`` stays selected, so a selection never turns skills
-    off."""
+    ``mcp__<server>__<tool>`` name. The exact own name wins: a key that is the own
+    name of a built-in (``Read``) selects the built-in only, and an MCP tool with
+    that short name (``mcp__files__Read``) is selected only by its qualified key
+    (logged once). A short name two servers define is ambiguous: it selects
+    neither, and only a qualified key does (logged once). When the code enables
+    skills, ``Skill`` stays selected and offered, so a selection never turns
+    skills off."""
 
     def __init__(
         self,
@@ -362,13 +404,37 @@ class _ToolSelection:
         *,
         config_key: str,
         variation_key: str | None,
+        listed_servers: set[str] | None = None,
     ) -> None:
         self.options = options
         self.keys = keys
         self.mcp_tools = mcp_tools
+        self.listed_servers = listed_servers or set()
         self.skills = _offers_skill(options)
+        own = {
+            str(n)
+            for n in [
+                *(options.allowed_tools or []),
+                *(options.tools if isinstance(options.tools, list) else []),
+            ]
+            if _qualified(str(n)) is None
+        }
+        self.built_in_keys = {k for k in keys if k in _BUILT_INS or k in own}
         for key in sorted(keys):
-            if len(mcp_tools.get(key, ())) > 1:
+            if key in self.built_in_keys and mcp_tools.get(key):
+                _log_once(
+                    logging.WARNING,
+                    (config_key, "built_in_tool_key", variation_key, key),
+                    "Tool key %r of variation %r of AI Config %r is the name of a "
+                    "built-in tool and selects only the built-in, not the MCP "
+                    "tool(s) %s. Use the qualified mcp__<server>__<tool> key to "
+                    "select an MCP tool",
+                    key,
+                    variation_key,
+                    config_key,
+                    ", ".join(sorted(mcp_tools[key])),
+                )
+            elif len(mcp_tools.get(key, ())) > 1:
                 _log_once(
                     logging.WARNING,
                     (config_key, "ambiguous_tool", variation_key, key),
@@ -390,11 +456,25 @@ class _ToolSelection:
         if parts is None:
             return False
         short = parts[1]
-        if short not in self.keys:
+        if short not in self.keys or short in self.built_in_keys:
             return False
         # The short key selects this tool only when no other server has one by
         # that name.
         return self.mcp_tools.get(short, {name}) <= {name}
+
+    def pre_approved(self, name: str) -> bool:
+        """Whether a code ``allowed_tools`` entry stays: a selected one, or a
+        qualified entry on a server whose tools could not be listed whose short
+        name is a selected key. The ``PreToolUse`` hook still decides each call."""
+        if self.selected(name):
+            return True
+        parts = _qualified(name)
+        return (
+            parts is not None
+            and parts[0] not in self.listed_servers
+            and parts[1] in self.keys
+            and parts[1] not in self.built_in_keys
+        )
 
     def denied(self, name: str) -> bool:
         """A tool call the selection refuses: any tool outside it that the code
@@ -415,7 +495,7 @@ class _ToolSelection:
         allowed = list(options.allowed_tools or [])
         code_tools = list(options.tools) if isinstance(options.tools, list) else []
         changes: dict[str, Any] = {
-            "allowed_tools": [name for name in allowed if self.selected(name)]
+            "allowed_tools": [name for name in allowed if self.pre_approved(name)]
         }
         # ``allowed_tools`` only pre-approves a tool; it stays offered to the
         # model. So every code tool the variation does not select is also
@@ -426,7 +506,7 @@ class _ToolSelection:
         unselected = [
             name
             for name in dict.fromkeys([*allowed, *code_tools, *mcp_names])
-            if not self.selected(name)
+            if not self.selected(name) and name not in changes["allowed_tools"]
         ]
         disallowed = list(options.disallowed_tools or [])
         changes["disallowed_tools"] = disallowed + [
@@ -434,6 +514,10 @@ class _ToolSelection:
         ]
         if isinstance(options.tools, list):
             changes["tools"] = [name for name in code_tools if self.selected(name)]
+            if self.skills and "Skill" not in changes["tools"]:
+                # The code enables skills: ``Skill`` is offered whatever the
+                # variation selects, even when the code's list omits it.
+                changes["tools"].append("Skill")
         else:
             # No list (unset, or a preset): Claude Code would offer its default
             # built-in tools, which the selection could not otherwise remove. The
@@ -480,12 +564,14 @@ async def _tool_selection(
     config_tools = config.get("tools")
     if not isinstance(config_tools, Mapping):
         return None
+    mcp_tools, listed_servers = await _mcp_tools(options)
     return _ToolSelection(
         options,
         {str(k) for k in config_tools},
-        await _mcp_tools(options),
+        mcp_tools,
         config_key=config_key,
         variation_key=variation_key,
+        listed_servers=listed_servers,
     )
 
 

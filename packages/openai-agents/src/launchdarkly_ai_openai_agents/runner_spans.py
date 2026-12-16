@@ -47,8 +47,8 @@ _AGENTS_DIR = ""
 
 
 class _Call:
-    """One wrapped ``Runner.run`` / ``run_streamed`` call, and the tracked runs in
-    it. Its runs' judges and shadows start when the call settles."""
+    """One wrapped ``Runner.run`` / ``run_sync`` / ``run_streamed`` call, and the
+    tracked runs in it. Its runs' judges and shadows start when the call settles."""
 
     def __init__(self) -> None:
         self.runs: list[Any] = []
@@ -83,28 +83,43 @@ def join_call(run: Any) -> bool:
 
 
 def _wrap_runner() -> None:
-    """Wraps ``Runner.run`` and ``Runner.run_streamed`` once, as the TypeScript SDK
-    does: each call is a scope whose end (return, raise, or the streamed run's task
-    finishing) releases the judges and shadows of the tracked runs in it."""
+    """Wraps ``Runner.run``, ``Runner.run_sync`` and ``Runner.run_streamed`` once,
+    as the TypeScript SDK wraps ``Runner.run``. The three are separate classmethods
+    that each delegate to the default ``AgentRunner``, so none calls another. Each
+    call is a scope whose end releases the judges and shadows of the tracked runs in
+    it: a return or a raise, or, for a streamed run, its stream completing."""
     from agents import Runner
 
-    run_method = Runner.__dict__.get("run")
-    streamed_method = Runner.__dict__.get("run_streamed")
-    if getattr(run_method, "_launchdarkly_wrapped", False):
+    names = ("run", "run_sync", "run_streamed")
+    methods = {name: Runner.__dict__.get(name) for name in names}
+    if getattr(methods["run"], "_launchdarkly_wrapped", False):
         return
-    if not (
-        isinstance(run_method, classmethod) and isinstance(streamed_method, classmethod)
-    ):
-        logger.warning("Runner.run is not a classmethod; judges wait for their bound")
+    if not all(isinstance(m, classmethod) for m in methods.values()):
+        logger.warning(
+            "Runner.run, run_sync or run_streamed is not a classmethod; judges "
+            "wait for their bound"
+        )
         return
-    run_fn = run_method.__func__
-    streamed_fn = streamed_method.__func__
+    run_fn = methods["run"].__func__  # type: ignore[union-attr]
+    sync_fn = methods["run_sync"].__func__  # type: ignore[union-attr]
+    streamed_fn = methods["run_streamed"].__func__  # type: ignore[union-attr]
 
     async def run(cls: Any, *args: Any, **kwargs: Any) -> Any:
         call = _Call()
         token = _CALL.set(call)
         try:
             return await run_fn(cls, *args, **kwargs)
+        finally:
+            _CALL.reset(token)
+            call.settle()
+
+    def run_sync(cls: Any, *args: Any, **kwargs: Any) -> Any:
+        # The default runner schedules its run as a task on the thread's default
+        # loop, which copies this context, so the run's hooks see the call.
+        call = _Call()
+        token = _CALL.set(call)
+        try:
+            return sync_fn(cls, *args, **kwargs)
         finally:
             _CALL.reset(token)
             call.settle()
@@ -119,22 +134,55 @@ def _wrap_runner() -> None:
             raise
         finally:
             _CALL.reset(token)
-        task = getattr(result, "run_loop_task", None)
-        if task is None:
+        try:
+            _settle_when_streamed(result, call)
+        except Exception:
+            logger.debug("Could not watch a streamed run's end", exc_info=True)
             call.settle()
-        else:
-            task.add_done_callback(lambda _task: call.settle())
         return result
 
-    for name, fn in (("run", run), ("run_streamed", run_streamed)):
+    for name, fn in (
+        ("run", run),
+        ("run_sync", run_sync),
+        ("run_streamed", run_streamed),
+    ):
         method = classmethod(fn)
         method._launchdarkly_wrapped = True  # type: ignore[attr-defined]
         setattr(Runner, name, method)
 
 
+def _settle_when_streamed(result: Any, call: _Call) -> None:
+    """Settles *call* when the streamed run's stream completes: when the app's
+    ``stream_events()`` iteration ends, once the run loop has finished. A run whose
+    stream nobody is reading settles when its run loop finishes."""
+    task = getattr(result, "run_loop_task", None)
+    if task is None:
+        call.settle()
+        return
+    reading = [0]
+
+    def settle_if_idle(*_: Any) -> None:
+        if reading[0] == 0 and task.done():
+            call.settle()
+
+    original = result.stream_events
+
+    async def stream_events() -> Any:
+        reading[0] += 1
+        try:
+            async for event in original():
+                yield event
+        finally:
+            reading[0] -= 1
+            settle_if_idle()
+
+    result.stream_events = stream_events
+    task.add_done_callback(settle_if_idle)
+
+
 def install() -> None:
     """Wraps the span classes' ``finish``, the Runner's span error helper, and
-    ``Runner.run`` / ``run_streamed``, once."""
+    ``Runner.run`` / ``run_sync`` / ``run_streamed``, once."""
     global _installed, _AGENTS_DIR
     if _installed:
         return

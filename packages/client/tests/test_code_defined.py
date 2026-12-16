@@ -710,6 +710,23 @@ class TestReviewFindings:
         result = await _resolve(code_prompt)
         assert result.prompt == served
 
+    async def test_an_empty_system_message_defines_an_empty_string_prompt(
+        self,
+    ) -> None:
+        """A ``system`` message counts as defining a prompt even when its text is
+        empty: the string prompt becomes the empty string."""
+        _client(
+            _variation(
+                "b",
+                instructions="",
+                messages=[
+                    {"role": "system", "content": ""},
+                    {"role": "user", "content": "An example."},
+                ],
+            )
+        )
+        assert (await _resolve(CODE_PROMPT)).prompt == ""
+
     async def test_only_non_system_messages_keep_a_string_prompt(self) -> None:
         """A string prompt can take only system messages (§10.2): a variation whose
         messages are all non-system defines no instruction text."""
@@ -717,13 +734,17 @@ class TestReviewFindings:
             _variation(
                 "b",
                 instructions="",
-                messages=[{"role": "user", "content": "An example."}],
+                messages=[
+                    {"role": "user", "content": "An example."},
+                    {"role": "assistant", "content": "An answer."},
+                ],
             )
         )
         assert (await _resolve(CODE_PROMPT)).prompt == CODE_PROMPT
         listed = [{"role": "system", "content": CODE_PROMPT}]
         assert (await _resolve(listed)).prompt == [
-            {"role": "user", "content": "An example."}
+            {"role": "user", "content": "An example."},
+            {"role": "assistant", "content": "An answer."},
         ]
 
     async def test_a_tracking_error_after_a_successful_call_keeps_the_success(

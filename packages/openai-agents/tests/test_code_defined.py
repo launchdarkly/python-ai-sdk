@@ -674,12 +674,25 @@ class TestMapping:
         )
         assert (await _resolve()).instructions == "From messages."
 
+    async def test_an_empty_system_message_defines_empty_instructions(self) -> None:
+        _client(
+            _variation(
+                "b",
+                instructions="",
+                messages=[{"role": "system", "content": ""}],
+            )
+        )
+        assert (await _resolve()).instructions == ""
+
     async def test_only_non_system_messages_keep_the_codes(self) -> None:
         _client(
             _variation(
                 "b",
                 instructions="",
-                messages=[{"role": "user", "content": "An example."}],
+                messages=[
+                    {"role": "user", "content": "An example."},
+                    {"role": "assistant", "content": "An answer."},
+                ],
             )
         )
         assert (await _resolve()).instructions == CODE_PROMPT
@@ -2394,6 +2407,15 @@ class TestReviewFindings:
         reference to the copy and collects it (the copy released mid-run), with the
         ``Runner.run`` task span hidden. Returns the shadow calls and the time the
         call returned."""
+        holder, calls, run_config = await self._handoff_setup(monkeypatch, **resolve)
+        await run(holder[0], "hi", run_config=run_config)
+        return calls, time.monotonic()
+
+    async def _handoff_setup(
+        self, monkeypatch: pytest.MonkeyPatch, **resolve: Any
+    ) -> tuple[list[Any], list[Any], Any]:
+        """The copy of :meth:`_handoff_run` in a one-item list, the shadow calls,
+        and the run config to run it with."""
         from launchdarkly_ai_openai_agents import runner_spans
 
         monkeypatch.setattr(runner_spans, "_task_span_above", lambda span: None)
@@ -2420,8 +2442,7 @@ class TestReviewFindings:
 
         provider.script = script  # type: ignore[method-assign]
         provider.delay = 0.05
-        await run(holder[0], "hi", run_config=_run_config(provider))
-        return calls, time.monotonic()
+        return holder, calls, _run_config(provider)
 
     async def test_a_wrapped_runner_call_holds_shadows_until_it_returns(
         self, monkeypatch: pytest.MonkeyPatch
@@ -2432,6 +2453,63 @@ class TestReviewFindings:
         assert calls == []
         await _settle()
         assert len(calls) == 1 and calls[0][0] >= returned
+
+    async def test_a_streamed_call_holds_shadows_until_its_stream_completes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``Runner.run_streamed`` does not call ``Runner.run``, and is wrapped on
+        its own. The app reads the stream slowly, so the run loop ends well before
+        the stream does: the shadow starts only once the stream has completed."""
+        finished: list[float] = []
+
+        async def run(agent: Any, input: Any, **kwargs: Any) -> None:
+            result = Runner.run_streamed(agent, input, **kwargs)
+            async for _event in result.stream_events():
+                await asyncio.sleep(0.01)
+            assert result.run_loop_task is not None and result.run_loop_task.done()
+            finished.append(time.monotonic())
+
+        calls, _ = await self._handoff_run(monkeypatch, run, run_timeout_seconds=30.0)
+        assert calls == []
+        await _settle()
+        assert len(calls) == 1 and calls[0][0] >= finished[0]
+        assert calls[0][0] - finished[0] < 1.0
+
+    async def test_an_unread_streamed_call_settles_when_its_run_loop_ends(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def run(agent: Any, input: Any, **kwargs: Any) -> None:
+            result = Runner.run_streamed(agent, input, **kwargs)
+            assert result.run_loop_task is not None
+            await asyncio.wait([result.run_loop_task])
+
+        calls, returned = await self._handoff_run(
+            monkeypatch, run, run_timeout_seconds=30.0
+        )
+        await _settle()
+        assert len(calls) == 1 and calls[0][0] - returned < 1.0
+
+    def test_a_run_sync_call_holds_shadows_until_it_returns(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``Runner.run_sync`` does not call ``Runner.run``, and is wrapped on its
+        own: nothing starts before it returns, and the shadow starts the next time
+        the loop runs, not at ``run_timeout_seconds``."""
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            holder, calls, run_config = loop.run_until_complete(
+                self._handoff_setup(monkeypatch, run_timeout_seconds=30.0)
+            )
+            Runner.run_sync(holder[0], "hi", run_config=run_config)
+            returned = time.monotonic()
+            assert calls == []
+            loop.run_until_complete(_settle())
+            assert len(calls) == 1
+            assert returned <= calls[0][0] < returned + 1.0
+        finally:
+            asyncio.set_event_loop(None)
+            loop.close()
 
     async def test_an_unwrapped_runner_holds_shadows_until_the_run_timeout(
         self, monkeypatch: pytest.MonkeyPatch
