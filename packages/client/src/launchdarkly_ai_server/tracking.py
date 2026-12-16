@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import os
 import time
@@ -173,11 +174,16 @@ def wrap_tool_handlers(
                 # invoke share the same surface; an async wrapper would leave `chosen` empty).
                 if tool_name.startswith(HANDOFF_TOOL_PREFIX):
 
+                    @functools.wraps(original)
                     def handoff_wrapper(*args: Any, **kwargs: Any) -> Any:
                         return original(*args, **kwargs)
 
+                    # wraps does not copy Signature; adapters that sniff mapping-style
+                    # handlers (e.g. ADK adapt_handler) need the original shape.
+                    handoff_wrapper.__signature__ = inspect.signature(original)
                     return handoff_wrapper
 
+                @functools.wraps(original)
                 async def wrapper(*args: Any, **kwargs: Any) -> Any:
                     get_client().track(
                         "$ld:ai:tool_call",
@@ -188,6 +194,7 @@ def wrap_tool_handlers(
                     result = original(*args, **kwargs)
                     return await result if inspect.isawaitable(result) else result
 
+                wrapper.__signature__ = inspect.signature(original)
                 return wrapper
 
             wrapped[name] = _make_regular_wrapper(name, fn)

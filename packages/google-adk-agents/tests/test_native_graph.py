@@ -225,6 +225,43 @@ class TestToAdkAgents:
         )
         assert tool_call.args[2]["toolKey"] == "lookup"
 
+    async def test_mapping_style_node_tool_with_context(self) -> None:
+        """wrap_tool_handlers must keep the original signature so adapt_handler
+        still packs ADK kwargs into a mapping for ``(args)`` handlers."""
+        graph = _graph()
+        graph.root.config["tools"] = {
+            "lookup": {
+                "name": "lookup",
+                "description": "find",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"q": {"type": "string"}},
+                },
+            }
+        }
+
+        def lookup(args: dict[str, Any]) -> str:
+            return str(args["q"])
+
+        tracker = MagicMock()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(native_mod, "get_client", lambda: tracker)
+            patch.setattr("launchdarkly_ai_server.lifecycle._client", tracker)
+            await _adapter(
+                graph,
+                tool_handlers={"lookup": lookup},
+                context={"kind": "user", "key": "user-1"},
+            ).invoke("hi")
+            tool = next(item for item in _FakeTool.created if item.name == "lookup")
+            # ADK invokes with schema keywords; mapping handlers expect one dict.
+            result = tool.func(q="x")
+            if asyncio.iscoroutine(result):
+                result = await result
+            assert result == "x"
+        assert "$ld:ai:tool_call" in [
+            call.args[0] for call in tracker.track.call_args_list
+        ]
+
     async def test_capture_content_wires_telemetry_plugin(self) -> None:
         await _adapter(_graph(), capture_content=True).invoke("hi")
         assert _FakeRunner.created
