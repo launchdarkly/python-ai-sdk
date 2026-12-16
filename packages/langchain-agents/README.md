@@ -120,6 +120,8 @@ Converts a `resolve_graph()` result into a framework-native LangGraph `StateGrap
 
 Without a `model_factory`, each node gets the same model the handler builds for that node's config, chosen by its `provider.name`, so one graph can mix providers. A node's provider needs its extra installed, as in [Installation](#installation).
 
+If a node fails, is cancelled, or the caller stops reading the run, that node reports the failure and the tokens it had already spent under its own run id. Nodes that already finished keep their success, and the graph run sends `$ld:ai:graph:invocation_failure` once, even for a cancellation.
+
 ```python
 import asyncio
 from launchdarkly_ai_server import resolve_graph
