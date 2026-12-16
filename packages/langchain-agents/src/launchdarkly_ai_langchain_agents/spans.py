@@ -196,9 +196,15 @@ def mark_ok(span: Any) -> None:
     span.set_status(SpanStatusCode.OK)
 
 
-def fail_span(span: Any, error: BaseException, tracker: set[int] | None = None) -> None:
-    """Records the exception, sets ERROR with ``error.type`` (and the HTTP status, when the error
-    has one), and ends the span.
+def fail_span(
+    span: Any,
+    error: BaseException,
+    tracker: set[int] | None = None,
+    *,
+    error_type: str | None = None,
+) -> None:
+    """Records the exception, sets ERROR with ``error.type`` (and the HTTP
+    status, when the error has one), and ends the span.
 
     *tracker* is passed only from the streaming path, where a ``finally`` may race this to the same
     span; elsewhere there is exactly one end and the tracker is unnecessary.
@@ -206,7 +212,7 @@ def fail_span(span: Any, error: BaseException, tracker: set[int] | None = None) 
     if span is None:
         return
     span.record_exception(error)
-    _set_error_attributes(span, error)
+    _set_error_attributes(span, error, error_type=error_type)
     span.set_status(SpanStatusCode.ERROR, str(error))
     if tracker is not None:
         end_span_once(span, tracker)
@@ -428,7 +434,7 @@ class SpanCallbackHandler(AsyncCallbackHandler):
             )
             succeed_span(span)
         except Exception as exc:
-            fail_span(span, exc)
+            fail_span(span, exc, error_type="tool_error")
             raise
 
     async def on_tool_error(
@@ -438,14 +444,14 @@ class SpanCallbackHandler(AsyncCallbackHandler):
         span = self.tool_spans.pop(key, None)
         if span is None:
             return
-        fail_span(span, error)
+        fail_span(span, error, error_type="tool_error")
 
     def close_open_spans(self, error: BaseException) -> None:
         """Fails every span this run opened but never closed, for the caller's failure path."""
         for span in self.model_spans.values():
             fail_span(span, error)
         for span in self.tool_spans.values():
-            fail_span(span, error)
+            fail_span(span, error, error_type="tool_error")
         self.model_spans.clear()
         self.tool_spans.clear()
 

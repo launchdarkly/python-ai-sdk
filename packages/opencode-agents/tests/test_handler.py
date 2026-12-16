@@ -921,15 +921,16 @@ async def test_failed_tool_span(
     assert tool.attributes["gen_ai.tool.name"] == "bash"
     assert tool.attributes["gen_ai.tool.call.id"] == "c1"
     assert tool.attributes["error.type"] == "tool_error"
+    assert [event.name for event in tool.events] == ["exception"]
+    # An ERROR tool span never carries a result, even with content capture on.
+    assert "gen_ai.tool.call.result" not in tool.attributes
+    assert error not in str(dict(tool.attributes))
     if capture_content:
-        assert tool.attributes["gen_ai.tool.call.result"] == error
         assert json.loads(tool.attributes["gen_ai.tool.call.arguments"]) == {
             "query": "example"
         }
     else:
-        assert "gen_ai.tool.call.result" not in tool.attributes
         assert "gen_ai.tool.call.arguments" not in tool.attributes
-        assert error not in str(dict(tool.attributes))
 
 
 async def test_failed_tool_span_without_error_detail(
@@ -977,6 +978,111 @@ async def test_failed_tool_span_without_error_detail(
     assert json.loads(tool.attributes["gen_ai.tool.call.arguments"]) == {
         "query": "example"
     }
+
+
+def _otel_exporter(monkeypatch: pytest.MonkeyPatch) -> Any:
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from launchdarkly_ai_opencode_agents import spans as span_module
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(span_module.trace, "get_tracer", provider.get_tracer)
+    return exporter
+
+
+async def test_run_failing_with_a_tool_call_open_labels_the_span_tool_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opentelemetry.trace import StatusCode
+
+    exporter = _otel_exporter(monkeypatch)
+    handler, _script = playing(
+        [
+            assistant_open("m1"),
+            # Text first: the reducer holds a tool part until its message's text opens.
+            text_delta("m1", "p1", "Hi"),
+            tool_part("c1", "running", raw_input={"query": "example"}),
+            {
+                "type": "session.error",
+                "properties": {"error": {"name": "ProviderAuthError", "data": {}}},
+            },
+        ],
+        capture_content=True,
+    )
+    with pytest.raises(OpenCodeSessionError):
+        async for _event in await handler.stream({}, "hi", None, None):
+            pass
+    spans = exporter.get_finished_spans()
+
+    (tool,) = [span for span in spans if span.name == "execute_tool bash"]
+    assert tool.end_time is not None
+    assert tool.status.status_code == StatusCode.ERROR
+    assert tool.attributes["error.type"] == "tool_error"
+    assert [event.name for event in tool.events] == ["exception"]
+    assert "gen_ai.tool.call.result" not in tool.attributes
+    # The open model span fails too, but it is not a tool failure: it carries the error's own
+    # class name, never `tool_error`.
+    (chat,) = [span for span in spans if span.name.startswith("chat ")]
+    assert chat.status.status_code == StatusCode.ERROR
+    assert chat.attributes["error.type"] == "OpenCodeSessionError"
+
+
+async def test_abandoned_tool_span_ends_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opentelemetry.trace import StatusCode
+
+    exporter = _otel_exporter(monkeypatch)
+    handler, _script = playing(
+        [
+            assistant_open("m1"),
+            tool_part("c1", "running", raw_input={"query": "example"}),
+        ],
+        capture_content=True,
+    )
+    stream = (await handler.stream({}, "hi", None, None)).__aiter__()
+    await stream.__anext__()
+    await stream.aclose()
+    spans = exporter.get_finished_spans()
+
+    (tool,) = [span for span in spans if span.name == "execute_tool bash"]
+    assert tool.status.status_code == StatusCode.ERROR
+    assert tool.attributes["error.type"] == "cancelled"
+    assert tool.attributes["launchdarkly.run.cancelled"] is True
+    assert tool.attributes["launchdarkly.stream.abandoned"] is True
+    assert "gen_ai.tool.call.result" not in tool.attributes
+
+
+async def test_a_cancelled_run_with_a_tool_call_open_ends_the_span_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Cancellation wins over tool_error when both apply: the same
+    # teardown that labels a failed run's open call `tool_error` labels a cancelled run's
+    # `cancelled`.
+    import asyncio
+
+    from opentelemetry.trace import StatusCode
+
+    from launchdarkly_ai_opencode_agents.spans import close_open_spans, start_tool_span
+
+    exporter = _otel_exporter(monkeypatch)
+    tools = {"c1": start_tool_span("bash", "c1", None)}
+    close_open_spans(tools, {}, asyncio.CancelledError())
+
+    (tool,) = [
+        span
+        for span in exporter.get_finished_spans()
+        if span.name == "execute_tool bash"
+    ]
+    assert tool.status.status_code == StatusCode.ERROR
+    assert tool.attributes["error.type"] == "cancelled"
+    assert tool.attributes["launchdarkly.run.cancelled"] is True
 
 
 @pytest.mark.parametrize("custom_resolver", [False, True])

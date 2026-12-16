@@ -80,11 +80,15 @@ def mark_ok(span: Any) -> None:
     span.set_status(StatusCode.OK)
 
 
-def fail_span(span: Any, error: BaseException, tracker: set[int] | None = None) -> None:
-    """Records the exception, sets ERROR with ``error.type`` (and the HTTP status, when
-    the error has one), and ends the span."""
+def fail_span(
+    span: Any,
+    error: BaseException,
+    tracker: set[int] | None = None,
+    *,
+    error_type: str | None = None,
+) -> None:
     span.record_exception(error)
-    _set_error_attributes(span, error)
+    _set_error_attributes(span, error, error_type=error_type)
     span.set_status(StatusCode.ERROR, str(error))
     if tracker is None or id(span) not in tracker:
         if tracker is not None:
