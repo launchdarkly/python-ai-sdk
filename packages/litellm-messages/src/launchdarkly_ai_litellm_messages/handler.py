@@ -38,7 +38,11 @@ from launchdarkly_ai_server import (
 )
 from launchdarkly_ai_server.lifecycle import effective_capture_content
 from launchdarkly_ai_server.parameter_forwarding import select_forwarded_parameters
-from launchdarkly_ai_server.utils import litellm_model_name, model_parameters
+from launchdarkly_ai_server.utils import (
+    litellm_model_name,
+    model_parameters,
+    to_handler_usage,
+)
 
 from ._version import PACKAGE_NAME, __version__
 
@@ -180,6 +184,10 @@ def _usage(value: Any) -> SpanUsage:
     return SpanUsage(
         input=int(_value(raw, "prompt_tokens", 0) or 0),
         output=int(_value(raw, "completion_tokens", 0) or 0),
+        cache_read=int(
+            _value(_value(raw, "prompt_tokens_details"), "cached_tokens", 0) or 0
+        ),
+        cache_creation=int(_value(raw, "cache_creation_input_tokens", 0) or 0),
     )
 
 
@@ -574,6 +582,8 @@ def _create_litellm_messages_handler(
                     usage_reported = usage_reported or _usage_reported(response)
                     total.input += turn_usage.input
                     total.output += turn_usage.output
+                    total.cache_read += turn_usage.cache_read
+                    total.cache_creation += turn_usage.cache_creation
                     message = _response_message(response)
                     content = _value(message, "content")
                     calls = list(_value(message, "tool_calls", []) or [])
@@ -604,10 +614,7 @@ def _create_litellm_messages_handler(
                     _finish_span(root, total, ended, model=_model_name(config_value))
                     return {
                         "output": output,
-                        "usage": {
-                            "input_tokens": total.input,
-                            "output_tokens": total.output,
-                        },
+                        "usage": to_handler_usage(total),
                     }
                 messages.append(
                     {
@@ -739,8 +746,12 @@ async def _stream(
                     usage_reported = usage_reported or _usage_reported(chunk)
                     turn_usage.input += chunk_usage.input
                     turn_usage.output += chunk_usage.output
+                    turn_usage.cache_read += chunk_usage.cache_read
+                    turn_usage.cache_creation += chunk_usage.cache_creation
                     total.input += chunk_usage.input
                     total.output += chunk_usage.output
+                    total.cache_read += chunk_usage.cache_read
+                    total.cache_creation += chunk_usage.cache_creation
                     choices = _value(chunk, "choices", []) or []
                     delta = _value(choices[0], "delta") if choices else None
                     text = _value(delta, "content")
@@ -788,10 +799,7 @@ async def _stream(
                 yield {
                     "type": "done",
                     "output": full_output,
-                    "usage": {
-                        "input_tokens": total.input,
-                        "output_tokens": total.output,
-                    },
+                    "usage": to_handler_usage(total),
                 }
                 return
             calls = [

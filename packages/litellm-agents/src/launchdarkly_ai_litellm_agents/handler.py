@@ -41,7 +41,11 @@ from launchdarkly_ai_server import (
 )
 from launchdarkly_ai_server.lifecycle import effective_capture_content
 from launchdarkly_ai_server.parameter_forwarding import select_forwarded_parameters
-from launchdarkly_ai_server.utils import litellm_model_name, model_parameters
+from launchdarkly_ai_server.utils import (
+    litellm_model_name,
+    model_parameters,
+    to_handler_usage,
+)
 
 from ._version import PACKAGE_NAME, __version__
 
@@ -298,17 +302,15 @@ def _tools(config_value: AiConfigRep, handlers: Mapping[str, Any]) -> list[Any]:
 
 def _usage(result: Any) -> SpanUsage:
     wrapper = getattr(result, "context_wrapper", None)
-    raw = getattr(wrapper, "usage", None)
-    return SpanUsage(
-        input=int(getattr(raw, "input_tokens", 0) or 0),
-        output=int(getattr(raw, "output_tokens", 0) or 0),
-    )
+    return _direct_usage(getattr(wrapper, "usage", None))
 
 
 def _direct_usage(raw: Any) -> SpanUsage:
+    details = getattr(raw, "input_tokens_details", None)
     return SpanUsage(
         input=int(getattr(raw, "input_tokens", 0) or 0),
         output=int(getattr(raw, "output_tokens", 0) or 0),
+        cache_read=int(getattr(details, "cached_tokens", 0) or 0),
     )
 
 
@@ -429,6 +431,7 @@ class _SpanningHooks(RunHooksBase[Any, Any]):
             usage = _direct_usage(getattr(response, "usage", None))
             self.total.input += usage.input
             self.total.output += usage.output
+            self.total.cache_read += usage.cache_read
             self.usage_reported = (
                 self.usage_reported or getattr(response, "usage", None) is not None
             )
@@ -635,10 +638,7 @@ def _create_litellm_agents_handler(
             _finish(span, model_name, usage, ended)
             return {
                 "output": output,
-                "usage": {
-                    "input_tokens": usage.input,
-                    "output_tokens": usage.output,
-                },
+                "usage": to_handler_usage(usage),
             }
         except Exception as exc:
             hooks.fail_open(exc)
@@ -739,10 +739,7 @@ async def _stream(
         yield {
             "type": "done",
             "output": output,
-            "usage": {
-                "input_tokens": usage.input,
-                "output_tokens": usage.output,
-            },
+            "usage": to_handler_usage(usage),
         }
     except asyncio.CancelledError:
         cancelled = True

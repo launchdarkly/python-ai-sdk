@@ -53,7 +53,7 @@ from launchdarkly_ai_server.agui import TurnEmitter
 from launchdarkly_ai_server.lifecycle import effective_capture_content
 from launchdarkly_ai_server.parameter_forwarding import select_forwarded_parameters
 from launchdarkly_ai_server.responses import map_responses_event
-from launchdarkly_ai_server.utils import model_parameters
+from launchdarkly_ai_server.utils import model_parameters, to_handler_usage
 
 from ._version import PACKAGE_NAME, __version__
 from .spans import (
@@ -736,10 +736,7 @@ def _create_openai_agents_handler(
             )
             return {
                 "output": output,
-                "usage": {
-                    "input_tokens": spent.input,
-                    "output_tokens": spent.output,
-                },
+                "usage": to_handler_usage(spent),
             }
         except Exception as exc:
             hooks.close_open_spans(exc)
@@ -902,10 +899,7 @@ async def _stream_gen(
         yield {
             "type": "done",
             "output": output,
-            "usage": {
-                "input_tokens": spent.input,
-                "output_tokens": spent.output,
-            },
+            "usage": to_handler_usage(spent),
         }
 
     except asyncio.CancelledError:

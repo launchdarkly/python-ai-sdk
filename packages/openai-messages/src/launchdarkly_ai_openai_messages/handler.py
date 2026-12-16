@@ -36,7 +36,7 @@ from launchdarkly_ai_server.agui import TurnEmitter
 from launchdarkly_ai_server.lifecycle import effective_capture_content
 from launchdarkly_ai_server.parameter_forwarding import select_forwarded_parameters
 from launchdarkly_ai_server.responses import map_responses_event
-from launchdarkly_ai_server.utils import model_parameters
+from launchdarkly_ai_server.utils import model_parameters, to_handler_usage
 
 from ._version import PACKAGE_NAME, __version__
 from .spans import (
@@ -570,14 +570,9 @@ def _create_openai_messages_handler(
             finish_root_span(span, response_model, run_usage.total)
             succeed_span(span)
             open_root_span = None
-            # Cache keys are deliberately omitted: OpenAI's input already includes them, and
-            # `parse_usage` would otherwise fold them in a second time.
             return {
                 "output": output,
-                "usage": {
-                    "input_tokens": run_usage.total.input,
-                    "output_tokens": run_usage.total.output,
-                },
+                "usage": to_handler_usage(run_usage.total),
             }
         except Exception as exc:
             # Report what the turns that did complete already cost. Falls back to the requested
@@ -838,10 +833,7 @@ async def _stream_gen(
         yield {
             "type": "done",
             "output": full_output,
-            "usage": {
-                "input_tokens": run_usage.total.input,
-                "output_tokens": run_usage.total.output,
-            },
+            "usage": to_handler_usage(run_usage.total),
         }
 
     except asyncio.CancelledError:

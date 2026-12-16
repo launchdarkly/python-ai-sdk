@@ -489,6 +489,17 @@ def add_cached_tokens_to_input(raw_usage: dict[str, Any]) -> SpanUsage:
     )
 
 
+def to_handler_usage(usage: SpanUsage) -> dict[str, int]:
+    if not (usage.cache_read or usage.cache_creation):
+        return {"input_tokens": usage.input, "output_tokens": usage.output}
+    return {
+        "input_tokens": usage.input - usage.cache_read - usage.cache_creation,
+        "output_tokens": usage.output,
+        "cache_read_input_tokens": usage.cache_read,
+        "cache_creation_input_tokens": usage.cache_creation,
+    }
+
+
 @dataclass
 class RunUsage:
     """A run's accumulated token spend, for the ``invoke_agent`` root.

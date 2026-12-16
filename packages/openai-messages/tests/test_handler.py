@@ -791,6 +791,24 @@ class TestChatSpanAttributes:
         # OpenAI has no cache-creation concept; still emitted, as 0, so the set is always complete.
         assert attrs["gen_ai.usage.cache_creation.input_tokens"] == 0
 
+    async def test_returns_cache_reads_that_parse_back_to_the_inclusive_input(
+        self, mock_openai: MagicMock
+    ) -> None:
+        mock_openai.responses.create = AsyncMock(
+            return_value=_make_response(input_tokens=50, output_tokens=5, cache_read=30)
+        )
+        from launchdarkly_ai_openai_messages import create_openai_messages_handler
+        from launchdarkly_ai_server import parse_usage
+
+        result = await create_openai_messages_handler()(CONFIG, "q", {}, {})
+        assert result["usage"] == {
+            "input_tokens": 20,
+            "output_tokens": 5,
+            "cache_read_input_tokens": 30,
+            "cache_creation_input_tokens": 0,
+        }
+        assert parse_usage(result["usage"])["input"] == 50
+
     async def test_derives_tool_calls_before_checking_status(
         self, mock_openai: MagicMock
     ) -> None:
