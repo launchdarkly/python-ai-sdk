@@ -194,6 +194,9 @@ _sdk_loop: asyncio.AbstractEventLoop | None = None
 _sdk_loop_lock = threading.Lock()
 #: Work submitted to the SDK's loop, for ``shutdown()``.
 _sdk_futures: set[Any] = set()
+#: How many times ``shutdown()`` has run: a run started before the latest one
+#: never starts its judges and shadows, whichever loop would run them.
+_shutdowns = 0
 
 
 # ─── Logging once ────────────────────────────────────────────────────────────
@@ -212,6 +215,8 @@ def _log_once(
 def _on_shutdown() -> None:
     """Ends every run still open, cancels background judges and shadow scheduling,
     and forgets what was logged."""
+    global _shutdowns
+    _shutdowns += 1
     for run in list(_open_runs):
         run.unfinished()
     _open_runs.clear()
@@ -225,17 +230,20 @@ def _on_shutdown() -> None:
 
 
 def _cancel_task(task: asyncio.Task[Any]) -> None:
-    """Cancels *task* from any thread: through its loop when that loop is running
-    on another thread, such as the SDK's own loop."""
+    """Cancels *task* from any thread. ``Task.cancel`` is not thread-safe, so a task
+    on any loop other than the running one (the SDK's own loop, or a stopped loop
+    a ``Runner.run_sync`` call left behind) is cancelled through its loop. A run's
+    judges and shadows also check the shutdown count before they start, so one
+    that wakes before its cancellation is processed starts nothing."""
     loop = task.get_loop()
     try:
         current: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
     except RuntimeError:
         current = None
-    if loop is not current and loop.is_running():
-        loop.call_soon_threadsafe(task.cancel)
-    else:
+    if loop is current:
         task.cancel()
+    elif not loop.is_closed():
+        loop.call_soon_threadsafe(task.cancel)
 
 
 def _get_sdk_loop() -> asyncio.AbstractEventLoop:
@@ -907,6 +915,7 @@ class _Run:
         #: Judges and shadows start once: on the run's loop, or on the SDK's.
         self._started_after_success = False
         self._start_lock = threading.Lock()
+        self._shutdowns = _shutdowns
         #: The SDK-loop start of a synchronous run, cancelled once its loop ran.
         self._sync_fallback: Any = None
         self._children: dict[str, Any] = {}
@@ -1255,7 +1264,7 @@ class _Run:
 
     def _claim_after_success(self) -> bool:
         with self._start_lock:
-            if self._started_after_success:
+            if self._started_after_success or self._shutdowns != _shutdowns:
                 return False
             self._started_after_success = True
             return True

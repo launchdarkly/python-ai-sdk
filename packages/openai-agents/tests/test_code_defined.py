@@ -2522,17 +2522,17 @@ class TestReviewFindings:
         asyncio.set_event_loop(loop)
         try:
             holder, calls, run_config = loop.run_until_complete(
-                self._handoff_setup(monkeypatch, run_timeout_seconds=0.5)
+                self._handoff_setup(monkeypatch, run_timeout_seconds=2.0)
             )
             Runner.run_sync(holder[0], "hi", run_config=run_config)
             returned = time.monotonic()
-            time.sleep(0.3)
+            time.sleep(1.0)
             assert calls == []
             deadline = time.monotonic() + 5
             while not calls and time.monotonic() < deadline:
                 time.sleep(0.02)
             assert len(calls) == 1
-            assert calls[0][0] - returned >= 0.49
+            assert calls[0][0] - returned >= 1.99
             # The loop running later does not start it a second time.
             loop.run_until_complete(_settle())
             assert len(calls) == 1
@@ -2547,14 +2547,14 @@ class TestReviewFindings:
         asyncio.set_event_loop(loop)
         try:
             holder, calls, run_config = loop.run_until_complete(
-                self._handoff_setup(monkeypatch, run_timeout_seconds=0.3)
+                self._handoff_setup(monkeypatch, run_timeout_seconds=1.5)
             )
             Runner.run_sync(holder[0], "hi", run_config=run_config)
             # Another thread's loop runs shutdown(), so the run's loop stays idle.
             worker = threading.Thread(target=lambda: asyncio.run(shutdown()))
             worker.start()
             worker.join()
-            time.sleep(0.6)
+            time.sleep(2.0)
             assert calls == []
             # The run's own task was cancelled too: running the loop starts nothing.
             loop.run_until_complete(_settle())
