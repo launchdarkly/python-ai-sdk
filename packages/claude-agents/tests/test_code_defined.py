@@ -1613,3 +1613,34 @@ class TestToolKeys:
             )
         )
         assert await _deny_of(options, "mcp__files__read", tmp_path)
+
+    async def test_an_unlisted_entry_under_a_built_in_key_is_dropped(self) -> None:
+        """The built-in-name rule wins over keeping qualified entries: under the
+        key ``Read``, a stdio server's ``mcp__files__Read`` is not pre-approved."""
+        stdio = {"type": "stdio", "command": "true"}
+        _client(_selecting("Read"))
+        options = await _resolve(
+            _code_options(
+                allowed_tools=["Read", "mcp__files__Read"],
+                mcp_servers={"files": stdio},
+            )
+        )
+        assert options.allowed_tools == ["Read"]
+        assert options.disallowed_tools == ["mcp__files__Read"]
+
+    async def test_kept_unlisted_entries_apply_to_allowed_tools_only(self) -> None:
+        """An explicit ``tools`` list is filtered by the selection itself: a short
+        key two unlisted servers define keeps both ``allowed_tools`` entries but
+        neither ``tools`` entry."""
+        stdio = {"type": "stdio", "command": "true"}
+        both = ["mcp__files__read", "mcp__db__read"]
+        _client(_selecting("read"))
+        options = await _resolve(
+            _code_options(
+                allowed_tools=both,
+                tools=["Bash", *both],
+                mcp_servers={"files": stdio, "db": stdio},
+            )
+        )
+        assert options.allowed_tools == both
+        assert options.tools == []
