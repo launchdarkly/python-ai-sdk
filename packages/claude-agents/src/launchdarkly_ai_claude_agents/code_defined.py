@@ -392,9 +392,13 @@ class _ToolSelection:
     name of a built-in (``Read``) selects the built-in only, and an MCP tool with
     that short name (``mcp__files__Read``) is selected only by its qualified key
     (logged once). A short name two servers define is ambiguous: it selects
-    neither, and only a qualified key does (logged once). When the code enables
-    skills, ``Skill`` stays selected and offered, so a selection never turns
-    skills off."""
+    neither, and only a qualified key does (logged once). For a server whose tools
+    could not be listed, the ``PreToolUse`` hook matches each call: a short key
+    selects the call's tool unless another server is known, listed or seen in an
+    earlier call, to define that short name; then the call is denied and the
+    ambiguity logged once. A call made before the other server has been seen is
+    allowed (a known limit). When the code enables skills, ``Skill`` stays
+    selected and offered, so a selection never turns skills off."""
 
     def __init__(
         self,
@@ -410,6 +414,10 @@ class _ToolSelection:
         self.keys = keys
         self.mcp_tools = mcp_tools
         self.listed_servers = listed_servers or set()
+        self.config_key = config_key
+        self.variation_key = variation_key
+        #: The qualified names seen in tool calls, by short name.
+        self.seen: dict[str, set[str]] = {}
         self.skills = _offers_skill(options)
         own = {
             str(n)
@@ -435,17 +443,7 @@ class _ToolSelection:
                     ", ".join(sorted(mcp_tools[key])),
                 )
             elif len(mcp_tools.get(key, ())) > 1:
-                _log_once(
-                    logging.WARNING,
-                    (config_key, "ambiguous_tool", variation_key, key),
-                    "Tool key %r of variation %r of AI Config %r names a tool on "
-                    "several MCP servers (%s); it selects none of them. Use the "
-                    "qualified mcp__<server>__<tool> key",
-                    key,
-                    variation_key,
-                    config_key,
-                    ", ".join(sorted(mcp_tools[key])),
-                )
+                self._log_ambiguous(key, mcp_tools[key])
 
     def selected(self, name: str) -> bool:
         if self.skills and (name == "Skill" or name.startswith("Skill(")):
@@ -458,9 +456,25 @@ class _ToolSelection:
         short = parts[1]
         if short not in self.keys or short in self.built_in_keys:
             return False
-        # The short key selects this tool only when no other server has one by
-        # that name.
-        return self.mcp_tools.get(short, {name}) <= {name}
+        # The short key selects this tool only when no other server is known,
+        # listed or seen in an earlier call, to have one by that name.
+        return self._defining(short) <= {name}
+
+    def _defining(self, short: str) -> set[str]:
+        return self.mcp_tools.get(short, set()) | self.seen.get(short, set())
+
+    def _log_ambiguous(self, key: str, names: set[str]) -> None:
+        _log_once(
+            logging.WARNING,
+            (self.config_key, "ambiguous_tool", self.variation_key, key),
+            "Tool key %r of variation %r of AI Config %r names a tool on "
+            "several MCP servers (%s); it selects none of them. Use the "
+            "qualified mcp__<server>__<tool> key",
+            key,
+            self.variation_key,
+            self.config_key,
+            ", ".join(sorted(names)),
+        )
 
     def pre_approved(self, name: str) -> bool:
         """Whether a code ``allowed_tools`` entry stays: a selected one, or a
@@ -478,10 +492,24 @@ class _ToolSelection:
 
     def denied(self, name: str) -> bool:
         """A tool call the selection refuses: any tool outside it that the code
-        offers, built-in or on its MCP servers."""
+        offers, built-in or on its MCP servers. Each MCP call is recorded, so a
+        later call to the same short name on another server is ambiguous."""
+        parts = _qualified(name)
+        if parts is not None:
+            short = parts[1]
+            seen = self.seen.setdefault(short, set())
+            if name not in seen:
+                seen.add(name)
+                defining = self._defining(short)
+                if (
+                    short in self.keys
+                    and short not in self.built_in_keys
+                    and len(defining) > 1
+                ):
+                    self._log_ambiguous(short, defining)
         if self.selected(name):
             return False
-        return name in self._known() or _qualified(name) is not None
+        return name in self._known() or parts is not None
 
     def _known(self) -> set[str]:
         return {

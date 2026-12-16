@@ -1552,3 +1552,64 @@ class TestToolKeys:
             "mcp__db__read",
         ]
         assert options.disallowed_tools == ["mcp__files__delete", "mcp__db__drop"]
+
+    async def test_unlisted_servers_match_each_call_and_learn_ambiguity(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Two stdio servers whose tools cannot be listed: a short key matches a
+        call by its short name until a second server is seen to define it; from
+        then on every call to that short name is denied, logged once."""
+        stdio = {"type": "stdio", "command": "true"}
+        servers = {"files": stdio, "db": stdio}
+        _client(_selecting("write", "read"))
+        options = await _resolve(_code_options(allowed_tools=[], mcp_servers=servers))
+        session = Session(options, tmp_path)
+        await session.prompt("go")
+
+        async def denied(tool_name: str) -> bool:
+            answer = await session._ours("PreToolUse")(
+                session._input(
+                    "PreToolUse", tool_name=tool_name, tool_use_id=tool_name
+                ),
+                tool_name,
+                {},
+            )
+            return bool(answer)
+
+        with caplog.at_level(logging.WARNING):
+            assert not await denied("mcp__files__write")
+            assert await denied("mcp__files__delete")
+            # The first call to ``read`` is allowed: no other server is known yet.
+            assert not await denied("mcp__files__read")
+            assert await denied("mcp__db__read")
+            assert await denied("mcp__files__read")
+            assert await denied("mcp__db__read")
+            assert not await denied("mcp__files__write")
+        ambiguous = [r for r in caplog.records if "several MCP servers" in r.message]
+        assert len(ambiguous) == 1
+
+    async def test_a_qualified_key_matches_one_unlisted_call_exactly(
+        self, tmp_path: Path
+    ) -> None:
+        stdio = {"type": "stdio", "command": "true"}
+        _client(_selecting("mcp__db__read"))
+        options = await _resolve(
+            _code_options(allowed_tools=[], mcp_servers={"files": stdio, "db": stdio})
+        )
+        assert not await _deny_of(options, "mcp__db__read", tmp_path)
+        assert await _deny_of(options, "mcp__files__read", tmp_path)
+
+    async def test_a_known_second_server_denies_the_first_call(
+        self, tmp_path: Path
+    ) -> None:
+        """The code lists both servers' ``read``: the ambiguity is known before
+        any call, so even the first call is denied."""
+        stdio = {"type": "stdio", "command": "true"}
+        _client(_selecting("read"))
+        options = await _resolve(
+            _code_options(
+                allowed_tools=["mcp__files__read", "mcp__db__read"],
+                mcp_servers={"files": stdio, "db": stdio},
+            )
+        )
+        assert await _deny_of(options, "mcp__files__read", tmp_path)
