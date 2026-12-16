@@ -24,6 +24,8 @@ from launchdarkly_ai_server import (
     AiConfigRep,
     NativeTool,
     ProviderHandler,
+    SpanMessage,
+    SpanMessagePart,
     _config,
     _create_handler,
     end_span_once,
@@ -230,13 +232,18 @@ def _history_contents(history: list[dict[str, Any]] | None) -> list[Any]:
     """Prior turns as ADK contents. Image bytes are raw, not a data URL.
 
     System turns are dropped: system text belongs on the agent instruction.
+    A turn whose blocks are all skipped (for example URL-only images) is omitted
+    rather than seeded as an empty parts list.
     """
     contents: list[Any] = []
     for message in history or []:
         if message.get("role") == "system":
             continue
+        parts = _parts(message.get("content"))
+        if not parts:
+            continue
         role = "model" if message.get("role") == "assistant" else "user"
-        contents.append(_content(role, _parts(message.get("content"))))
+        contents.append(_content(role, parts))
     return contents
 
 
@@ -606,8 +613,11 @@ def _resolve_model(
         return injected
     provider = str((cfg.get("provider") or {}).get("name") or "")
     name = str((cfg.get("model") or {}).get("name") or "")
-    if "/" in name or provider.lower() not in _GOOGLE_PROVIDERS:
-        model_id = name if "/" in name else f"{provider.lower()}/{name}"
+    provider_key = provider.lower()
+    # Empty provider stays on Gemini, matching ``serving_provider``. Only a
+    # non-empty non-Google name (or an already-slashed model id) uses LiteLLM.
+    if "/" in name or (provider_key and provider_key not in _GOOGLE_PROVIDERS):
+        model_id = name if "/" in name else f"{provider_key}/{name}"
         if LiteLlm is None:
             raise RuntimeError(
                 "Non-Gemini models require LiteLLM (install google-adk[extensions])"
@@ -870,7 +880,8 @@ def _request_messages(llm_request: Any, user_text: str) -> list[Any]:
     """The composed conversation for the model span input (§1.5).
 
     ``llm_request.contents`` holds the session turns and the current user turn, including
-    tool-continuation turns. Falls back to the bound user text when the request has no contents.
+    tool-continuation turns (function-call / function-response) even when those turns have
+    no text parts. Falls back to the bound user text when the request has no contents.
     """
     messages: list[Any] = []
     contents = getattr(llm_request, "contents", None)
@@ -880,29 +891,64 @@ def _request_messages(llm_request: Any, user_text: str) -> list[Any]:
             if isinstance(content, dict)
             else getattr(content, "role", None)
         )
-        text = _content_text(content)
-        if text:
-            role_name = "assistant" if role in ("model", "assistant") else "user"
-            messages.append(text_message(role_name, text))
+        parts = _content_span_parts(content)
+        if not parts:
+            continue
+        has_tool_response = any(part.type == "tool_call_response" for part in parts)
+        has_tool_call = any(part.type == "tool_call" for part in parts)
+        if has_tool_response and not has_tool_call:
+            role_name = "tool"
+        elif role in ("model", "assistant") or has_tool_call:
+            role_name = "assistant"
+        else:
+            role_name = "user"
+        messages.append(SpanMessage(role=role_name, parts=parts))
     if not messages and user_text:
         messages = [text_message("user", user_text)]
     return messages
 
 
-def _content_text(content: Any) -> str:
-    parts = (
+def _content_span_parts(content: Any) -> list[SpanMessagePart]:
+    raw_parts = (
         content.get("parts")
         if isinstance(content, dict)
         else getattr(content, "parts", None)
     )
-    texts: list[str] = []
-    for part in parts or []:
-        text = (
-            part.get("text") if isinstance(part, dict) else getattr(part, "text", None)
-        )
+    parts: list[SpanMessagePart] = []
+    for part in raw_parts or []:
+        text = _part_attr(part, "text")
         if text:
-            texts.append(str(text))
-    return "".join(texts)
+            parts.append(SpanMessagePart(type="text", content=str(text)))
+            continue
+        function_call = _part_attr(part, "function_call")
+        if function_call is not None:
+            call_id = _part_attr(function_call, "id")
+            parts.append(
+                SpanMessagePart(
+                    type="tool_call",
+                    name=str(_part_attr(function_call, "name") or ""),
+                    arguments=_part_attr(function_call, "args"),
+                    id=str(call_id) if call_id else None,
+                )
+            )
+            continue
+        function_response = _part_attr(part, "function_response")
+        if function_response is not None:
+            call_id = _part_attr(function_response, "id")
+            parts.append(
+                SpanMessagePart(
+                    type="tool_call_response",
+                    id=str(call_id) if call_id else None,
+                    result=_part_attr(function_response, "response"),
+                )
+            )
+    return parts
+
+
+def _part_attr(value: Any, key: str) -> Any:
+    if isinstance(value, dict):
+        return value.get(key)
+    return getattr(value, key, None)
 
 
 def event_text(event: Any) -> str:

@@ -17,13 +17,20 @@ from launchdarkly_ai_server import (
     get_client,
     make_track_data,
     report_usage,
+    set_input_content_attributes,
     set_ld_span_attributes,
+    set_output_content_attributes,
+    text_message,
     to_ld_context,
+    wrap_tool_handlers,
 )
+from launchdarkly_ai_server.lifecycle import effective_capture_content
 from launchdarkly_ai_server.utils import make_graph_track_data
 
+from . import spans as spanlib
 from ._version import PACKAGE_NAME, __version__
 from .handler import (
+    LaunchDarklyTelemetryPlugin,
     _config_turns,
     _generate_content_config,
     _history_contents,
@@ -106,10 +113,12 @@ class _AdkGraphRunner:
         path: list[str] = []
         usage = {"input": 0, "output": 0, "total": 0}
         output = ""
+        capture = effective_capture_content(self._options.get("capture_content"))
         # The node running now and the run id its node-level events carry, so a run that
         # fails or is cancelled can end that entry.
         open_node: Any = None
         open_run_id = ""
+        open_plugin: LaunchDarklyTelemetryPlugin | None = None
         spent = {"input": 0, "output": 0, "total": 0}
         try:
             if span is not None:
@@ -120,8 +129,22 @@ class _AdkGraphRunner:
                         "ldContext": context,
                     },
                 )
+                if capture:
+                    set_input_content_attributes(
+                        span,
+                        True,
+                        messages=[text_message("user", input_text or "")],
+                    )
             variables = variables or {}
             tool_handlers = self._options.get("tool_handlers") or {}
+            # Same wrapper the handler path uses via execute_and_track, so node tools
+            # emit ``$ld:ai:tool_call``. Transfer tools are built locally and stay unwrapped.
+            if ld_context is not None:
+                tool_handlers = wrap_tool_handlers(
+                    tool_handlers,
+                    ld_context,
+                    make_graph_track_data(graph_def.key, run_id),
+                )
             handoff: dict[str, str | None] = {"target": None}
             names = _NodeNames()
             agents = _build_agents(
@@ -152,12 +175,27 @@ class _AdkGraphRunner:
                 node_run_id = str(uuid.uuid4())
                 open_node, open_run_id = current, node_run_id
                 spent = {"input": 0, "output": 0, "total": 0}
+                node_config = current.config or {}
+                plugin = LaunchDarklyTelemetryPlugin(
+                    node_config,
+                    spanlib.parent_context_of(span),
+                    capture,
+                )
+                plugin.bind_turn(
+                    _instruction(node_config, variables),
+                    current_input,
+                    tool_handlers,
+                )
+                open_plugin = plugin
                 output = await _run_agent(
                     agents[current.key],
                     current_input,
-                    _config_turns(current.config or {}, variables) + list(seed or []),
+                    _config_turns(node_config, variables) + list(seed or []),
                     spent,
+                    plugin=plugin,
                 )
+                open_plugin = None
+                plugin.abandon_open_spans()
                 open_node = None
                 seed = None
                 current_input = output
@@ -180,6 +218,10 @@ class _AdkGraphRunner:
                     )
                 current = graph_def.get_node(target) if target else None
             if span is not None:
+                if capture:
+                    set_output_content_attributes(
+                        span, True, [text_message("assistant", output)]
+                    )
                 span.set_attribute("launchdarkly.graph.path", "->".join(path))
                 span.set_attribute("gen_ai.usage.input_tokens", usage["input"])
                 span.set_attribute("gen_ai.usage.output_tokens", usage["output"])
@@ -192,6 +234,8 @@ class _AdkGraphRunner:
         except (Exception, asyncio.CancelledError) as exc:
             # A cancelled run is a failed run, the same as for config(). The CancelledError
             # still propagates.
+            if open_plugin is not None:
+                open_plugin.close_open_spans(exc)
             if span is not None:
                 if isinstance(exc, Exception):
                     span.record_exception(exc)
@@ -456,8 +500,13 @@ async def _run_agent(
     user_input: str,
     history: list[dict[str, Any]] | None,
     spent: dict[str, int],
+    *,
+    plugin: LaunchDarklyTelemetryPlugin | None = None,
 ) -> str:
-    runner = InMemoryRunner(agent, app_name=_APP)
+    runner_kwargs: dict[str, Any] = {"app_name": _APP}
+    if plugin is not None:
+        runner_kwargs["plugins"] = [plugin]
+    runner = InMemoryRunner(agent, **runner_kwargs)
     session = await runner.session_service.create_session(app_name=_APP, user_id="user")
     if history:
         for content in _history_contents(history):

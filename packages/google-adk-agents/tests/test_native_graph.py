@@ -184,6 +184,60 @@ class TestToAdkAgents:
         assert "lookup" in names
         assert names.count("transfer_to_leaf") == 1
 
+    async def test_node_tools_emit_tool_call_tracking(self) -> None:
+        graph = _graph()
+        graph.root.config["tools"] = {
+            "lookup": {
+                "name": "lookup",
+                "description": "find",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"q": {"type": "string"}},
+                },
+            }
+        }
+
+        def lookup(q: str) -> str:
+            return q
+
+        tracker = MagicMock()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(native_mod, "get_client", lambda: tracker)
+            # wrap_tool_handlers tracks through lifecycle.get_client, not the
+            # module-level import native_graph holds.
+            patch.setattr("launchdarkly_ai_server.lifecycle._client", tracker)
+            await _adapter(
+                graph,
+                tool_handlers={"lookup": lookup},
+                context={"kind": "user", "key": "user-1"},
+            ).invoke("hi")
+            tool = next(item for item in _FakeTool.created if item.name == "lookup")
+            result = tool.func(q="x")
+            if asyncio.iscoroutine(result):
+                result = await result
+            assert result == "x"
+        events = [call.args[0] for call in tracker.track.call_args_list]
+        assert "$ld:ai:tool_call" in events
+        tool_call = next(
+            call
+            for call in tracker.track.call_args_list
+            if call.args[0] == "$ld:ai:tool_call"
+        )
+        assert tool_call.args[2]["toolKey"] == "lookup"
+
+    async def test_capture_content_wires_telemetry_plugin(self) -> None:
+        await _adapter(_graph(), capture_content=True).invoke("hi")
+        assert _FakeRunner.created
+        plugin = _FakeRunner.created[0].plugins[0]
+        assert isinstance(plugin, handler_mod.LaunchDarklyTelemetryPlugin)
+        assert plugin.capture_content is True
+
+    async def test_capture_content_off_still_wires_plugin_without_content(self) -> None:
+        await _adapter(_graph(), capture_content=False).invoke("hi")
+        plugin = _FakeRunner.created[0].plugins[0]
+        assert isinstance(plugin, handler_mod.LaunchDarklyTelemetryPlugin)
+        assert plugin.capture_content is False
+
     async def test_transfer_during_the_run_visits_the_target(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

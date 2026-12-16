@@ -263,6 +263,25 @@ class TestAuth:
         assert handler_mod.LiteLlm.call_args.kwargs["model"] == "openai/gpt-4o"
         handler_mod.Gemini.assert_not_called()
 
+    async def test_empty_provider_stays_on_gemini(self) -> None:
+        config = {
+            "model": {"name": "gemini-2.5-flash"},
+            "provider": {"name": ""},
+            "instructions": "Be helpful.",
+        }
+        await create_google_adk_agents_handler()(config, "hello")
+        assert handler_mod.Gemini.call_args.kwargs["model"] == "gemini-2.5-flash"
+        handler_mod.LiteLlm.assert_not_called()
+
+    async def test_missing_provider_stays_on_gemini(self) -> None:
+        config = {
+            "model": {"name": "gemini-2.5-flash"},
+            "instructions": "Be helpful.",
+        }
+        await create_google_adk_agents_handler()(config, "hello")
+        assert handler_mod.Gemini.call_args.kwargs["model"] == "gemini-2.5-flash"
+        handler_mod.LiteLlm.assert_not_called()
+
     async def test_slashed_model_name_is_passed_through_to_litellm(self) -> None:
         config = {
             "model": {"name": "anthropic/claude-sonnet-4"},
@@ -421,6 +440,25 @@ class TestHistoryContents:
         )
         assert len(contents[0].parts) == 1
         assert contents[0].parts[0].text == "see"
+
+    def test_url_only_image_history_is_omitted(self) -> None:
+        contents = _history_contents(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "url",
+                                "url": "https://example.com/a.png",
+                            },
+                        },
+                    ],
+                }
+            ]
+        )
+        assert contents == []
 
     def test_image_history_uses_inline_data_bytes(self) -> None:
         contents = _history_contents(
@@ -816,6 +854,57 @@ class TestModelSpanLifetime:
         assert any("earlier" in c for c in contents)
         assert any("ack" in c for c in contents)
         assert any("now" in c for c in contents)
+
+    async def test_chat_span_input_keeps_tool_continuation_turns(self) -> None:
+        await create_google_adk_agents_handler(capture_content=True)(
+            BASE_CONFIG, "hello"
+        )
+        plugin = _FakeRunner.last.plugins[0]
+        span = MagicMock()
+        span.attributes = {}
+        span.set_attribute = lambda key, value: span.attributes.__setitem__(key, value)
+        spans_mod.start_model_span.return_value = span
+        await plugin.before_model_callback(
+            callback_context=SimpleNamespace(),
+            llm_request=SimpleNamespace(
+                contents=[
+                    SimpleNamespace(
+                        role="user", parts=[SimpleNamespace(text="look up")]
+                    ),
+                    SimpleNamespace(
+                        role="model",
+                        parts=[
+                            SimpleNamespace(
+                                text=None,
+                                function_call=SimpleNamespace(
+                                    name="lookup", args={"q": "x"}, id="call-1"
+                                ),
+                                function_response=None,
+                            )
+                        ],
+                    ),
+                    SimpleNamespace(
+                        role="user",
+                        parts=[
+                            SimpleNamespace(
+                                text=None,
+                                function_call=None,
+                                function_response=SimpleNamespace(
+                                    name="lookup", response={"ok": True}, id="call-1"
+                                ),
+                            )
+                        ],
+                    ),
+                ]
+            ),
+        )
+        messages = json.loads(span.attributes["gen_ai.input.messages"])
+        assert len(messages) == 3
+        assert messages[1]["role"] == "assistant"
+        assert messages[1]["parts"][0]["type"] == "tool_call"
+        assert messages[1]["parts"][0]["name"] == "lookup"
+        assert messages[2]["role"] == "tool"
+        assert messages[2]["parts"][0]["type"] == "tool_call_response"
 
 
 class TestUsageAcrossTurns:
