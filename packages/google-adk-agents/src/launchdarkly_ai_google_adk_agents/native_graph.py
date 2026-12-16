@@ -155,6 +155,7 @@ class _AdkGraphRunner:
             seen: set[str] = set()
             seed = history
             current_input = input_text or ""
+            original_input = current_input
             while current is not None and current.key not in seen:
                 seen.add(current.key)
                 if ld_context is not None:
@@ -198,7 +199,6 @@ class _AdkGraphRunner:
                 plugin.abandon_open_spans()
                 open_node = None
                 seed = None
-                current_input = output
                 for key in usage:
                     usage[key] += spent[key]
                 if ld_context is not None:
@@ -216,6 +216,13 @@ class _AdkGraphRunner:
                         make_track_data(current, graph_def.key, run_id),
                         1,
                     )
+                # Same threading as client.graph: keep the original request when handing off.
+                current_input = (
+                    f"[Original request]\n{original_input}\n\n"
+                    f"[Previous agent response]\n{output}"
+                    if target
+                    else output
+                )
                 current = graph_def.get_node(target) if target else None
             if span is not None:
                 if capture:

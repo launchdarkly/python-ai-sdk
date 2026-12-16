@@ -957,16 +957,21 @@ class TestStreaming:
         assert spans_mod.fail_span.called
 
     async def test_stream_yields_chunks_then_one_done(self) -> None:
+        # Turn 1 streams partials then an aggregated final; turn 2 is final-only (§1.8).
         _FakeRunner.events = [
-            _event("hel", partial=True, final=False),
-            _event("hello", usage=_usage(4, 2, 6)),
+            _event("pre-", partial=True, usage=_usage(99, 99, 198), final=False),
+            _event("pre-tool", usage=_usage(4, 1, 5)),
+            _event("post", usage=_usage(6, 3, 9)),
         ]
         handler = create_google_adk_agents_handler()
         events = [event async for event in await handler.stream(BASE_CONFIG, "hello")]
-        assert events[0] == {"type": "chunk", "text": "hel"}
+        assert [e for e in events if e["type"] == "chunk"] == [
+            {"type": "chunk", "text": "pre-"},
+            {"type": "chunk", "text": "post"},
+        ]
         assert events[-1]["type"] == "done"
-        assert events[-1]["output"] == "hello"
-        assert events[-1]["usage"] == {"input": 4, "output": 2, "total": 6}
+        assert events[-1]["output"] == "pre-post"
+        assert events[-1]["usage"] == {"input": 10, "output": 4, "total": 14}
         assert sum(1 for event in events if event["type"] == "done") == 1
 
     async def test_streaming_ignores_output_format(self) -> None:

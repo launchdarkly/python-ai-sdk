@@ -278,10 +278,13 @@ class TestToAdkAgents:
     async def test_transfer_during_the_run_visits_the_target(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        messages: list[Any] = []
+
         class _HandoffRunner(_FakeRunner):
             hops: ClassVar[int] = 0
 
             async def run_async(self, **kwargs: Any) -> Any:
+                messages.append(kwargs["new_message"])
                 if _HandoffRunner.hops == 0:
                     tool = next(
                         item
@@ -321,6 +324,9 @@ class TestToAdkAgents:
         assert len(_FakeRunner.created) == 2
         assert result["response"] == "leaf-answer"
         assert result["usage"]["total"] == 7
+        assert messages[1] == handler_mod._user_message(
+            "[Original request]\nhi\n\n[Previous agent response]\nroot"
+        )
 
     async def test_context_emits_graph_span_and_events(self) -> None:
         tracker = MagicMock()

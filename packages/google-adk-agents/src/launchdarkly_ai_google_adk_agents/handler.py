@@ -389,7 +389,9 @@ def _create_google_adk_agents_handler(
                 model=model,
                 output_schema=None,
             )
+            # §1.8 / §2.x.2: done.output concatenates every streaming turn; blocking keeps last only.
             output = ""
+            turn_had_partials = False
             usage = _zero_usage()
             async for event in runner.run_async(
                 user_id=user_id,
@@ -401,10 +403,15 @@ def _create_google_adk_agents_handler(
                 if getattr(event, "partial", False):
                     if text:
                         yield {"type": "chunk", "text": text}
+                        output += text
+                        turn_had_partials = True
                     continue
                 usage = _add_usage(usage, event)
-                if _is_final(event):
-                    output = text
+                # Final-only turns (e.g. post-tool) never streamed partials — emit and append once.
+                if _is_final(event) and text and not turn_had_partials:
+                    yield {"type": "chunk", "text": text}
+                    output += text
+                turn_had_partials = False
             if capture:
                 set_output_content_attributes(
                     root, True, [text_message("assistant", output)]
