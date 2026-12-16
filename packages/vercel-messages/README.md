@@ -45,8 +45,8 @@ fallbacks to other providers are not pinned. It travels in `extra_body`. No
 region, or `global`, sends nothing and the Gateway default applies. Any other
 value (for example `apac`, `ca`, or `us-east-1`) raises `ValueError` instead of
 running in another region. Injected models that do not use the AI Gateway are
-not affected. Full Bedrock ids map to Gateway ids: the profile prefix and the `-v1:0` style version suffix are
-dropped, so `us.anthropic.claude-sonnet-4-5-20250929-v1:0` becomes
+not affected. Full Bedrock ids map to Gateway ids: the profile prefix and the
+`-v1:0` style version suffix are dropped, so `us.anthropic.claude-sonnet-4-5-20250929-v1:0` becomes
 `anthropic/claude-sonnet-4-5-20250929`. `creator/model` ids are left unchanged.
 
 `experimental_evaluate` / `vercelEvaluate` is TypeScript-only until the official
