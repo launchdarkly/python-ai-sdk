@@ -172,6 +172,13 @@ def wrap_tool_handlers(
                 # Synthetic graph handoff tools are sync and skipped for tool_call metrics.
                 # Keep them sync so a bare handoff() records the chosen edge (stream and
                 # invoke share the same surface; an async wrapper would leave `chosen` empty).
+                def _copy_signature(wrapped: Callable[..., Any]) -> None:
+                    # Builtins / C callables raise ValueError; leave Signature unset.
+                    try:
+                        wrapped.__signature__ = inspect.signature(original)  # type: ignore[attr-defined]
+                    except (TypeError, ValueError):
+                        pass
+
                 if tool_name.startswith(HANDOFF_TOOL_PREFIX):
 
                     @functools.wraps(original)
@@ -180,7 +187,7 @@ def wrap_tool_handlers(
 
                     # wraps does not copy Signature; adapters that sniff mapping-style
                     # handlers (e.g. ADK adapt_handler) need the original shape.
-                    handoff_wrapper.__signature__ = inspect.signature(original)
+                    _copy_signature(handoff_wrapper)
                     return handoff_wrapper
 
                 @functools.wraps(original)
@@ -194,7 +201,7 @@ def wrap_tool_handlers(
                     result = original(*args, **kwargs)
                     return await result if inspect.isawaitable(result) else result
 
-                wrapper.__signature__ = inspect.signature(original)
+                _copy_signature(wrapper)
                 return wrapper
 
             wrapped[name] = _make_regular_wrapper(name, fn)
