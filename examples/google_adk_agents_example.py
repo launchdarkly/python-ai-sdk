@@ -6,7 +6,7 @@ Gemini Developer API is the default (`GOOGLE_API_KEY`, `GEMINI_API_KEY`, or
 and location, or set `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`.
 
 Usage (via main.py):
-    python main.py google-adk-agents <flag-key> "<user input>"
+    python main.py google-adk-agents launch-darkly-documentation-summarizer-gemini "<user input>"
 """
 
 from __future__ import annotations
