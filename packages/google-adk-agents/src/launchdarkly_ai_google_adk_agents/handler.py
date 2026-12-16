@@ -9,6 +9,7 @@ is ``google.adk.models.lite_llm``, not the LaunchDarkly LiteLLM package.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import copy
 import inspect
@@ -25,7 +26,7 @@ from launchdarkly_ai_server import (
     ProviderHandler,
     _config,
     _create_handler,
-    end_unfinished_spans,
+    end_span_once,
     parse_template,
     report_usage,
     set_input_content_attributes,
@@ -90,6 +91,7 @@ try:
 except ImportError:  # pragma: no cover
     Event = None
 
+genai_types: Any
 try:
     from google.genai import types as genai_types
 except ImportError:  # pragma: no cover
@@ -105,12 +107,17 @@ class LaunchDarklyTelemetryPlugin(BasePlugin):  # type: ignore[misc]
     """ADK plugin that opens ``chat`` and ``execute_tool`` spans around the runner."""
 
     def __init__(
-        self, config: AiConfigRep, parent: Any, capture_content: bool = False
+        self,
+        config: AiConfigRep,
+        parent: Any,
+        capture_content: bool = False,
+        ended: set[int] | None = None,
     ) -> None:
         super().__init__("launchdarkly")
         self.config = config
         self.parent = parent
         self.capture_content = capture_content
+        self._ended: set[int] = ended if ended is not None else set()
         self._tool_spans: dict[str, Any] = {}
         self._model_span: Any = None
         self._native_stubs: dict[str, Any] = {}
@@ -130,7 +137,7 @@ class LaunchDarklyTelemetryPlugin(BasePlugin):  # type: ignore[misc]
         if self._model_span is not None:
             spanlib.abandon_open_spans([self._model_span])
         span = spanlib.start_model_span(self.config, self.parent)
-        messages = [text_message("user", self._user_text)] if self._user_text else []
+        messages = _request_messages(llm_request, self._user_text)
         set_input_content_attributes(
             span,
             self.capture_content,
@@ -201,16 +208,14 @@ class LaunchDarklyTelemetryPlugin(BasePlugin):  # type: ignore[misc]
         spanlib.fail_span(span, error)
         return {"error": str(error)}
 
-    def abandon_open_spans(self, ended: set[int] | None = None) -> None:
-        tracker = ended if isinstance(ended, set) else set()
-        spanlib.abandon_open_spans(self._open_spans(), tracker)
+    def abandon_open_spans(self) -> None:
+        spanlib.abandon_open_spans(self._open_spans(), self._ended)
         self._tool_spans.clear()
         self._model_span = None
 
-    def close_open_spans(self, err: Exception, ended: set[int] | None = None) -> None:
-        tracker = ended if isinstance(ended, set) else set()
+    def close_open_spans(self, err: BaseException) -> None:
         for span in self._open_spans():
-            spanlib.fail_span(span, err, tracker)
+            spanlib.fail_span(span, err, self._ended)
         self._tool_spans.clear()
         self._model_span = None
 
@@ -221,7 +226,7 @@ class LaunchDarklyTelemetryPlugin(BasePlugin):  # type: ignore[misc]
         return spans
 
 
-def history_contents(history: list[dict[str, Any]] | None) -> list[Any]:
+def _history_contents(history: list[dict[str, Any]] | None) -> list[Any]:
     """Prior turns as ADK contents. Image bytes are raw, not a data URL.
 
     System turns are dropped: system text belongs on the agent instruction.
@@ -279,13 +284,21 @@ def _create_google_adk_agents_handler(
     ) -> dict[str, Any]:
         variables = variables or {}
         ended: set[int] = set()
+        capture = effective_capture_content(capture_content)
+        instruction = _instruction(cfg, variables)
         root = spanlib.start_root_span(cfg, variables)
         plugin = LaunchDarklyTelemetryPlugin(
-            cfg,
-            spanlib.parent_context_of(root),
-            effective_capture_content(capture_content),
+            cfg, spanlib.parent_context_of(root), capture, ended
         )
+        settled = False
         try:
+            if capture:
+                set_input_content_attributes(
+                    root,
+                    True,
+                    system_instructions=instruction or None,
+                    messages=[text_message("user", user_input or "")],
+                )
             output, usage = await _execute(
                 cfg,
                 user_input,
@@ -293,6 +306,7 @@ def _create_google_adk_agents_handler(
                 variables,
                 history,
                 plugin,
+                instruction=instruction,
                 api_key=api_key,
                 use_vertexai=use_vertexai,
                 project=project,
@@ -300,20 +314,34 @@ def _create_google_adk_agents_handler(
                 model=model,
                 output_schema=cfg.get("outputFormat"),
             )
+            if capture:
+                set_output_content_attributes(
+                    root, True, [text_message("assistant", output)]
+                )
             spanlib.finish_root_span(
                 root,
                 cfg,
                 spanlib.span_usage_from_counts(usage["input"], usage["output"]),
             )
             spanlib.succeed_span(root)
+            ended.add(id(root))
+            settled = True
             return {"output": output, "usage": usage}
-        except Exception as err:
+        except asyncio.CancelledError as err:
+            settled = True
+            plugin.close_open_spans(err)
             spanlib.fail_span(root, err, ended)
-            plugin.close_open_spans(err, ended)
+            raise
+        except Exception as err:
+            settled = True
+            plugin.close_open_spans(err)
+            spanlib.fail_span(root, err, ended)
             raise
         finally:
-            plugin.abandon_open_spans(ended)
-            end_unfinished_spans(root)
+            plugin.abandon_open_spans()
+            if not settled and id(root) not in ended:
+                # A BaseException such as KeyboardInterrupt or SystemExit: a cancelled run (§3.10a).
+                end_span_once(root, ended, cancelled=True)
 
     async def _stream(
         cfg: AiConfigRep,
@@ -324,13 +352,21 @@ def _create_google_adk_agents_handler(
     ) -> Any:
         variables = variables or {}
         ended: set[int] = set()
+        capture = effective_capture_content(capture_content)
+        instruction = _instruction(cfg, variables)
         root = spanlib.start_root_span(cfg, variables)
         plugin = LaunchDarklyTelemetryPlugin(
-            cfg,
-            spanlib.parent_context_of(root),
-            effective_capture_content(capture_content),
+            cfg, spanlib.parent_context_of(root), capture, ended
         )
+        settled = False
         try:
+            if capture:
+                set_input_content_attributes(
+                    root,
+                    True,
+                    system_instructions=instruction or None,
+                    messages=[text_message("user", user_input or "")],
+                )
             runner, session, user_id = await _open_run(
                 cfg,
                 user_input,
@@ -338,6 +374,7 @@ def _create_google_adk_agents_handler(
                 variables,
                 history,
                 plugin,
+                instruction=instruction,
                 api_key=api_key,
                 use_vertexai=use_vertexai,
                 project=project,
@@ -361,6 +398,10 @@ def _create_google_adk_agents_handler(
                 usage = _add_usage(usage, event)
                 if _is_final(event):
                     output = text
+            if capture:
+                set_output_content_attributes(
+                    root, True, [text_message("assistant", output)]
+                )
             # The root ends before `done`: a consumer may stop iterating at `done`.
             spanlib.finish_root_span(
                 root,
@@ -368,14 +409,26 @@ def _create_google_adk_agents_handler(
                 spanlib.span_usage_from_counts(usage["input"], usage["output"]),
             )
             spanlib.succeed_span(root)
+            ended.add(id(root))
+            settled = True
             yield {"type": "done", "output": output, "usage": usage}
-        except Exception as err:
+        except asyncio.CancelledError as err:
+            settled = True
+            plugin.close_open_spans(err)
             spanlib.fail_span(root, err, ended)
-            plugin.close_open_spans(err, ended)
+            raise
+        except Exception as err:
+            settled = True
+            plugin.close_open_spans(err)
+            spanlib.fail_span(root, err, ended)
             raise
         finally:
-            plugin.abandon_open_spans(ended)
-            end_unfinished_spans(root)
+            plugin.abandon_open_spans()
+            if not settled and id(root) not in ended:
+                # A consumer that stopped reading before `done` abandoned the stream, which
+                # is a cancellation: ERROR, error.type cancelled, run.cancelled and
+                # stream.abandoned (§1.8, §3.10a).
+                spanlib.abandon_open_spans([root], ended)
 
     return _create_handler(
         ("*", "agent"), _run, _stream, capture_content=capture_content
@@ -425,6 +478,7 @@ async def _execute(
     location: str | None,
     model: Any,
     output_schema: Any,
+    instruction: str,
 ) -> tuple[str, dict[str, int]]:
     runner, session, user_id = await _open_run(
         cfg,
@@ -433,6 +487,7 @@ async def _execute(
         variables,
         history,
         plugin,
+        instruction=instruction,
         api_key=api_key,
         use_vertexai=use_vertexai,
         project=project,
@@ -469,6 +524,7 @@ async def _open_run(
     location: str | None,
     model: Any,
     output_schema: Any,
+    instruction: str,
 ) -> tuple[Any, Any, str]:
     resolved = _resolve_model(
         cfg,
@@ -481,7 +537,7 @@ async def _open_run(
     agent_kwargs: dict[str, Any] = {
         "name": "agent",
         "model": resolved,
-        "instruction": _instruction(cfg, variables),
+        "instruction": instruction,
         "tools": _tools(cfg, tool_handlers),
     }
     if output_schema is not None:
@@ -489,7 +545,7 @@ async def _open_run(
     generate_content_config = _generate_content_config(cfg)
     if generate_content_config is not None:
         agent_kwargs["generate_content_config"] = generate_content_config
-    plugin.bind_turn(_instruction(cfg, variables), user_input or "", tool_handlers)
+    plugin.bind_turn(instruction, user_input or "", tool_handlers)
     agent = LlmAgent(**agent_kwargs)
     runner = InMemoryRunner(agent, app_name=_APP_NAME, plugins=[plugin])
     user_id = _user_id(variables)
@@ -497,7 +553,7 @@ async def _open_run(
         app_name=_APP_NAME, user_id=user_id
     )
     turns = _config_turns(cfg, variables) + list(history or [])
-    for content in history_contents(turns):
+    for content in _history_contents(turns):
         await runner.session_service.append_event(session, _session_event(content))
     return runner, session, user_id
 
@@ -524,10 +580,11 @@ def _generate_content_config(cfg: AiConfigRep) -> dict[str, Any] | None:
     """
     params = dict(model_parameters(cfg))
     if "max_output_tokens" not in params:
-        if "max_tokens" in params:
-            params["max_output_tokens"] = params.pop("max_tokens")
-        elif "max_completion_tokens" in params:
+        # An explicit max_output_tokens wins, then max_completion_tokens, then max_tokens (§1.12).
+        if "max_completion_tokens" in params:
             params["max_output_tokens"] = params.pop("max_completion_tokens")
+        elif "max_tokens" in params:
+            params["max_output_tokens"] = params.pop("max_tokens")
     if "stop_sequences" not in params and "stop" in params:
         params["stop_sequences"] = params.pop("stop")
     forwarded = select_forwarded_parameters(params, _GENERATE_CONTENT_FORWARDED_KEYS)
@@ -609,7 +666,8 @@ def normalize_output_schema(schema: Any) -> Any:
     copied = copy.deepcopy(schema)
     properties = copied.get("properties")
     if isinstance(properties, dict):
-        copied.setdefault("required", list(properties))
+        # Every property is required; an authored partial list does not survive (§1.9).
+        copied["required"] = list(properties)
         copied.setdefault("additionalProperties", False)
     return copied
 
@@ -808,6 +866,45 @@ def _session_event(content: Any) -> Any:
     return SimpleNamespace(author=author, content=content)
 
 
+def _request_messages(llm_request: Any, user_text: str) -> list[Any]:
+    """The composed conversation for the model span input (§1.5).
+
+    ``llm_request.contents`` holds the session turns and the current user turn, including
+    tool-continuation turns. Falls back to the bound user text when the request has no contents.
+    """
+    messages: list[Any] = []
+    contents = getattr(llm_request, "contents", None)
+    for content in contents or []:
+        role = (
+            content.get("role")
+            if isinstance(content, dict)
+            else getattr(content, "role", None)
+        )
+        text = _content_text(content)
+        if text:
+            role_name = "assistant" if role in ("model", "assistant") else "user"
+            messages.append(text_message(role_name, text))
+    if not messages and user_text:
+        messages = [text_message("user", user_text)]
+    return messages
+
+
+def _content_text(content: Any) -> str:
+    parts = (
+        content.get("parts")
+        if isinstance(content, dict)
+        else getattr(content, "parts", None)
+    )
+    texts: list[str] = []
+    for part in parts or []:
+        text = (
+            part.get("text") if isinstance(part, dict) else getattr(part, "text", None)
+        )
+        if text:
+            texts.append(str(text))
+    return "".join(texts)
+
+
 def event_text(event: Any) -> str:
     content = getattr(event, "content", None)
     if content is None and isinstance(event, dict):
@@ -862,7 +959,10 @@ def _parts(content: Any) -> list[Any]:
             parts.append(_text_part(str(block.get("text") or "")))
         elif block.get("type") == "image":
             source = block.get("source") or {}
-            raw = base64.b64decode(str(source.get("data") or ""))
+            if source.get("type") != "base64" or not source.get("data"):
+                # A URL image is not silently fetched; only inline bytes are mapped (§1.11).
+                continue
+            raw = base64.b64decode(str(source["data"]))
             parts.append(_image_part(str(source.get("media_type") or "image/png"), raw))
     return parts
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock
@@ -28,6 +29,7 @@ class _FakeTool:
     def __init__(self, func: Any, **kwargs: Any) -> None:
         self.func = func
         self.name = kwargs.get("name", "")
+        self.description = kwargs.get("description")
         _FakeTool.created.append(self)
 
 
@@ -138,6 +140,10 @@ class TestToAdkAgents:
         )
         assert result["response"] == "leaf-answer"
         assert result["usage"]["total"] == 5
+
+    async def test_invoke_takes_input_text_by_keyword(self) -> None:
+        result = await _adapter(_graph()).invoke(input_text="hi")
+        assert result["response"] == "leaf-answer"
 
     async def test_transfer_tool_selects_the_target(self) -> None:
         await _adapter(_graph()).invoke("hi")
@@ -258,6 +264,7 @@ class TestToAdkAgents:
         calls = [(call.args[0], call.args[2]) for call in tracker.track.call_args_list]
         assert [name for name, _ in calls] == [
             "$ld:ai:graph:node",
+            "$ld:ai:generation:success",
             "$ld:ai:graph:duration:total",
             "$ld:ai:graph:total_tokens",
             "$ld:ai:graph:invocation_success",
@@ -268,7 +275,8 @@ class TestToAdkAgents:
             0,
             "root",
         )
-        assert {data["configKey"] for _, data in calls[1:]} == {"graph-flag"}
+        assert calls[1][1]["configKey"] == "root"
+        assert {data["configKey"] for _, data in calls[2:]} == {"graph-flag"}
 
     async def test_runner_error_tracks_invocation_failure_and_ends_the_span(
         self, monkeypatch: pytest.MonkeyPatch
@@ -294,8 +302,139 @@ class TestToAdkAgents:
                     _graph(), context={"kind": "user", "key": "user-1"}
                 ).invoke("hi")
         events = [call.args[0] for call in tracker.track.call_args_list]
-        assert events == ["$ld:ai:graph:node", "$ld:ai:graph:invocation_failure"]
+        assert events == [
+            "$ld:ai:graph:node",
+            "$ld:ai:generation:error",
+            "$ld:ai:graph:invocation_failure",
+        ]
         assert tracker.track.call_args_list[-1].args[2]["configKey"] == "graph-flag"
+        span.end.assert_called()
+
+    async def test_each_visited_node_reports_generation_success(self) -> None:
+        class _HandoffRunner(_FakeRunner):
+            hops: ClassVar[int] = 0
+
+            async def run_async(self, **kwargs: Any) -> Any:
+                if _HandoffRunner.hops == 0:
+                    tool = next(
+                        item
+                        for item in _FakeTool.created
+                        if item.name == "transfer_to_leaf"
+                    )
+                    tool.func()
+                    _HandoffRunner.hops += 1
+                async for event in super().run_async(**kwargs):
+                    yield event
+
+        _HandoffRunner.hops = 0
+        tracker = MagicMock()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(native_mod, "InMemoryRunner", _HandoffRunner)
+            patch.setattr(native_mod, "get_client", lambda: tracker)
+            await _adapter(_graph(), context={"kind": "user", "key": "user-1"}).invoke(
+                "hi"
+            )
+        successes = [
+            call.args[2]
+            for call in tracker.track.call_args_list
+            if call.args[0] == "$ld:ai:generation:success"
+        ]
+        assert len(successes) == 2
+        assert len({data["runId"] for data in successes}) == 2
+        assert {data["configKey"] for data in successes} == {"root", "leaf"}
+
+    async def test_transfer_tool_description_carries_the_handoff_detail(self) -> None:
+        graph = _graph()
+        graph.root.edges[0].handoff = {"description": "Handle billing."}
+        await _adapter(graph).invoke("hi")
+        tool = next(
+            item for item in _FakeTool.created if item.name == "transfer_to_leaf"
+        )
+        assert tool.description == "Transfer control to leaf. Handle billing."
+
+    async def test_transfer_tool_description_falls_back_to_target_instructions(
+        self,
+    ) -> None:
+        await _adapter(_graph()).invoke("hi")
+        tool = next(
+            item for item in _FakeTool.created if item.name == "transfer_to_leaf"
+        )
+        assert tool.description == "Transfer control to leaf. instructions-leaf"
+
+    async def test_keys_that_sanitize_the_same_keep_distinct_names(self) -> None:
+        dash = _node("a-b", terminal=True)
+        under = _node("a_b", terminal=True)
+        root = _node(
+            "root",
+            terminal=False,
+            edges=[
+                SimpleNamespace(target_key="a-b", key="e1", source_key="root"),
+                SimpleNamespace(target_key="a_b", key="e2", source_key="root"),
+            ],
+        )
+        nodes = {"root": root, "a-b": dash, "a_b": under}
+        graph = SimpleNamespace(
+            enabled=True,
+            key="graph-flag",
+            root=root,
+            get_node=lambda key: nodes[key],
+        )
+        await _adapter(graph).invoke("hi")
+        names = [tool.name for tool in _FakeTool.created]
+        assert names.count("transfer_to_a_b") == 1
+        assert len(set(names)) == len(names)
+        agent_names = [
+            call.kwargs["name"] for call in native_mod.LlmAgent.call_args_list
+        ]
+        assert len(set(agent_names)) == 3
+
+    async def test_graph_span_carries_usage_attributes(self) -> None:
+        span = MagicMock()
+        tracer = MagicMock()
+        tracer.start_span.return_value = span
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(
+                native_mod, "trace", SimpleNamespace(get_tracer=lambda _name: tracer)
+            )
+            await _adapter(_graph()).invoke("hi")
+        span.set_attribute.assert_any_call("gen_ai.usage.input_tokens", 2)
+        span.set_attribute.assert_any_call("gen_ai.usage.output_tokens", 3)
+        span.set_attribute.assert_any_call("gen_ai.usage.total_tokens", 5)
+
+    async def test_cancelled_run_tracks_failure_and_marks_the_span(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _Cancel(_FakeRunner):
+            async def run_async(self, **kwargs: Any) -> Any:
+                if False:
+                    yield None
+                raise asyncio.CancelledError()
+
+        tracker = MagicMock()
+        span = MagicMock()
+        tracer = MagicMock()
+        tracer.start_span.return_value = span
+        monkeypatch.setattr(native_mod, "InMemoryRunner", _Cancel)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(native_mod, "get_client", lambda: tracker)
+            patch.setattr(
+                native_mod, "trace", SimpleNamespace(get_tracer=lambda _name: tracer)
+            )
+            with pytest.raises(asyncio.CancelledError):
+                await _adapter(
+                    _graph(), context={"kind": "user", "key": "user-1"}
+                ).invoke("hi")
+        events = [call.args[0] for call in tracker.track.call_args_list]
+        assert events == [
+            "$ld:ai:graph:node",
+            "$ld:ai:generation:error",
+            "$ld:ai:graph:invocation_failure",
+        ]
+        attrs = {
+            call.args[0]: call.args[1] for call in span.set_attribute.call_args_list
+        }
+        assert attrs.get("launchdarkly.run.cancelled") is True
+        assert attrs.get("error.type") == "cancelled"
         span.end.assert_called()
 
 

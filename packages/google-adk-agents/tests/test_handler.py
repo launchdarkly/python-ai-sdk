@@ -6,7 +6,9 @@ The ADK runtime is mocked. These tests must not open a network connection.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import json
 from types import SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock
@@ -16,8 +18,8 @@ import pytest
 import launchdarkly_ai_google_adk_agents.handler as handler_mod
 import launchdarkly_ai_google_adk_agents.spans as spans_mod
 from launchdarkly_ai_google_adk_agents.handler import (
+    _history_contents,
     create_google_adk_agents_handler,
-    history_contents,
 )
 
 BASE_CONFIG: dict[str, Any] = {
@@ -369,6 +371,21 @@ class TestPromptAndRun:
             "top_p": 0.8,
         }
 
+    async def test_max_completion_tokens_wins_over_max_tokens(self) -> None:
+        config = {
+            **BASE_CONFIG,
+            "model": {
+                "name": "gemini-2.5-flash",
+                "parameters": {
+                    "max_tokens": 128,
+                    "max_completion_tokens": 256,
+                },
+            },
+        }
+        await create_google_adk_agents_handler()(config, "hello")
+        gcc = handler_mod.LlmAgent.call_args.kwargs.get("generate_content_config")
+        assert gcc == {"max_output_tokens": 256}
+
     async def test_history_is_seeded_before_run(self) -> None:
         history = [
             {"role": "user", "content": "earlier"},
@@ -384,8 +401,29 @@ class TestPromptAndRun:
 
 
 class TestHistoryContents:
+    def test_url_image_blocks_are_not_sent_as_empty_inline_data(self) -> None:
+        contents = _history_contents(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "see"},
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "url",
+                                "url": "https://example.com/a.png",
+                            },
+                        },
+                    ],
+                }
+            ]
+        )
+        assert len(contents[0].parts) == 1
+        assert contents[0].parts[0].text == "see"
+
     def test_image_history_uses_inline_data_bytes(self) -> None:
-        contents = history_contents(
+        contents = _history_contents(
             [
                 {
                     "role": "user",
@@ -541,6 +579,18 @@ class TestTools:
         assert passed["additionalProperties"] is False
         assert "required" not in schema
 
+    async def test_output_schema_replaces_a_partial_required_list(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "required": ["a"],
+        }
+        await create_google_adk_agents_handler()(
+            {**BASE_CONFIG, "outputFormat": schema}, "hello"
+        )
+        passed = handler_mod.LlmAgent.call_args.kwargs["output_schema"]
+        assert passed["required"] == ["a", "b"]
+
 
 class TestTelemetry:
     async def test_model_turn_uses_span_helpers(self) -> None:
@@ -618,11 +668,59 @@ class TestTelemetry:
             await create_google_adk_agents_handler()(BASE_CONFIG, "hello")
         spans_mod.fail_span.assert_called()
 
+    async def test_cancelled_run_fails_the_root_span_with_the_cancellation(
+        self,
+    ) -> None:
+        _FakeRunner.explode = asyncio.CancelledError()
+        with pytest.raises(asyncio.CancelledError):
+            await create_google_adk_agents_handler()(BASE_CONFIG, "hello")
+        root_calls = [
+            call
+            for call in spans_mod.fail_span.call_args_list
+            if call.args and call.args[0] is spans_mod.start_root_span.return_value
+        ]
+        assert root_calls
+        assert isinstance(root_calls[0].args[1], asyncio.CancelledError)
+
+    async def test_capture_content_writes_root_span_messages(self) -> None:
+        root = spans_mod.start_root_span.return_value
+        await create_google_adk_agents_handler(capture_content=True)(
+            BASE_CONFIG, "hello"
+        )
+        attrs = {
+            call.args[0]: call.args[1]
+            for call in root.set_attribute.call_args_list
+            if len(call.args) >= 2
+        }
+        assert "gen_ai.input.messages" in attrs
+        assert "gen_ai.output.messages" in attrs
+        assert "Be helpful." in attrs["gen_ai.system_instructions"]
+
+    async def test_capture_content_off_writes_no_root_span_messages(self) -> None:
+        root = spans_mod.start_root_span.return_value
+        await create_google_adk_agents_handler(capture_content=False)(
+            BASE_CONFIG, "hello"
+        )
+        keys = [
+            call.args[0]
+            for call in root.set_attribute.call_args_list
+            if len(call.args) >= 2
+        ]
+        assert "gen_ai.input.messages" not in keys
+
+    def test_bedrock_provider_name_is_aws_bedrock(self) -> None:
+        config = {
+            "model": {"name": "anthropic.claude-sonnet-4-5"},
+            "provider": {"name": "Bedrock"},
+            "instructions": "hi",
+        }
+        assert spans_mod.serving_provider(config) == "aws.bedrock"
+
     async def test_abandon_open_spans_does_not_fail_them(self) -> None:
         await create_google_adk_agents_handler()(BASE_CONFIG, "hello")
         plugin = _FakeRunner.last.plugins[0]
         spans_mod.fail_span.reset_mock()
-        plugin.abandon_open_spans(set())
+        plugin.abandon_open_spans()
         spans_mod.fail_span.assert_not_called()
 
 
@@ -692,6 +790,33 @@ class TestModelSpanLifetime:
         )
         assert spans_mod.finish_model_span.call_args.args[3] == "length"
 
+    async def test_chat_span_input_follows_the_request_contents(self) -> None:
+        await create_google_adk_agents_handler(capture_content=True)(
+            BASE_CONFIG, "hello"
+        )
+        plugin = _FakeRunner.last.plugins[0]
+        span = MagicMock()
+        span.attributes = {}
+        span.set_attribute = lambda key, value: span.attributes.__setitem__(key, value)
+        spans_mod.start_model_span.return_value = span
+        await plugin.before_model_callback(
+            callback_context=SimpleNamespace(),
+            llm_request=SimpleNamespace(
+                contents=[
+                    SimpleNamespace(
+                        role="user", parts=[SimpleNamespace(text="earlier")]
+                    ),
+                    SimpleNamespace(role="model", parts=[SimpleNamespace(text="ack")]),
+                    SimpleNamespace(role="user", parts=[SimpleNamespace(text="now")]),
+                ]
+            ),
+        )
+        messages = json.loads(span.attributes["gen_ai.input.messages"])
+        contents = [json.dumps(message) for message in messages]
+        assert any("earlier" in c for c in contents)
+        assert any("ack" in c for c in contents)
+        assert any("now" in c for c in contents)
+
 
 class TestUsageAcrossTurns:
     async def test_usage_sums_every_non_partial_event(self) -> None:
@@ -729,6 +854,19 @@ class TestStreaming:
                 root.end.assert_called()
         assert seen_done
 
+    async def test_stream_cancellation_fails_the_root_without_abandoned(
+        self,
+    ) -> None:
+        _FakeRunner.explode = asyncio.CancelledError()
+        handler = create_google_adk_agents_handler()
+        with pytest.raises(asyncio.CancelledError):
+            async for _ in await handler.stream(BASE_CONFIG, "hello"):
+                pass
+        root = spans_mod.start_root_span.return_value
+        keys = [call.args[0] for call in root.set_attribute.call_args_list]
+        assert "launchdarkly.stream.abandoned" not in keys
+        assert spans_mod.fail_span.called
+
     async def test_stream_yields_chunks_then_one_done(self) -> None:
         _FakeRunner.events = [
             _event("hel", partial=True, final=False),
@@ -761,13 +899,23 @@ class TestStreaming:
                 super().abandon_open_spans(*args, **kwargs)
 
         monkeypatch.setattr(handler_mod, "LaunchDarklyTelemetryPlugin", _SpyPlugin)
+        _FakeRunner.events = [
+            _event("part", partial=True, final=False),
+            _event("answer"),
+        ]
         handler = create_google_adk_agents_handler()
         generator = await handler.stream(BASE_CONFIG, "hello")
-        await generator.__anext__()
+        first = await generator.__anext__()
+        assert first == {"type": "chunk", "text": "part"}
         spans_mod.fail_span.reset_mock()
         await generator.aclose()
         assert abandoned == [True]
         spans_mod.fail_span.assert_not_called()
+        root = spans_mod.start_root_span.return_value
+        root.set_attribute.assert_any_call("launchdarkly.stream.abandoned", True)
+        root.set_attribute.assert_any_call("launchdarkly.run.cancelled", True)
+        root.set_attribute.assert_any_call("error.type", "cancelled")
+        root.end.assert_called()
 
 
 class _AdkLikeFunctionTool:

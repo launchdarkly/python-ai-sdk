@@ -10,7 +10,6 @@ from .graph import google_adk_graph
 from .handler import (
     create_google_adk_agents_handler,
     google_adk_agents,
-    history_contents,
 )
 from .native_graph import to_adk_agents
 
@@ -18,7 +17,6 @@ __all__ = [
     "create_google_adk_agents_handler",
     "google_adk_agents",
     "google_adk_graph",
-    "history_contents",
     "to_adk_agents",
 ]
 
