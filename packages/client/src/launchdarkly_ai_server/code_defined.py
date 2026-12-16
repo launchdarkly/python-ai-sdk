@@ -36,6 +36,7 @@ import dataclasses
 import inspect
 import logging
 import math
+import threading
 import time
 import uuid
 from collections.abc import Callable, Coroutine, Mapping, Sequence
@@ -187,6 +188,12 @@ _logged: set[tuple[Any, ...]] = set()
 _open_runs: set[_Run] = set()
 #: Background judge and shadow scheduling, held so it is not collected mid-flight.
 _background: set[asyncio.Task[Any]] = set()
+#: The SDK's own event loop, on a daemon thread, started on first use: judges and
+#: shadows of a synchronous run whose own loop never runs again start here.
+_sdk_loop: asyncio.AbstractEventLoop | None = None
+_sdk_loop_lock = threading.Lock()
+#: Work submitted to the SDK's loop, for ``shutdown()``.
+_sdk_futures: set[Any] = set()
 
 
 # ─── Logging once ────────────────────────────────────────────────────────────
@@ -209,9 +216,47 @@ def _on_shutdown() -> None:
         run.unfinished()
     _open_runs.clear()
     for task in list(_background):
-        task.cancel()
+        _cancel_task(task)
     _background.clear()
+    for future in list(_sdk_futures):
+        future.cancel()
+    _sdk_futures.clear()
     _logged.clear()
+
+
+def _cancel_task(task: asyncio.Task[Any]) -> None:
+    """Cancels *task* from any thread: through its loop when that loop is running
+    on another thread, such as the SDK's own loop."""
+    loop = task.get_loop()
+    try:
+        current: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+    except RuntimeError:
+        current = None
+    if loop is not current and loop.is_running():
+        loop.call_soon_threadsafe(task.cancel)
+    else:
+        task.cancel()
+
+
+def _get_sdk_loop() -> asyncio.AbstractEventLoop:
+    global _sdk_loop
+    with _sdk_loop_lock:
+        if _sdk_loop is None or _sdk_loop.is_closed():
+            loop = asyncio.new_event_loop()
+            threading.Thread(
+                target=loop.run_forever, name="launchdarkly-ai-background", daemon=True
+            ).start()
+            _sdk_loop = loop
+        return _sdk_loop
+
+
+def _spawn_on_sdk_loop(coro: Coroutine[Any, Any, Any]) -> Any:
+    """Runs *coro* on the SDK's own loop, and returns its future. ``shutdown()``
+    cancels it."""
+    future = asyncio.run_coroutine_threadsafe(coro, _get_sdk_loop())
+    _sdk_futures.add(future)
+    future.add_done_callback(_sdk_futures.discard)
+    return future
 
 
 register_shutdown_hook("Code-defined runs", _on_shutdown)
@@ -286,12 +331,24 @@ def _spawn(coro: Coroutine[Any, Any, Any]) -> None:
 async def _wait_for_background_for_testing() -> None:
     from .shadows import _wait_for_shadows_for_testing
 
-    while _background:
-        pending = [task for task in _background if not task.done()]
+    loop = asyncio.get_running_loop()
+    while True:
         _background.difference_update(task for task in list(_background) if task.done())
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        pending = [task for task in _background if task.get_loop() is loop]
+        if not pending:
+            break
+        await asyncio.gather(*pending, return_exceptions=True)
     await _wait_for_shadows_for_testing()
+    if loop is not _sdk_loop:
+        futures = [asyncio.wrap_future(f) for f in list(_sdk_futures)]
+        if futures:
+            await asyncio.gather(*futures, return_exceptions=True)
+        if _sdk_loop is not None and _sdk_loop.is_running():
+            await asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(
+                    _wait_for_background_for_testing(), _sdk_loop
+                )
+            )
 
 
 # ─── Arguments ───────────────────────────────────────────────────────────────
@@ -845,6 +902,13 @@ class _Run:
         self.before_end: Callable[[], None] | None = None
         #: Set by :meth:`hold_after_success`: judges and shadows wait for it.
         self._run_returned: asyncio.Event | None = None
+        #: What the judges and shadows run with, once the run succeeded.
+        self._success: tuple[Any, bool] | None = None
+        #: Judges and shadows start once: on the run's loop, or on the SDK's.
+        self._started_after_success = False
+        self._start_lock = threading.Lock()
+        #: The SDK-loop start of a synchronous run, cancelled once its loop ran.
+        self._sync_fallback: Any = None
         self._children: dict[str, Any] = {}
         self._tool_slots: dict[str, int] = {}
         self._invocations: list[ToolInvocation] = []
@@ -1056,6 +1120,7 @@ class _Run:
         except Exception:
             logger.warning("Could not end a code-defined run", exc_info=True)
             return
+        self._success = (output, judge_output)
         _spawn(self._after_success(output, judge_output))
 
     def fail(
@@ -1160,6 +1225,41 @@ class _Run:
         if self._run_returned is not None:
             self._run_returned.set()
 
+    def release_after_sync_return(self) -> None:
+        """A synchronous runner (``Runner.run_sync``) returned, and the loop it ran
+        on stopped: judges and shadows start the next time that loop runs. If it
+        has not run within ``run_timeout_seconds`` of now, they start on the SDK's
+        own loop instead, and ``shutdown()`` drops them."""
+        self.release_after_success()
+        if self._success is None or self._started_after_success:
+            return
+        output, judge_output = self._success
+        timeout = self.tracker.resolution.options.run_timeout_seconds
+        try:
+            self._sync_fallback = _spawn_on_sdk_loop(
+                self._after_sync_timeout(timeout, output, judge_output)
+            )
+        except Exception:
+            logger.debug("Could not start the SDK's own loop", exc_info=True)
+
+    async def _after_sync_timeout(
+        self, timeout: float, output: Any, judge_output: bool
+    ) -> None:
+        await asyncio.sleep(timeout)
+        if self._claim_after_success():
+            logger.debug(
+                "A synchronous run's loop did not run again; starting its judges "
+                "on the SDK's own loop"
+            )
+            await self._run_after_success(output, judge_output)
+
+    def _claim_after_success(self) -> bool:
+        with self._start_lock:
+            if self._started_after_success:
+                return False
+            self._started_after_success = True
+            return True
+
     async def _wait_for_runner(self) -> None:
         held = self._run_returned
         if held is None:
@@ -1175,6 +1275,12 @@ class _Run:
 
     async def _after_success(self, output: Any, judge_output: bool) -> None:
         await self._wait_for_runner()
+        if self._claim_after_success():
+            if self._sync_fallback is not None:
+                self._sync_fallback.cancel()
+            await self._run_after_success(output, judge_output)
+
+    async def _run_after_success(self, output: Any, judge_output: bool) -> None:
         try:
             await self._judges(output, judge_output)
         except Exception:

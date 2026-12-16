@@ -1472,18 +1472,21 @@ class TestToolKeys:
             assert "Skill" in options.allowed_tools
         assert not await _deny_of(options, "Skill", tmp_path)
 
-    @pytest.mark.parametrize("tools", [None, ["Read", "Bash"]])
+    @pytest.mark.parametrize(
+        "tools", [None, {"type": "preset", "preset": "claude_code"}, ["Read", "Bash"]]
+    )
     async def test_skills_keep_skill_offered_when_the_selection_omits_it(
-        self, tools: list[str] | None, tmp_path: Path
+        self, tools: Any, tmp_path: Path
     ) -> None:
         """With skills enabled, ``Skill`` is added to ``tools`` (for an unset
-        ``tools`` and for an explicit list that omits it), never disallowed, never
-        denied, and ``allowed_tools`` and ``skills`` stay as the code set them."""
+        ``tools``, a preset, and an explicit list that omits it), never disallowed,
+        never denied, and ``allowed_tools`` and ``skills`` stay as the code set
+        them."""
         _client(_selecting("Read"))
         code = _code_options(allowed_tools=["Read"], skills="all", tools=tools)
         options = await _resolve(code)
         assert options.tools == ["Read", "Skill"]
-        assert options.disallowed_tools == ([] if tools is None else ["Bash"])
+        assert options.disallowed_tools == (["Bash"] if isinstance(tools, list) else [])
         assert options.allowed_tools == ["Read"]
         assert options.skills == "all"
         assert not await _deny_of(options, "Skill", tmp_path)

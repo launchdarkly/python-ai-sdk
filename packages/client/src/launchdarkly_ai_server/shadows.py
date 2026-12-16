@@ -112,8 +112,10 @@ def _task_timeout(task: ShadowTask) -> float:
 
 
 def _cancel_running() -> None:
+    from .code_defined import _cancel_task
+
     for task in list(_running):
-        task.cancel()
+        _cancel_task(task)
     _running.clear()
 
 
@@ -121,8 +123,12 @@ register_shutdown_hook("Shadow requests", _cancel_running)
 
 
 async def _wait_for_shadows_for_testing() -> None:
-    while _running:
-        await asyncio.gather(*list(_running), return_exceptions=True)
+    loop = asyncio.get_running_loop()
+    while True:
+        pending = [t for t in list(_running) if t.get_loop() is loop and not t.done()]
+        if not pending:
+            break
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 @dataclass(frozen=True)

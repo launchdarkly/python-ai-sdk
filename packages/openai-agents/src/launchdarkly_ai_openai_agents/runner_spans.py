@@ -54,10 +54,14 @@ class _Call:
         self.runs: list[Any] = []
         self.settled = False
 
-    def settle(self) -> None:
+    def settle(self, *, sync: bool = False) -> None:
+        """*sync*: a ``Runner.run_sync`` call returned, and its loop stopped."""
         self.settled = True
         for run in self.runs:
-            run.release_after_success()
+            if sync:
+                run.release_after_sync_return()
+            else:
+                run.release_after_success()
         self.runs.clear()
 
 
@@ -122,7 +126,7 @@ def _wrap_runner() -> None:
             return sync_fn(cls, *args, **kwargs)
         finally:
             _CALL.reset(token)
-            call.settle()
+            call.settle(sync=True)
 
     def run_streamed(cls: Any, *args: Any, **kwargs: Any) -> Any:
         call = _Call()

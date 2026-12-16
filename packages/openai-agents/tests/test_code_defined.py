@@ -10,6 +10,7 @@ import asyncio
 import gc
 import json
 import logging
+import threading
 import time
 from collections.abc import Iterator
 from types import SimpleNamespace
@@ -2507,6 +2508,57 @@ class TestReviewFindings:
             loop.run_until_complete(_settle())
             assert len(calls) == 1
             assert returned <= calls[0][0] < returned + 1.0
+        finally:
+            asyncio.set_event_loop(None)
+            loop.close()
+
+    def test_a_run_sync_whose_loop_never_runs_again_starts_on_the_sdks_loop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """After ``Runner.run_sync`` returns, nothing runs the default loop again:
+        the shadow starts on the SDK's own loop once ``run_timeout_seconds`` has
+        passed from the return, and not before."""
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            holder, calls, run_config = loop.run_until_complete(
+                self._handoff_setup(monkeypatch, run_timeout_seconds=0.5)
+            )
+            Runner.run_sync(holder[0], "hi", run_config=run_config)
+            returned = time.monotonic()
+            time.sleep(0.3)
+            assert calls == []
+            deadline = time.monotonic() + 5
+            while not calls and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert len(calls) == 1
+            assert calls[0][0] - returned >= 0.49
+            # The loop running later does not start it a second time.
+            loop.run_until_complete(_settle())
+            assert len(calls) == 1
+        finally:
+            asyncio.set_event_loop(None)
+            loop.close()
+
+    def test_shutdown_drops_a_run_syncs_pending_sdk_loop_start(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            holder, calls, run_config = loop.run_until_complete(
+                self._handoff_setup(monkeypatch, run_timeout_seconds=0.3)
+            )
+            Runner.run_sync(holder[0], "hi", run_config=run_config)
+            # Another thread's loop runs shutdown(), so the run's loop stays idle.
+            worker = threading.Thread(target=lambda: asyncio.run(shutdown()))
+            worker.start()
+            worker.join()
+            time.sleep(0.6)
+            assert calls == []
+            # The run's own task was cancelled too: running the loop starts nothing.
+            loop.run_until_complete(_settle())
+            assert calls == []
         finally:
             asyncio.set_event_loop(None)
             loop.close()
