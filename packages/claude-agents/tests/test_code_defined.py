@@ -15,7 +15,6 @@ import logging
 import os
 import time
 from collections.abc import Iterator
-from datetime import UTC
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -985,21 +984,21 @@ class TestFinalResponseAfterStop:
         assert sorted(inputs) == [7, 10]
         assert _names(client).count("$ld:ai:generation:success") == 2
 
-    async def test_a_final_response_written_after_the_next_prompt_is_still_found(
-        self, tmp_path: Path
+    async def test_without_links_the_next_prompt_ends_the_wait_with_the_turns_before_it(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Claude Code may write a run's final response after the session's next
-        prompt: the waiting run still finds it past the cut by its text, and the
-        next run never counts it."""
+        """A transcript without entry links is never guessed at: the waiting run
+        ends at the next prompt with its turns before it, and a response written
+        after that prompt is the next run's."""
         client = _client(_variation())
         session = Session(await _resolve(), tmp_path)
         await self._run_to_stop(session)
-        await session.prompt("next", prompt_id="p2")
-        assert "$ld:ai:generation:success" not in _names(client)
+        with caplog.at_level(logging.DEBUG):
+            await session.prompt("next", prompt_id="p2")
+        assert _names(client).count("$ld:ai:generation:success") == 1
+        assert self._tokens(client)["$ld:ai:tokens:input"] == 10
+        assert any("no entry links" in r.message for r in caplog.records)
         self._write_final(session)
-        await asyncio.sleep(0.2)
-        inputs = [v for n, _, v in _events(client) if n == "$ld:ai:tokens:input"]
-        assert inputs == [18]
         session.write(
             _assistant(
                 "m3", _text("second"), usage={"input_tokens": 7, "output_tokens": 1}
@@ -1008,7 +1007,7 @@ class TestFinalResponseAfterStop:
         await session.stop("second")
         await _settle()
         inputs = [v for n, _, v in _events(client) if n == "$ld:ai:tokens:input"]
-        assert inputs == [18, 7]
+        assert inputs == [10, 15]
 
     async def test_a_fallback_whose_read_outlasts_its_wait_ends_as_a_success(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2103,76 +2102,6 @@ class TestStoppingBookkeeping:
         assert _names(client).count("$ld:ai:generation:success") == 1
 
 
-class TestDelayedFinalAcrossPrompts:
-    async def _waiting_then_next_prompt(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> tuple[MagicMock, Session, Any]:
-        # A slow poll, so the waiting run's own read does not get there first.
-        monkeypatch.setattr(module, "_TRANSCRIPT_POLL_S", 1.0)
-        client = _client(_variation())
-        options = await _resolve()
-        session = Session(options, tmp_path)
-        await TestFinalResponseAfterStop()._run_to_stop(session)
-        await session.prompt("next", prompt_id="p2")
-        return client, session, options.hooks["Stop"][-1].hooks[0].__self__
-
-    def _inputs_by_run(self, client: MagicMock) -> list[Any]:
-        return sorted(v for n, _, v in _events(client) if n == "$ld:ai:tokens:input")
-
-    async def test_the_next_run_never_claims_the_earlier_runs_delayed_final(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        client, session, _hooks = await self._waiting_then_next_prompt(
-            tmp_path, monkeypatch
-        )
-        TestFinalResponseAfterStop()._write_final(session)
-        session.write(
-            _assistant(
-                "m3", _text("second"), usage={"input_tokens": 7, "output_tokens": 1}
-            )
-        )
-        await session.stop("second")
-        assert self._inputs_by_run(client) == [7, 18]
-        await _settle()
-        assert self._inputs_by_run(client) == [7, 18]
-
-    async def test_a_later_prompt_never_moves_the_cut(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _, session, hooks = await self._waiting_then_next_prompt(tmp_path, monkeypatch)
-        ((earlier,),) = hooks._stopping.values()
-        cut = earlier.end_offset
-        session.write(_assistant("m3", _text("second")))
-        await session.prompt("third", prompt_id="p3")
-        assert earlier.end_offset == cut
-
-    async def test_the_next_runs_answer_with_the_same_text_is_never_taken(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The earlier run's final never arrives, and the next run answers with the
-        same text: written after the cut, that answer stays the next run's."""
-        from datetime import datetime, timedelta
-
-        client, session, _hooks = await self._waiting_then_next_prompt(
-            tmp_path, monkeypatch
-        )
-        later = (datetime.now(UTC) + timedelta(seconds=1)).isoformat()
-        session.write(
-            _assistant(
-                "m3",
-                _text("Done."),
-                ts=later,
-                usage={"input_tokens": 7, "output_tokens": 1},
-            )
-        )
-        # The waiting run reads the transcript before the next run's Stop.
-        monkeypatch.setattr(module, "_TRANSCRIPT_POLL_S", 0.05)
-        await asyncio.sleep(1.1)
-        await session.stop("Done.")
-        await _settle()
-        assert self._inputs_by_run(client) == [7, 10]
-
-
 class TestPermissionRuleToolsForJudges:
     async def test_judges_see_the_tool_name_not_the_rule(self) -> None:
         _client(_selecting("Bash"))
@@ -2288,6 +2217,43 @@ class TestLinkedTranscripts:
         await asyncio.sleep(0.2)
         assert _names(client).count("$ld:ai:generation:success") == 1
         assert self._inputs(client) == [18]
+
+    async def test_a_later_prompt_never_moves_the_cut(self, tmp_path: Path) -> None:
+        _client(_variation())
+        options = await _resolve()
+        session = Session(options, tmp_path)
+        await self._run_to_stop(session)
+        await session.prompt("next", prompt_id="p2")
+        hooks = options.hooks["Stop"][-1].hooks[0].__self__
+        ((earlier,),) = hooks._stopping.values()
+        cut = earlier.end_offset
+        session.write(_linked(_assistant("m3", _text("partial")), "a3", "p2"))
+        await session.prompt("third", prompt_id="p3")
+        assert earlier.end_offset == cut
+
+    async def test_a_late_final_linked_through_entries_after_the_cut_is_the_runs(
+        self, tmp_path: Path
+    ) -> None:
+        """The chain is followed through entries written after the cut that are
+        not a prompt, back to one of the run's entries."""
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
+        await session.prompt("next", prompt_id="p2")
+        session.write(_linked({"type": "system", "content": "note"}, "s1", "r1"))
+        session.write(
+            _linked(
+                _assistant(
+                    "m2", _text("Done."), usage={"input_tokens": 8, "output_tokens": 32}
+                ),
+                "a2",
+                "s1",
+            )
+        )
+        self._next_answer(session)
+        await session.stop("second")
+        await _settle()
+        assert self._inputs(client) == [7, 18]
 
     async def test_a_later_runs_stop_failure_waits_for_the_earlier_runs_read(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2455,22 +2421,3 @@ class TestNextPromptEntryAndPartialFinals:
         ]
         # The answer is counted on the next run, not the earlier one.
         assert tokens == [(runs[1], 7)]
-
-    async def test_a_partly_written_unlinked_final_is_left_to_the_waiting_run(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(module, "_TRANSCRIPT_POLL_S", 0.3)
-        client = _client(_variation())
-        options = await _resolve()
-        session = Session(options, tmp_path)
-        await TestFinalResponseAfterStop()._run_to_stop(session)
-        await session.prompt("next", prompt_id="p2")
-        usage = {"input_tokens": 8, "output_tokens": 32}
-        session.write(_assistant("m2", _text("Do"), usage=usage))
-        hooks = options.hooks["Stop"][-1].hooks[0].__self__
-        (later,) = hooks._runs.values()
-        later.run.unfinished()  # a release or timeout of the next run
-        session.write(_assistant("m2", _text("ne."), usage=usage))
-        await _settle()
-        inputs = [v for n, _, v in _events(client) if n == "$ld:ai:tokens:input"]
-        assert inputs == [18]
