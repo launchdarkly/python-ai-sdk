@@ -313,7 +313,7 @@ def _create_google_adk_agents_handler(
         ended: set[int] = set()
         capture = effective_capture_content(capture_content)
         instruction = _instruction(cfg, variables)
-        root = spanlib.start_root_span(cfg, variables)
+        root = spanlib.start_root_span(cfg, variables, capture_content=capture)
         plugin = LaunchDarklyTelemetryPlugin(
             cfg, spanlib.parent_context_of(root), capture, ended
         )
@@ -406,7 +406,7 @@ def _create_google_adk_agents_handler(
         ended: set[int] = set()
         capture = effective_capture_content(capture_content)
         instruction = _instruction(cfg, variables)
-        root = spanlib.start_root_span(cfg, variables)
+        root = spanlib.start_root_span(cfg, variables, capture_content=capture)
         plugin = LaunchDarklyTelemetryPlugin(
             cfg, spanlib.parent_context_of(root), capture, ended
         )

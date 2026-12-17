@@ -59,7 +59,9 @@ def serving_provider(config: AiConfigRep) -> str:
     return name
 
 
-def start_root_span(config: AiConfigRep, variables: dict[str, Any]) -> Any:
+def start_root_span(
+    config: AiConfigRep, variables: dict[str, Any], *, capture_content: bool = False
+) -> Any:
     """Opens the ``invoke_agent`` root. It is the only span with LaunchDarkly identity."""
     if not _HAS_OTEL:
         return None
@@ -71,7 +73,7 @@ def start_root_span(config: AiConfigRep, variables: dict[str, Any]) -> Any:
         model_name(config),
         legacy_system="google_adk",
     )
-    set_ld_span_attributes(span, variables)
+    set_ld_span_attributes(span, variables, capture_content=capture_content)
     return span
 
 
