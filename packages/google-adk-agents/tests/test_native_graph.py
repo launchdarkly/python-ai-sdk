@@ -381,9 +381,14 @@ class TestToAdkAgents:
         assert calls[2][1]["configKey"] == "root"
         # The graph-level aggregated events have the graph flag key
         graph_agg = [
-            (n, d) for n, d in calls
-            if n in ("$ld:ai:graph:duration:total", "$ld:ai:graph:total_tokens",
-                     "$ld:ai:graph:invocation_success")
+            (n, d)
+            for n, d in calls
+            if n
+            in (
+                "$ld:ai:graph:duration:total",
+                "$ld:ai:graph:total_tokens",
+                "$ld:ai:graph:invocation_success",
+            )
         ]
         assert {data["configKey"] for _, data in graph_agg} == {"graph-flag"}
 
@@ -639,3 +644,59 @@ class TestModelTransport:
             patch.setattr(native_mod, "InMemoryRunner", _TwoTurns)
             result = await _adapter(_graph()).invoke("hi")
         assert result["usage"] == {"input": 6, "output": 4, "total": 10}
+
+
+class TestNativeGraphErrorEvent:
+    """Removing the error-event check in _run_agent must fail a test."""
+
+    async def test_error_event_raises_adk_error_event(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from launchdarkly_ai_google_adk_agents.handler import AdkErrorEvent
+
+        error_event = SimpleNamespace(
+            content=SimpleNamespace(parts=[SimpleNamespace(text="blocked")]),
+            partial=False,
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=5,
+                candidates_token_count=0,
+                total_token_count=5,
+            ),
+            error_code="SAFETY",
+            error_message="Content was blocked by safety settings",
+        )
+        error_event.is_final_response = lambda: True
+
+        class _ErrorRunner(_FakeRunner):
+            async def run_async(self, **kwargs: Any) -> Any:
+                yield error_event
+
+        monkeypatch.setattr(native_mod, "InMemoryRunner", _ErrorRunner)
+        with pytest.raises(AdkErrorEvent, match="SAFETY"):
+            await _adapter(_graph()).invoke("hi")
+
+    async def test_original_exception_preserved_over_error_event(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """When ADK yields an error event and then re-raises, the original propagates."""
+        error_event = SimpleNamespace(
+            content=SimpleNamespace(parts=[SimpleNamespace(text="blocked")]),
+            partial=False,
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=5,
+                candidates_token_count=0,
+                total_token_count=5,
+            ),
+            error_code="SAFETY",
+            error_message="Content was blocked",
+        )
+        error_event.is_final_response = lambda: True
+
+        class _ErrorThenRaise(_FakeRunner):
+            async def run_async(self, **kwargs: Any) -> Any:
+                yield error_event
+                raise RuntimeError("original model error")
+
+        monkeypatch.setattr(native_mod, "InMemoryRunner", _ErrorThenRaise)
+        with pytest.raises(RuntimeError, match="original model error"):
+            await _adapter(_graph()).invoke("hi")

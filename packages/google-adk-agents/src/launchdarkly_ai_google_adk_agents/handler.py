@@ -171,6 +171,15 @@ class LaunchDarklyTelemetryPlugin(BasePlugin):  # type: ignore[misc]
         prompt, candidates, _total = spanlib.usage_counts(
             getattr(llm_response, "usage_metadata", None)
         )
+        error_code = getattr(llm_response, "error_code", None)
+        error_message = getattr(llm_response, "error_message", None)
+        if error_code or error_message:
+            detail = str(error_message or error_code or "unknown error")
+            spanlib.fail_span(
+                span,
+                AdkErrorEvent(f"ADK model error ({error_code or 'unknown'}): {detail}"),
+            )
+            return
         spanlib.finish_model_span(
             span,
             self.config,
@@ -425,6 +434,7 @@ def _create_google_adk_agents_handler(
             )
             output = ""
             turn_had_partials = False
+            adk_error: AdkErrorEvent | None = None
             async for event in runner.run_async(
                 user_id=user_id,
                 session_id=session.id,
@@ -443,7 +453,9 @@ def _create_google_adk_agents_handler(
                     yield {"type": "chunk", "text": text}
                     output += text
                 turn_had_partials = False
-                _check_error_event(event)
+                adk_error = _detect_error_event(event) or adk_error
+            if adk_error is not None:
+                raise adk_error
             if capture:
                 set_output_content_attributes(
                     root, True, [text_message("assistant", output)]
@@ -564,6 +576,7 @@ async def _execute(
         output_schema=output_schema,
     )
     output = ""
+    adk_error: AdkErrorEvent | None = None
     async for event in runner.run_async(
         user_id=user_id,
         session_id=session.id,
@@ -577,7 +590,9 @@ async def _execute(
         usage["total"] = added["total"]
         if _is_final(event):
             output = event_text(event)
-        _check_error_event(event)
+        adk_error = _detect_error_event(event) or adk_error
+    if adk_error is not None:
+        raise adk_error
     return output
 
 
@@ -1054,21 +1069,22 @@ class AdkErrorEvent(RuntimeError):
     pass
 
 
-def _check_error_event(event: Any) -> None:
-    """Raise when ADK yields a final event with ``error_code`` / ``error_message``.
+def _detect_error_event(event: Any) -> AdkErrorEvent | None:
+    """Return an :class:`AdkErrorEvent` when ADK yields a final event with error fields.
 
     Some failure modes (safety block, empty response, content filter) surface as a final
-    event with error fields set, rather than as a raised exception. The run must still fail.
+    event with error fields set, rather than as a raised exception. The caller defers the
+    raise until after the event loop finishes so that if ADK re-raises the original
+    exception, it propagates instead of being replaced by an ``AdkErrorEvent``.
     """
     if getattr(event, "partial", False):
-        return
+        return None
     error_code = getattr(event, "error_code", None)
     error_message = getattr(event, "error_message", None)
     if error_code or error_message:
         detail = str(error_message or error_code or "unknown error")
-        raise AdkErrorEvent(
-            f"ADK event error ({error_code or 'unknown'}): {detail}"
-        )
+        return AdkErrorEvent(f"ADK event error ({error_code or 'unknown'}): {detail}")
+    return None
 
 
 def _zero_usage() -> dict[str, int]:

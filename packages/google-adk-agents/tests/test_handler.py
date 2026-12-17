@@ -151,9 +151,24 @@ def _adk_mocks(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         spans_mod, "start_tool_span", MagicMock(return_value=MagicMock(name="tool"))
     )
-    monkeypatch.setattr(spans_mod, "finish_model_span", MagicMock())
-    monkeypatch.setattr(spans_mod, "finish_root_span", MagicMock())
-    monkeypatch.setattr(spans_mod, "fail_span", MagicMock())
+    # Spy wrappers: assertions still work (e.g. assert_called), but the real
+    # implementation also runs. Non-exporter tests now exercise the span
+    # finish/fail code paths instead of silently swallowing them.
+    monkeypatch.setattr(
+        spans_mod,
+        "finish_model_span",
+        MagicMock(wraps=_REAL_SPAN_FNS["finish_model_span"]),
+    )
+    monkeypatch.setattr(
+        spans_mod,
+        "finish_root_span",
+        MagicMock(wraps=_REAL_SPAN_FNS["finish_root_span"]),
+    )
+    monkeypatch.setattr(
+        spans_mod,
+        "fail_span",
+        MagicMock(wraps=_REAL_SPAN_FNS["fail_span"]),
+    )
 
 
 def _gemini_client_kwargs() -> dict[str, Any]:
@@ -1123,7 +1138,7 @@ class TestSessionSeeding:
 # ---------------------------------------------------------------------------
 
 # Stash the real span functions before the autouse fixture replaces them.
-import launchdarkly_ai_google_adk_agents.spans as _real_spans_mod
+import launchdarkly_ai_google_adk_agents.spans as _real_spans_mod  # noqa: E402
 
 _REAL_SPAN_FNS = {
     "start_root_span": _real_spans_mod.start_root_span,
@@ -1168,9 +1183,7 @@ def _tool_spans_exported(exporter: Any) -> dict[str, Any]:
 
 
 def _root_span_exported(exporter: Any) -> Any:
-    return next(
-        s for s in exporter.get_finished_spans() if s.name == "invoke_agent"
-    )
+    return next(s for s in exporter.get_finished_spans() if s.name == "invoke_agent")
 
 
 @pytest.mark.usefixtures("_restore_real_spans")
@@ -1313,7 +1326,8 @@ class _EventsThenBoom(_FakeRunner):
                 partial=False,
             )
             result = plugin.after_model_callback(
-                callback_context=SimpleNamespace(), llm_response=response,
+                callback_context=SimpleNamespace(),
+                llm_response=response,
             )
             if inspect.isawaitable(result):
                 await result
@@ -1419,7 +1433,175 @@ class TestExporterAdkErrorEvent:
         )
         partial_error.is_final_response = lambda: False
         _FakeRunner.events = [partial_error, _event("final answer")]
-        ctx, exporter = _exported_spans()
+        ctx, _exporter = _exported_spans()
         with ctx:
             result = await create_google_adk_agents_handler()(BASE_CONFIG, "hello")
         assert result["output"] == "final answer"
+
+
+class TestChatSpanFailsOnErrorResponse:
+    """Jeff review item 1 / Bugbot: chat span must be failed, not OK, on an error response."""
+
+    async def test_error_response_fails_the_chat_span(self) -> None:
+        await create_google_adk_agents_handler()(BASE_CONFIG, "hello")
+        plugin = _FakeRunner.last.plugins[0]
+        spans_mod.fail_span.reset_mock()
+        spans_mod.finish_model_span.reset_mock()
+        await plugin.before_model_callback(
+            callback_context=SimpleNamespace(), llm_request=SimpleNamespace()
+        )
+        model_span = spans_mod.start_model_span.return_value
+        await plugin.after_model_callback(
+            callback_context=SimpleNamespace(),
+            llm_response=SimpleNamespace(
+                content=SimpleNamespace(parts=[SimpleNamespace(text="blocked")]),
+                usage_metadata=None,
+                partial=False,
+                error_code="SAFETY",
+                error_message="Content was blocked",
+            ),
+        )
+        spans_mod.fail_span.assert_called_once()
+        assert spans_mod.fail_span.call_args.args[0] is model_span
+        assert isinstance(spans_mod.fail_span.call_args.args[1], AdkErrorEvent)
+        spans_mod.finish_model_span.assert_not_called()
+
+    async def test_no_error_fields_still_finishes_ok(self) -> None:
+        await create_google_adk_agents_handler()(BASE_CONFIG, "hello")
+        plugin = _FakeRunner.last.plugins[0]
+        spans_mod.finish_model_span.reset_mock()
+        spans_mod.fail_span.reset_mock()
+        await plugin.before_model_callback(
+            callback_context=SimpleNamespace(), llm_request=SimpleNamespace()
+        )
+        await plugin.after_model_callback(
+            callback_context=SimpleNamespace(),
+            llm_response=SimpleNamespace(
+                content=SimpleNamespace(parts=[SimpleNamespace(text="ok")]),
+                usage_metadata=_usage(),
+                partial=False,
+            ),
+        )
+        spans_mod.finish_model_span.assert_called_once()
+
+
+class TestOriginalExceptionPreserved:
+    """Jeff review item 2: when ADK re-raises after yielding an error event,
+    the original exception must propagate, not an AdkErrorEvent replacement."""
+
+    async def test_adk_reraise_preserves_original_exception(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        error_event = SimpleNamespace(
+            content=SimpleNamespace(parts=[SimpleNamespace(text="blocked")]),
+            partial=False,
+            usage_metadata=_usage(5, 0, 5),
+            error_code="SAFETY",
+            error_message="Content was blocked",
+        )
+        error_event.is_final_response = lambda: True
+
+        class _ErrorThenRaise(_FakeRunner):
+            async def run_async(self, **kwargs: Any) -> Any:
+                self.run_calls.append(kwargs)
+                yield error_event
+                raise RuntimeError("original model error")
+
+        monkeypatch.setattr(handler_mod, "InMemoryRunner", _ErrorThenRaise)
+        with pytest.raises(RuntimeError, match="original model error"):
+            await create_google_adk_agents_handler()(BASE_CONFIG, "hello")
+
+    async def test_error_event_without_reraise_surfaces_as_adk_error(self) -> None:
+        """When ADK ends normally with error_code and no exception, AdkErrorEvent is raised."""
+        error_event = SimpleNamespace(
+            content=SimpleNamespace(parts=[SimpleNamespace(text="blocked")]),
+            partial=False,
+            usage_metadata=_usage(5, 0, 5),
+            error_code="SAFETY",
+            error_message="Content was blocked",
+        )
+        error_event.is_final_response = lambda: True
+        _FakeRunner.events = [error_event]
+        with pytest.raises(AdkErrorEvent, match="SAFETY"):
+            await create_google_adk_agents_handler()(BASE_CONFIG, "hello")
+
+
+class TestSpentUsageReported:
+    """Removing ``_report_spent_usage`` from ``_run`` or ``_stream`` must fail a test."""
+
+    async def test_run_reports_spent_usage(self) -> None:
+        spent: list[Any] = []
+        original = handler_mod._report_spent_usage
+
+        def spy(*args: Any, **kwargs: Any) -> Any:
+            spent.append(args)
+            return original(*args, **kwargs)
+
+        with patch.object(handler_mod, "_report_spent_usage", side_effect=spy):
+            await create_google_adk_agents_handler()(BASE_CONFIG, "hello")
+        assert len(spent) == 1
+        _variables, usage = spent[0]
+        assert usage is not None
+
+    async def test_stream_reports_spent_usage(self) -> None:
+        spent: list[Any] = []
+        original = handler_mod._report_spent_usage
+
+        def spy(*args: Any, **kwargs: Any) -> Any:
+            spent.append(args)
+            return original(*args, **kwargs)
+
+        with patch.object(handler_mod, "_report_spent_usage", side_effect=spy):
+            handler = create_google_adk_agents_handler()
+            async for _ in await handler.stream(BASE_CONFIG, "hello"):
+                pass
+        assert len(spent) == 1
+        _variables, usage = spent[0]
+        assert usage is not None
+
+    async def test_failed_run_still_reports_spent_usage(self) -> None:
+        spent: list[Any] = []
+        original = handler_mod._report_spent_usage
+
+        def spy(*args: Any, **kwargs: Any) -> Any:
+            spent.append(args)
+            return original(*args, **kwargs)
+
+        _FakeRunner.explode = RuntimeError("boom")
+        with (
+            patch.object(handler_mod, "_report_spent_usage", side_effect=spy),
+            pytest.raises(RuntimeError, match="boom"),
+        ):
+            await create_google_adk_agents_handler()(BASE_CONFIG, "hello")
+        assert len(spent) == 1
+
+
+class TestUnknownNativeToolWarning:
+    """Removing the unknown-NativeTool warning must fail a test."""
+
+    async def test_unknown_native_tool_logs_warning(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from launchdarkly_ai_server import NATIVE_TOOL_KEY, NativeTool
+
+        def stub() -> None:
+            pass
+
+        setattr(stub, NATIVE_TOOL_KEY, NativeTool("totally_unknown_tool"))
+        monkeypatch.setattr(handler_mod, "_warned_native_keys", set())
+        config = {
+            **BASE_CONFIG,
+            "tools": {
+                "search": {
+                    "name": "totally_unknown_tool",
+                    "description": "web",
+                    "parameters": {"type": "object"},
+                }
+            },
+        }
+        with patch.object(handler_mod.logger, "warning") as mock_warn:
+            await create_google_adk_agents_handler()(
+                config, "hello", {"totally_unknown_tool": stub}
+            )
+        mock_warn.assert_called_once()
+        assert "totally_unknown_tool" in str(mock_warn.call_args)

@@ -30,9 +30,10 @@ from launchdarkly_ai_server.utils import make_graph_track_data
 from . import spans as spanlib
 from ._version import PACKAGE_NAME, __version__
 from .handler import (
+    AdkErrorEvent,
     LaunchDarklyTelemetryPlugin,
-    _check_error_event,
     _config_turns,
+    _detect_error_event,
     _generate_content_config,
     _history_contents,
     _instruction,
@@ -261,7 +262,11 @@ class _AdkGraphRunner:
             if ld_context is not None:
                 if open_node is not None:
                     _fail_open_entry(
-                        ld_context, open_node, graph_def.key, open_run_id, spent,
+                        ld_context,
+                        open_node,
+                        graph_def.key,
+                        open_run_id,
+                        spent,
                         open_node_start,
                     )
                 graph_td = make_graph_track_data(graph_def.key, run_id)
@@ -547,6 +552,7 @@ async def _run_agent(
         for content in _history_contents(history):
             await runner.session_service.append_event(session, _session_event(content))
     output = ""
+    adk_error: AdkErrorEvent | None = None
     async for event in runner.run_async(
         user_id="user",
         session_id=session.id,
@@ -557,9 +563,11 @@ async def _run_agent(
         checker = getattr(event, "is_final_response", None)
         if not callable(checker) or checker():
             output = event_text(event)
-        _check_error_event(event)
+        adk_error = _detect_error_event(event) or adk_error
         prompt, candidates, total = usage_counts(getattr(event, "usage_metadata", None))
         spent["input"] += prompt
         spent["output"] += candidates
         spent["total"] += total
+    if adk_error is not None:
+        raise adk_error
     return output
