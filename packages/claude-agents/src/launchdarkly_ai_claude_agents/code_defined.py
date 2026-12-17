@@ -696,9 +696,14 @@ class _RunState:
         self.last_message: str | None = None
         self.latest: list[dict[str, Any]] = []
         self.end_offset: int | None = None
-        #: When the session's next prompt cut the run, and the transcript it reads.
+        #: When the session's next prompt cut the run, that prompt's text, and the
+        #: transcript it reads.
         self.cut_ns: int | None = None
+        self.cut_prompt: str | None = None
         self.path: Any = None
+        #: Set once the run has ended as a success after its ``Stop``: a later run
+        #: of the session waits for it before it counts its own turns.
+        self.ended = threading.Event()
         #: Set once the run is being ended as a success, so it ends once.
         self.finished = False
         self.lock = threading.Lock()
@@ -740,7 +745,7 @@ class _ResolvedClaudeHooks:
         self._runs: dict[tuple[str, str], _RunState] = {}
         #: Runs past their ``Stop`` whose final response is still being read, by
         #: session. The session's next prompt cuts the read at its own offset.
-        self._stopping: dict[str, _RunState] = {}
+        self._stopping: dict[str, list[_RunState]] = {}
         #: Guards :attr:`_stopping`, which a fallback's cleanup on a worker thread
         #: and the hooks on the loop both change.
         self._stopping_lock = threading.Lock()
@@ -785,13 +790,13 @@ class _ResolvedClaudeHooks:
                 return {}
             path = input_data.get("transcript_path")
             offset = _file_size(path)
-            self._cut_stopping(key[0], path, offset)
+            prompt = input_data.get("prompt")
+            prompt = prompt if isinstance(prompt, str) else None
+            self._cut_stopping(key[0], path, offset, prompt)
             self._end_superseded(key[0], path)
             run = self._tracker.start_run()
             if run is None:
                 return {}
-            prompt = input_data.get("prompt")
-            prompt = prompt if isinstance(prompt, str) else None
             state = _RunState(run, key[0], prompt, offset)
             state.key = key
             self._runs[key] = state
@@ -805,23 +810,44 @@ class _ResolvedClaudeHooks:
             )
         return {}
 
-    def _cut_stopping(self, session_id: str, path: Any, offset: int) -> None:
+    def _cut_stopping(
+        self, session_id: str, path: Any, offset: int, prompt: str | None
+    ) -> None:
         """The session's next prompt: a run still waiting after its ``Stop`` keeps
         only the entries before *offset*, which are the new run's from there on,
-        plus its own final response if Claude Code writes that after the cut (found
-        by its text). It ends now when that response is already there, and
-        otherwise when its wait finds it or runs out."""
+        plus its own final response if Claude Code writes that after the cut (see
+        :func:`_final_past_cut`). It ends now when its entries are complete, and
+        otherwise when its wait completes them or runs out."""
         with self._stopping_lock:
-            state = self._stopping.get(session_id)
-        if state is None or state.finished or state.end_offset is not None:
-            # Cut once, at the first next prompt: a later prompt never widens it.
-            return
-        state.end_offset = offset
-        state.cut_ns = time.time_ns()
+            waiting = list(self._stopping.get(session_id, ()))
         consumed = self._consumed.setdefault(session_id, set())
-        entries = _run_entries(path, state, state.last_message, consumed)
-        if _has_final_turn(entries, state.last_message, consumed):
-            self._succeed(state, entries, state.last_message)
+        for state in waiting:
+            if state.finished or state.end_offset is not None:
+                # Cut once, at the first next prompt: a later one never widens it.
+                continue
+            state.end_offset = offset
+            state.cut_ns = time.time_ns()
+            state.cut_prompt = prompt
+            entries, complete = _run_entries(path, state, state.last_message, consumed)
+            if complete:
+                self._succeed(state, entries, state.last_message)
+
+    async def _await_earlier(self, session_id: str, own: _RunState | None) -> None:
+        """Waits for the session's earlier runs still reading after their ``Stop``
+        to end, each within its own bounded wait, before a later run counts its
+        turns: an earlier run's late final response sits past the later run's
+        offset. Bounded here too, in case a read failed midway."""
+        deadline = time.monotonic() + _TRANSCRIPT_SETTLE_S + 0.5
+        while True:
+            with self._stopping_lock:
+                waiting = [
+                    s
+                    for s in self._stopping.get(session_id, ())
+                    if s is not own and not s.ended.is_set()
+                ]
+            if not waiting or time.monotonic() >= deadline:
+                return
+            await asyncio.sleep(_TRANSCRIPT_POLL_S)
 
     def _read_completed(self, state: _RunState, path: Any) -> None:
         """Reads the run's completed turns from the transcript once, for a fallback
@@ -960,6 +986,9 @@ class _ResolvedClaudeHooks:
             state = self._runs.pop(_hook_key(input_data), None)
             if state is None or state.run.ended:
                 return {}
+            await self._await_earlier(state.session_id, state)
+            if state.run.ended:
+                return {}
             run = state.run
             run.signal()
             last = input_data.get("last_assistant_message")
@@ -979,9 +1008,9 @@ class _ResolvedClaudeHooks:
             state.latest = entries
             state.path = path
             with self._stopping_lock:
-                self._stopping[state.session_id] = state
+                self._stopping.setdefault(state.session_id, []).append(state)
             run.before_end = lambda: self._succeed(
-                state, _run_entries(path, state, last, consumed), last
+                state, _run_entries(path, state, last, consumed)[0], last
             )
             run.before_end_timeout = lambda: self._succeed(state, state.latest, last)
             run.ending()
@@ -1015,6 +1044,7 @@ class _ResolvedClaudeHooks:
             last_tools = list(responses.values())[-1]
             if not last_tools or not last_tools <= state.settled:
                 return
+            await self._await_earlier(state.session_id, state)
             if state.run.ended or self._runs.get(state.key) is not state:
                 return
             del self._runs[state.key]
@@ -1039,6 +1069,7 @@ class _ResolvedClaudeHooks:
             state = self._runs.pop(_hook_key(input_data), None)
             if state is None or state.run.ended:
                 return {}
+            await self._await_earlier(state.session_id, state)
             run = state.run
             run.before_end = None
             try:
@@ -1080,8 +1111,11 @@ class _ResolvedClaudeHooks:
                 return
             state.finished = True
         with self._stopping_lock:
-            if self._stopping.get(state.session_id) is state:
-                self._stopping.pop(state.session_id, None)
+            waiting = self._stopping.get(state.session_id)
+            if waiting is not None and state in waiting:
+                waiting.remove(state)
+                if not waiting:
+                    self._stopping.pop(state.session_id, None)
         run = state.run
         run.before_end = None
         run.before_end_timeout = None
@@ -1094,6 +1128,7 @@ class _ResolvedClaudeHooks:
         except Exception:
             logger.warning("Could not read the run's transcript", exc_info=True)
         run.succeed(output, judge_output=output is not None)
+        state.ended.set()
 
     def _emit_turns(
         self, state: _RunState, entries: list[dict[str, Any]], consumed: set[str]
@@ -1102,27 +1137,8 @@ class _ResolvedClaudeHooks:
         counted. Serialized: a fallback's cleanup on a worker thread and a hook on
         the loop may both read a run's turns, and *consumed* then counts each
         response once."""
-        self._settle_predecessor(state)
         with self._emit_lock:
             self._emit_turns_locked(state, entries, consumed)
-
-    def _settle_predecessor(self, state: _RunState) -> None:
-        """Before a run's turns are counted, the session's earlier run still
-        waiting past its cut takes its own final response, if it is there now: it
-        sits after this run's offset, and would otherwise be counted here."""
-        with self._stopping_lock:
-            earlier = self._stopping.get(state.session_id)
-        if (
-            earlier is None
-            or earlier is state
-            or earlier.finished
-            or earlier.end_offset is None
-        ):
-            return
-        consumed = self._consumed.setdefault(state.session_id, set())
-        entries = _run_entries(earlier.path, earlier, earlier.last_message, consumed)
-        if _has_final_turn(entries, earlier.last_message, consumed):
-            self._succeed(earlier, entries, earlier.last_message)
 
     def _emit_turns_locked(
         self, state: _RunState, entries: list[dict[str, Any]], consumed: set[str]
@@ -1189,11 +1205,11 @@ async def _settled_entries(
     a fallback that cannot wait."""
     deadline = time.monotonic() + _TRANSCRIPT_SETTLE_S
     while True:
-        entries = _run_entries(path, state, last_message, consumed)
+        entries, complete = _run_entries(path, state, last_message, consumed)
         if state.finished:
             return entries
         state.latest = entries
-        if _has_final_turn(entries, last_message, consumed):
+        if complete:
             return entries
         if time.monotonic() >= deadline:
             logger.debug(
@@ -1207,54 +1223,89 @@ async def _settled_entries(
 
 def _run_entries(
     path: Any, state: _RunState, last_message: str | None, consumed: set[str]
-) -> list[dict[str, Any]]:
-    """A run's transcript entries: up to the session's next prompt once it came
-    (``end_offset``), plus the run's own final response when Claude Code wrote it
-    after that prompt. That response is found by matching ``Stop``'s final message,
-    and is counted on this run only, once per session."""
+) -> tuple[list[dict[str, Any]], bool]:
+    """A run's transcript entries, and whether they are complete: up to the
+    session's next prompt once it came (``end_offset``), plus the run's own final
+    response when Claude Code wrote it after that prompt (:func:`_final_past_cut`).
+    That response is counted on this run only, once per session."""
     entries = _read_entries(path, state.offset, state.end_offset)
-    if state.end_offset is None or _has_final_turn(entries, last_message, consumed):
-        return entries
-    return entries + _final_past_cut(
-        path, state.end_offset, last_message, consumed, state.cut_ns
-    )
+    if _has_final_turn(entries, last_message, consumed):
+        return entries, True
+    if state.end_offset is None:
+        return entries, False
+    final, complete = _final_past_cut(path, state, last_message, consumed)
+    return entries + final, complete
 
 
 def _final_past_cut(
-    path: Any,
-    end_offset: int,
-    last_message: str | None,
-    consumed: set[str],
-    cut_ns: int | None = None,
-) -> list[dict[str, Any]]:
-    """The entries of the run's final response written after *end_offset*, or
-    ``[]``. Only the first response after the cut can be it, since the next run's
-    own responses come after it: it must call no tool, hold *last_message*'s text
-    ignoring whitespace, and, when it carries a timestamp, not be later than the
-    cut (*cut_ns*). So the next run's answer is never taken, even with the same
-    text."""
-    if last_message is None:
-        return []
+    path: Any, state: _RunState, last_message: str | None, consumed: set[str]
+) -> tuple[list[dict[str, Any]], bool]:
+    """The run's final response written after its cut, and whether the run's
+    entries are now complete. Only the first response after the cut can be it.
+
+    Claude Code links each transcript entry to the one it follows
+    (``parentUuid``). A first response that follows one of this run's entries is
+    this run's, whatever its timestamp (the CLI stamps a late write when it is
+    written), and the run is complete once its text is ``last_assistant_message``,
+    so a response whose first block is thinking keeps the wait open. One that
+    follows anything else, such as the next prompt, is the next run's, and this
+    run's final will not come. A transcript without links falls back to the text,
+    with a timestamp no later than the cut."""
+    assert state.end_offset is not None
     first: list[dict[str, Any]] = []
-    for entry in _assistants(_read_entries(path, end_offset), consumed):
+    for entry in _assistants(_read_entries(path, state.end_offset), consumed):
         message_id = entry["message"].get("id")
         if first and first[0]["message"].get("id") != message_id:
             break
         first.append(entry)
     if not first or first[0]["message"].get("id") is None:
-        return []
+        return [], False
     calls_tool = any(
         isinstance(block, Mapping) and block.get("type") == "tool_use"
         for entry in first
         for block in entry["message"].get("content") or []
     )
     text = "".join(_entry_text(entry) for entry in first)
-    if calls_tool or "".join(text.split()) != "".join(last_message.split()):
-        return []
+    matches = (
+        last_message is not None
+        and not calls_tool
+        and "".join(text.split()) == "".join(last_message.split())
+    )
+    parent = first[0].get("parentUuid")
+    if isinstance(parent, str) and parent:
+        own = _entry_uuids(path, state.offset, state.end_offset, state.cut_prompt)
+        if own:
+            if parent not in own:
+                return [], True
+            return first, matches
     written = [_timestamp_ns(entry.get("timestamp")) for entry in first]
-    if cut_ns is not None and any(ns is not None and ns > cut_ns for ns in written):
-        return []
-    return first
+    late = state.cut_ns is not None and any(
+        ns is not None and ns > state.cut_ns for ns in written
+    )
+    if matches and not late:
+        return first, True
+    # Not linked and not yet a match: it may be this run's final, partly written.
+    return [], False
+
+
+def _entry_uuids(
+    path: Any, offset: int, end: int | None, next_prompt: str | None
+) -> set[str]:
+    """The ``uuid`` of every transcript entry of a run, between *offset* and *end*,
+    leaving out the next prompt's own entry when it was written before the cut."""
+    uuids: set[str] = set()
+    for entry in _read_entries(path, offset, end):
+        uuid = entry.get("uuid")
+        if not isinstance(uuid, str) or not uuid:
+            continue
+        if (
+            next_prompt is not None
+            and entry.get("type") == "user"
+            and _entry_text(entry) == next_prompt
+        ):
+            continue
+        uuids.add(uuid)
+    return uuids
 
 
 def _read_entries(

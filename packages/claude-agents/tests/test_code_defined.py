@@ -2043,11 +2043,11 @@ class TestStoppingBookkeeping:
         session = Session(options, tmp_path)
         await TestFinalResponseAfterStop()._run_to_stop(session)
         hooks = options.hooks["Stop"][-1].hooks[0].__self__
-        (first,) = hooks._stopping.values()
+        ((first,),) = hooks._stopping.values()
         later = object()
-        hooks._stopping[first.session_id] = later
+        hooks._stopping[first.session_id].append(later)
         first.run.unfinished()
-        assert hooks._stopping[first.session_id] is later
+        assert hooks._stopping[first.session_id] == [later]
         assert _names(client).count("$ld:ai:generation:success") == 1
 
 
@@ -2088,7 +2088,7 @@ class TestDelayedFinalAcrossPrompts:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _, session, hooks = await self._waiting_then_next_prompt(tmp_path, monkeypatch)
-        (earlier,) = hooks._stopping.values()
+        ((earlier,),) = hooks._stopping.values()
         cut = earlier.end_offset
         session.write(_assistant("m3", _text("second")))
         await session.prompt("third", prompt_id="p3")
@@ -2129,3 +2129,130 @@ class TestPermissionRuleToolsForJudges:
         )
         hooks = options.hooks["Stop"][-1].hooks[0].__self__
         assert hooks._tracker.tools_available == ["Bash"]
+
+
+def _linked(entry: dict[str, Any], uuid: str, parent: str | None) -> dict[str, Any]:
+    """*entry* with the ``uuid`` and ``parentUuid`` links Claude Code writes."""
+    return {**entry, "uuid": uuid, "parentUuid": parent}
+
+
+class TestLinkedTranscripts:
+    """Claude Code links each transcript entry to the one it follows, which tells
+    an earlier run's late final from the next run's first response."""
+
+    _LATER = "2999-01-01T00:00:00.000Z"
+
+    async def _run_to_stop(self, session: Session) -> None:
+        await session.prompt("Use the tool, then say done.")
+        session.write(
+            _linked(
+                _assistant(
+                    "m1",
+                    _tool_use("t1", "mcp__tools__lookup", {"q": "x"}),
+                    usage={"input_tokens": 10, "output_tokens": 132},
+                ),
+                "a1",
+                None,
+            )
+        )
+        await session.tool("mcp__tools__lookup", "t1", {"q": "x"}, "found")
+        session.write(
+            _linked(
+                _user([{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]),
+                "r1",
+                "a1",
+            )
+        )
+        await session.stop("Done.")
+
+    def _late_final(self, session: Session, *blocks: dict[str, Any]) -> None:
+        for block in blocks or (_text("Done."),):
+            session.write(
+                _linked(
+                    _assistant(
+                        "m2",
+                        block,
+                        ts=self._LATER,  # stamped when written, after the cut
+                        usage={"input_tokens": 8, "output_tokens": 32},
+                    ),
+                    "a2",
+                    "r1",
+                )
+            )
+
+    def _next_answer(self, session: Session, text: str = "second") -> None:
+        session.write(
+            _linked(
+                _assistant(
+                    "m3", _text(text), usage={"input_tokens": 7, "output_tokens": 1}
+                ),
+                "a3",
+                "p2",
+            )
+        )
+
+    def _inputs(self, client: MagicMock) -> list[Any]:
+        return sorted(v for n, _, v in _events(client) if n == "$ld:ai:tokens:input")
+
+    async def test_a_late_final_linked_to_the_run_is_its_own_whatever_its_stamp(
+        self, tmp_path: Path
+    ) -> None:
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
+        await session.prompt("next", prompt_id="p2")
+        self._late_final(session)
+        self._next_answer(session)
+        await session.stop("second")
+        await _settle()
+        assert self._inputs(client) == [7, 18]
+        assert _names(client).count("$ld:ai:generation:success") == 2
+
+    async def test_a_first_response_linked_to_the_next_prompt_ends_the_wait(
+        self, tmp_path: Path
+    ) -> None:
+        """The next run's answer, even with the same text, is the next run's, and
+        the earlier run ends at once without waiting out its bound."""
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
+        await session.prompt("next", prompt_id="p2")
+        self._next_answer(session, "Done.")
+        await asyncio.sleep(0.3)
+        assert _names(client).count("$ld:ai:generation:success") == 1
+        assert self._inputs(client) == [10]
+
+    async def test_a_final_whose_first_block_is_thinking_keeps_the_wait_open(
+        self, tmp_path: Path
+    ) -> None:
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
+        await session.prompt("next", prompt_id="p2")
+        self._late_final(session, {"type": "thinking", "thinking": "hmm"})
+        await asyncio.sleep(0.3)
+        assert "$ld:ai:generation:success" not in _names(client)
+        self._late_final(session, _text("Done."))
+        await asyncio.sleep(0.2)
+        assert _names(client).count("$ld:ai:generation:success") == 1
+        assert self._inputs(client) == [18]
+
+    async def test_a_later_runs_stop_failure_waits_for_the_earlier_runs_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The later run's StopFailure waits for the earlier run's bounded read to
+        end, so the earlier run's late final is counted on it, not taken by the
+        failed run."""
+        monkeypatch.setattr(module, "_TRANSCRIPT_POLL_S", 0.3)
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
+        await session.prompt("next", prompt_id="p2")
+        self._late_final(session)
+        await session._ours("StopFailure")(
+            session._input("StopFailure", error="rate_limit"), None, {}
+        )
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert names.count("$ld:ai:generation:error") == 1
+        assert self._inputs(client) == [18]
