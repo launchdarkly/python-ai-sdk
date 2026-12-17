@@ -2041,3 +2041,157 @@ class TestShadowEventKeys:
         events = await _deferred_run("success")
         assert any(_is_run_shadow_usage(e) for e in events)
         assert not [n for n, _ in shadow + events if ":sdk:" in n and "shadow" in n]
+
+
+class _Gated(_Recorder):
+    """A recorder that stops mid-call until the test releases it, so a test can
+    replace the client while the call is in flight."""
+
+    def __init__(self, provider: str, output: str = "ok") -> None:
+        super().__init__(provider, output)
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def _fn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self.started.set()
+        await self.release.wait()
+        return await super()._fn(*args, **kwargs)
+
+
+async def _replace_client() -> MagicMock:
+    """What an app that restarts the SDK does: shutdown(), then init_client()."""
+    await shutdown()
+    replacement, _ = _judged_client()
+    await lifecycle_module.init_client(client=replacement)
+    return replacement
+
+
+def _asked_for(client: MagicMock, key: str) -> bool:
+    return any(c.args[0] == key for c in client.variation.call_args_list)
+
+
+async def _settle() -> None:
+    await asyncio.sleep(0.02)
+
+
+class TestShadowOutlivesItsClient:
+    """A shadow reports only to the client that was current when it started."""
+
+    async def test_handler_stage_tracks_nothing_on_the_new_client(self) -> None:
+        client = _make_client(_variation_a())
+        task = await _deferred_task(client)
+        b = _Gated("ShadowProvider", "shadow answer")
+        pending = asyncio.create_task(run_shadow(task, [b.handler]))
+        await asyncio.wait_for(b.started.wait(), 5)
+        await shutdown()
+        replacement = _make_client(_variation_a())
+        await lifecycle_module.init_client(client=replacement)
+        b.release.set()
+        result = await pending
+        await _settle()
+        assert result.error is None
+        assert _shadow_events(replacement) == []
+        assert "$ld:ai-shadow:generation:success" in [
+            n for n, _ in _shadow_events(client)
+        ]
+
+    async def test_judge_stage_runs_no_judge_on_the_new_client(self) -> None:
+        client, _ = _judged_client()
+        task = await _deferred_task_judged(client)
+        judge = _Gated("JudgeProvider", JUDGE_VERDICT)
+        b = _Recorder("ShadowProvider", "shadow answer")
+        pending = asyncio.create_task(run_shadow(task, [b.handler, judge.handler]))
+        await asyncio.wait_for(judge.started.wait(), 5)
+        replacement = await _replace_client()
+        judge.release.set()
+        result = await pending
+        await _settle()
+        assert result.error is None
+        assert _events(replacement) == []
+        assert not _asked_for(replacement, "j")
+
+    async def test_judge_stage_does_not_start_a_judge_after_the_swap(self) -> None:
+        client, _ = _judged_client()
+        task = await _deferred_task_judged(client)
+        b = _Gated("ShadowProvider", "shadow answer")
+        judge = _Recorder("JudgeProvider", JUDGE_VERDICT)
+        pending = asyncio.create_task(run_shadow(task, [b.handler, judge.handler]))
+        await asyncio.wait_for(b.started.wait(), 5)
+        replacement = await _replace_client()
+        b.release.set()
+        await pending
+        await _settle()
+        assert judge.calls == []
+        assert _events(replacement) == []
+        assert not _asked_for(replacement, "j")
+
+    async def test_background_shadow_cancelled_by_shutdown_reaches_nothing(
+        self,
+    ) -> None:
+        client, _ = _judged_client()
+        _use(client)
+        judge = _Gated("JudgeProvider", JUDGE_VERDICT)
+        await config(
+            key="flag",
+            handler=[
+                _Recorder("TestProvider", "real answer").handler,
+                _Recorder("ShadowProvider", "shadow answer").handler,
+                judge.handler,
+            ],
+        ).invoke("question", CONTEXT)
+        await asyncio.wait_for(judge.started.wait(), 5)
+        running = list(sr._running)
+        assert running
+        replacement = await _replace_client()
+        judge.release.set()
+        await asyncio.gather(*running, return_exceptions=True)
+        await _settle()
+        assert all(t.cancelled() for t in running)
+        assert _events(replacement) == []
+        assert not _asked_for(replacement, "j")
+
+    async def test_an_uninterrupted_judge_tracks_on_its_own_client(self) -> None:
+        client, _ = _judged_client()
+        task = await _deferred_task_judged(client)
+        result = await run_shadow(
+            task,
+            [
+                _Recorder("ShadowProvider", "shadow answer").handler,
+                _Recorder("JudgeProvider", JUDGE_VERDICT).handler,
+            ],
+        )
+        assert result.judge_results is not None
+        assert [d["isShadow"] for d in _judge_events(client)] == [True]
+
+    async def test_a_call_after_the_swap_tracks_on_the_new_client(self) -> None:
+        client, _ = _judged_client()
+        _use(client)
+        await shutdown()
+        replacement, _ = _judged_client()
+        await lifecycle_module.init_client(client=replacement)
+        await _invoke_judged(replacement)
+        names = [n for n, _ in _events(replacement)]
+        assert "$ld:ai:generation:success" in names
+        assert "$ld:ai-shadow:generation:success" in names
+        assert len(_judge_events(replacement)) == 1
+        assert _events(client) == []
+
+    @pytest.mark.parametrize("stage", ["handler", "judge"])
+    async def test_shutdown_without_a_new_client_throws_nothing(
+        self, stage: str
+    ) -> None:
+        client, _ = _judged_client()
+        task = await _deferred_task_judged(client)
+        gated = _Gated("ShadowProvider" if stage == "handler" else "JudgeProvider")
+        other = _Recorder(
+            "JudgeProvider" if stage == "handler" else "ShadowProvider",
+            JUDGE_VERDICT if stage == "handler" else "shadow answer",
+        )
+        pending = asyncio.create_task(run_shadow(task, [gated.handler, other.handler]))
+        await asyncio.wait_for(gated.started.wait(), 5)
+        await shutdown()
+        gated.release.set()
+        result = await pending
+        await _settle()
+        assert result.error is None
+        assert lifecycle_module._existing_client() is None

@@ -41,6 +41,7 @@ from .tracking import _execute_and_track, make_track_data
 from .types import (
     AiConfigRep,
     JudgeResult,
+    LDClientInterface,
     LDContext,
     ProviderHandler,
     ShadowResult,
@@ -320,6 +321,9 @@ def _select_tasks(
 async def _run(task: ShadowTask, handlers: list[ProviderHandler]) -> ShadowResult:
     run_id = task.track_data.get("runId")
     extra = _shadow_fields(task)
+    # The shadow reports only to the client current now. Its handler stage captures
+    # that client itself; the judge stage, which runs later, is held to it here.
+    client = _existing_client()
     try:
         handler = select_handler(task.shadow_config, task.shadow_meta, handlers)
         with _bound_conversation(task.conversation_id):
@@ -339,7 +343,7 @@ async def _run(task: ShadowTask, handlers: list[ProviderHandler]) -> ShadowResul
                 feature_flag_event=False,
                 event_key=_shadow_event_key,
             )
-            judge_results = await _run_judges(task, handler, handlers, result)
+            judge_results = await _run_judges(task, handler, handlers, result, client)
     except _ShadowTimeout:
         return _failed(task, "timeout")
     except Exception as err:
@@ -356,12 +360,19 @@ async def _run_judges(
     handler: ProviderHandler,
     handlers: list[ProviderHandler],
     result: dict[str, Any],
+    client: LDClientInterface | None,
 ) -> dict[str, JudgeResult]:
     """Scores the shadow's response with its own judges, outside the shadow timeout.
 
     Judges resolve through the client already set up and never start one, so
-    with no live client they are skipped."""
-    if _existing_client() is None:
+    with no live client they are skipped. They also report only to *client*, the
+    one current when the shadow started: once ``shutdown()`` has run, or another
+    client has been installed, they run no more judges and track nothing."""
+
+    def shadow_client() -> LDClientInterface | None:
+        return client if client is not None and _existing_client() is client else None
+
+    if shadow_client() is None:
         return {}
     try:
         response = _resolve_output_format_response(
@@ -379,6 +390,7 @@ async def _run_judges(
             resolve=_extract_existing_variation,
             event_key=_shadow_event_key,
             judge_extra_track_data=_shadow_fields(task),
+            client_for=shadow_client,
         )
     except Exception:
         logger.warning("Shadow request judges failed", exc_info=True)
