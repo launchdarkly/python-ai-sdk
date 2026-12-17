@@ -157,8 +157,9 @@ async def resolve_openai_agent(
     (``MaxTurnsExceeded``), an error in the app's hooks, a ``RunConfig`` guardrail
     tripwire and a cancellation are reported with the error the Runner raises. A run
     that pauses for a tool approval and is never resumed ends as ``run_unfinished``
-    once *run_timeout_seconds* pass with no signal from the run, when the agent is
-    released, at ``shutdown()``, or at process exit.
+    once *run_timeout_seconds* pass with no signal from the run and no model or tool
+    call in flight, when the agent is released, at ``shutdown()``, or at process
+    exit.
 
     *model_provider* resolves the agent's model name: the copy carries a ``Model``
     object, and the Runner does not pass a model object through its own provider.
@@ -192,7 +193,7 @@ async def resolve_openai_agent(
         return agent
     try:
         if resolution.source == "linked":
-            code_model = agent.model if isinstance(agent.model, str) else None
+            code_model = _code_model_name(agent.model)
             resolution = _check_drift(resolution, agent.instructions, code_model)
             changes: dict[str, Any] = {}
         else:
@@ -225,6 +226,9 @@ async def resolve_openai_agent(
                 if _attr(t, "on_invoke_tool") is not None
             ],
             system_prompt=instructions if isinstance(instructions, str) else None,
+            # Every model and tool call's end is seen, so an open one is in flight
+            # and the run timer waits for it.
+            pause_while_open=True,
         )
         runner_spans.install()
         hooks = _ResolvedAgentHooks(tracker, agent.hooks)
@@ -238,6 +242,22 @@ async def resolve_openai_agent(
 
 
 # ─── Instrumenting the copy ──────────────────────────────────────────────────
+
+
+def _code_model_name(model: Any) -> str | None:
+    """The name of the code agent's model: the name itself, or a ``Model``
+    object's ``model`` (or ``model_name``), as the Agents SDK's own models and a
+    copy's ``TrackedModel`` expose it. ``None`` when neither is a name."""
+    if isinstance(model, str):
+        return model
+    for attribute in ("model", "model_name"):
+        try:
+            value = getattr(model, attribute, None)
+        except Exception:
+            value = None
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
 
 
 def _implicit_settings(model: Any) -> Any:

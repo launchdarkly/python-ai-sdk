@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextvars
 import dataclasses
 import inspect
 import logging
@@ -274,12 +275,23 @@ def _get_sdk_loop() -> asyncio.AbstractEventLoop:
 
 
 def _spawn_on_sdk_loop(coro: Coroutine[Any, Any, Any]) -> Any:
-    """Runs *coro* on the SDK's own loop, and returns its future. ``shutdown()``
-    cancels it."""
-    future = asyncio.run_coroutine_threadsafe(coro, _get_sdk_loop())
+    """Runs *coro* on the SDK's own loop, in the caller's context, and returns its
+    future. ``shutdown()`` cancels it."""
+    future = asyncio.run_coroutine_threadsafe(
+        _in_context(coro, contextvars.copy_context()), _get_sdk_loop()
+    )
     _sdk_futures.add(future)
     future.add_done_callback(_sdk_futures.discard)
     return future
+
+
+async def _in_context(
+    coro: Coroutine[Any, Any, Any], context: contextvars.Context
+) -> Any:
+    """Runs *coro* in *context*, the request's context variables (the OpenTelemetry
+    context among them), which ``run_coroutine_threadsafe`` would not carry over.
+    Cancelling this cancels *coro* too."""
+    return await asyncio.get_running_loop().create_task(coro, context=context)
 
 
 async def _wait_for_endings() -> None:
@@ -962,8 +974,13 @@ class _Tracker:
         system_prompt: str | None = None,
         after_success_delay_s: float = _AFTER_RUN_DELAY_S,
         exact_end: bool = False,
+        pause_while_open: bool = False,
     ) -> None:
         self.resolution = resolution
+        #: The form sees every model and tool call end, with or without an error
+        #: (OpenAI Agents, through its wrapped model and the Runner's agent span), so
+        #: an open call is in flight and the run timer waits for it.
+        self.pause_while_open = pause_while_open
         self.after_success_delay_s = after_success_delay_s
         #: The form reports every run's end exactly (the prompt form's ``track``,
         #: LangChain's root chain callbacks), so no ``run_timeout_seconds`` timer is
@@ -1018,8 +1035,16 @@ class _Run:
             meta=resolution.meta,
             run_id=self.run_id,
         )
-        if self.model_name.strip() != served_model.strip():
-            # The variation's model-config stamps name a model that did not run.
+        served_provider = _served_provider(resolution) or ""
+        run_provider = (
+            resolution.code_provider if resolution.source == "linked" else None
+        ) or served_provider
+        if (
+            self.model_name.strip() != served_model.strip()
+            or run_provider.strip().casefold() != served_provider.strip().casefold()
+        ):
+            # The variation's model-config stamps name a model, on a provider, that
+            # did not run.
             self.track_data.pop("modelKey", None)
             self.track_data.pop("modelVersion", None)
         client = get_client()
@@ -1133,12 +1158,18 @@ class _Run:
 
     def _timed_out(self) -> None:
         """The ``run_timeout_seconds`` timer: it counts from the run's last framework
-        signal, so a run that is still reporting is never ended. Re-armed for the
-        rest of the time when a signal came since it was armed."""
+        signal, so a run that is still reporting is never ended. For a form that
+        sees every call end (``pause_while_open``) it also does not run out while
+        a model or tool call the run tracks is open (its span is filed with
+        :meth:`open_child`): closing it is the next signal. Re-armed
+        for the rest of the time when a signal came since it was armed."""
         self._timer = None
         if self.ended or self._loop is None:
             return
         timeout = self.tracker.resolution.options.run_timeout_seconds
+        if self._children and self.tracker.pause_while_open:
+            self._timer = self._loop.call_later(timeout, self._timed_out)
+            return
         remaining = self._last_signal + timeout - time.monotonic()
         if remaining > 0:
             self._timer = self._loop.call_later(remaining, self._timed_out)
@@ -1411,8 +1442,13 @@ class _Run:
                             "Could not read a run's completed turns", exc_info=True
                         )
 
+                # In the caller's context, so judges and shadows the cleanup starts
+                # keep the request's context.
                 worker = threading.Thread(
-                    target=read, name="launchdarkly-ai-run-end", daemon=True
+                    target=contextvars.copy_context().run,
+                    args=(read,),
+                    name="launchdarkly-ai-run-end",
+                    daemon=True,
                 )
                 self._before_end_worker = worker
                 self._before_end_deadline = time.monotonic() + _BEFORE_END_WAIT_S
@@ -1931,6 +1967,7 @@ def _tracker_for(
     system_prompt: str | None = None,
     after_success_delay_s: float = _AFTER_RUN_DELAY_S,
     exact_end: bool = False,
+    pause_while_open: bool = False,
 ) -> _Tracker:
     """The tracking for a tracked row, for a package's object form. *exact_end*
     is for a form that reports every run's end itself: no run timer is armed."""
@@ -1944,6 +1981,7 @@ def _tracker_for(
         system_prompt=system_prompt,
         after_success_delay_s=after_success_delay_s,
         exact_end=exact_end,
+        pause_while_open=pause_while_open,
     )
 
 

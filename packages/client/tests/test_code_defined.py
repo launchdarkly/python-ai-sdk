@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import json
 import logging
@@ -1374,3 +1375,74 @@ class TestFallbacksShareOneWait:
         assert names.count("$ld:ai:generation:success") == 1
         assert "$ld:ai:generation:error" not in names
         await asyncio.sleep(0.5)
+
+
+REQUEST_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "request_id", default="none"
+)
+
+
+class TestBugbotFindings:
+    async def test_a_provider_only_change_drops_the_model_config_stamps(
+        self,
+    ) -> None:
+        client = _client(_stamped("code"))
+        resolved = await _resolve(model="gpt-4o", provider="Anthropic")
+        await resolved.track(_chat_completion)
+        await _settle()
+        for _, data, _ in _events(client):
+            assert data["providerName"] == "Anthropic"
+            assert "modelKey" not in data and "modelVersion" not in data
+
+    async def test_the_same_provider_in_another_case_keeps_the_stamps(self) -> None:
+        client = _client(_stamped("code"))
+        resolved = await _resolve(model="gpt-4o", provider="openai")
+        await resolved.track(_chat_completion)
+        await _settle()
+        assert {d["modelKey"] for _, d, _ in _events(client)} == {"gpt-4o-key"}
+
+    def test_judges_moved_to_the_sdks_loop_keep_the_requests_context(self) -> None:
+        _client(
+            _variation(
+                judgeConfiguration={"judges": [{"key": "judge", "samplingRate": 1}]}
+            ),
+            variations={"judge": JUDGE},
+        )
+        seen: list[str] = []
+
+        async def request() -> None:
+            REQUEST_ID.set("r-1")
+            resolved = await _resolve(
+                skip_judges=True,
+                on_judge_task=lambda task: seen.append(REQUEST_ID.get()),
+            )
+            await resolved.track(_chat_completion, input="q")
+
+        asyncio.run(request())
+        deadline = time.monotonic() + 3
+        while not seen and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert seen == ["r-1"]
+
+    async def test_judges_a_fallback_cleanup_starts_keep_the_callers_context(
+        self,
+    ) -> None:
+        _client(
+            _variation(
+                judgeConfiguration={"judges": [{"key": "judge", "samplingRate": 1}]}
+            ),
+            variations={"judge": JUDGE},
+        )
+        seen: list[str] = []
+        resolved = await _resolve(
+            skip_judges=True, on_judge_task=lambda task: seen.append(REQUEST_ID.get())
+        )
+        run = resolved._tracker.start_run()
+        run.before_end = lambda: run.succeed("done")
+        token = REQUEST_ID.set("r-2")
+        try:
+            run.unfinished()
+        finally:
+            REQUEST_ID.reset(token)
+        await _settle()
+        assert seen == ["r-2"]

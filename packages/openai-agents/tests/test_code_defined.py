@@ -987,14 +987,56 @@ class TestEndOfRunFallback:
     async def test_timeout_ends_the_run_once(
         self, exporter: InMemorySpanExporter
     ) -> None:
-        client, _agent = await self._failed_run(run_timeout_seconds=0.05)
+        """A model call still open is in flight, so the timer waits for it. Once it
+        ends and no further signal comes, the run ends as unfinished once."""
+        client, agent = await self._failed_run(run_timeout_seconds=0.05)
+        await asyncio.sleep(0.12)
+        assert "$ld:ai:generation:error" not in _names(client)
+        context = _OPEN_CONTEXTS[-1]
+        await agent.hooks.on_llm_end(
+            context,
+            agent,
+            ModelResponse(output=[], usage=Usage(requests=1), response_id=None),
+        )
         await asyncio.sleep(0.02)
         assert "$ld:ai:generation:error" not in _names(client)
-        # About 50 ms after the run started, with no end signal: unfinished.
+        # About 50 ms after the call ended, with no end signal: unfinished.
         await asyncio.sleep(0.08)
-        self._assert_one_error(client, exporter)
+        names = _names(client)
+        assert names.count("$ld:ai:generation:error") == 1
+        (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        assert root.attributes["error.type"] == "run_unfinished"
         await shutdown()
         assert _names(client).count("$ld:ai:generation:error") == 1
+
+    async def test_a_slow_model_call_outlasting_the_timeout_still_succeeds(
+        self,
+    ) -> None:
+        client = _client(_variation())
+        agent = await _resolve(run_timeout_seconds=0.1)
+        provider = ScriptedProvider()
+        provider.delay = 0.3
+        result = await Runner.run(agent, "hi", run_config=_run_config(provider))
+        await _settle()
+        assert result.final_output == "the answer"
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert "$ld:ai:generation:error" not in names
+
+    async def test_a_model_object_names_the_code_model_on_a_linked_run(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation("code", model="fake-code"))
+        provider = ScriptedProvider()
+        agent = await _resolve(
+            _code_agent(model=provider.get_model("fake-other"), tools=[])
+        )
+        await Runner.run(agent, "hi", run_config=_run_config(provider))
+        await _settle()
+        models = {d.get("modelName") for _, d, _ in _events(client)}
+        assert models == {"fake-other"}
+        (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        assert root.attributes["gen_ai.request.model"] == "fake-other"
 
     async def test_release_ends_the_run(self, exporter: InMemorySpanExporter) -> None:
         client = _client(_variation())

@@ -717,6 +717,8 @@ class _ResolvedClaudeHooks:
         #: Runs past their ``Stop`` whose final response is still being read, by
         #: session. The session's next prompt cuts the read at its own offset.
         self._stopping: dict[str, _RunState] = {}
+        #: Held while a run's turns are emitted (see :meth:`_emit_turns`).
+        self._emit_lock = threading.Lock()
         #: Message ids already counted, per session, so a later prompt in the same
         #: session never counts an earlier one's turns.
         self._consumed: dict[str, set[str]] = {}
@@ -1058,6 +1060,16 @@ class _ResolvedClaudeHooks:
         run.succeed(output, judge_output=output is not None)
 
     def _emit_turns(
+        self, state: _RunState, entries: list[dict[str, Any]], consumed: set[str]
+    ) -> None:
+        """Emits the chat spans and usage of the responses in *entries* not yet
+        counted. Serialized: a fallback's cleanup on a worker thread and a hook on
+        the loop may both read a run's turns, and *consumed* then counts each
+        response once."""
+        with self._emit_lock:
+            self._emit_turns_locked(state, entries, consumed)
+
+    def _emit_turns_locked(
         self, state: _RunState, entries: list[dict[str, Any]], consumed: set[str]
     ) -> None:
         run = state.run

@@ -1914,3 +1914,40 @@ class TestToolKeys:
         )
         assert options.allowed_tools == both
         assert options.tools == []
+
+
+class TestConcurrentSettlement:
+    async def test_turns_read_on_two_threads_at_once_are_counted_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A fallback's cleanup on a worker thread and a hook on the loop can read a
+        run's turns at the same moment: each response is still counted once."""
+        import threading
+
+        client = _client(_variation())
+        options = await _resolve()
+        session = Session(options, tmp_path)
+        await session.prompt("hi")
+        session.write(_assistant("m1", _text("ok")))
+        hooks = options.hooks["Stop"][-1].hooks[0].__self__
+        (state,) = hooks._runs.values()
+        record = module.InferenceSpans.record
+
+        def slow(self: Any, *args: Any) -> Any:
+            time.sleep(0.05)
+            return record(self, *args)
+
+        monkeypatch.setattr(module.InferenceSpans, "record", slow)
+        entries = module._read_entries(str(session.path), state.offset)
+        consumed = hooks._consumed.setdefault(state.session_id, set())
+        threads = [
+            threading.Thread(target=hooks._emit_turns, args=(state, entries, consumed))
+            for _ in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        state.run.succeed("ok")
+        tokens = {n: v for n, _, v in _events(client) if n.startswith("$ld:ai:tokens")}
+        assert tokens["$ld:ai:tokens:output"] == 5
