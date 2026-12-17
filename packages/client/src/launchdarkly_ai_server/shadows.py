@@ -160,7 +160,7 @@ def _prepare_tasks(
     config_key: str,
     evaluation: _Evaluation,
     primary_track_data: dict[str, Any] | None,
-    handlers: list[ProviderHandler],
+    handlers: list[ProviderHandler] | None,
     user_input: str | None,
     context: LDContext,
     variables: dict[str, Any] | None,
@@ -168,7 +168,8 @@ def _prepare_tasks(
     timeout_seconds: float,
 ) -> list[ShadowTask]:
     """The sampled shadows of one served call that succeeded. Never raises: a
-    failure here must not reach the served response."""
+    failure here must not reach the served response. *handlers* ``None`` skips the
+    handler check, for tasks handed to an app that runs them with its own."""
     if not primary_track_data:
         return []
     try:
@@ -256,7 +257,7 @@ def _select_tasks(
     config_key: str,
     evaluation: _Evaluation,
     primary_track_data: dict[str, Any],
-    handlers: list[ProviderHandler],
+    handlers: list[ProviderHandler] | None,
     user_input: str | None,
     context: LDContext,
     variables: dict[str, Any] | None,
@@ -288,11 +289,12 @@ def _select_tasks(
         if parsed is None:
             continue
         shadow_config, shadow_meta = parsed
-        try:
-            select_handler(shadow_config, shadow_meta, handlers)
-        except Exception:
-            logger.debug("No handler for shadow request %s", entry["id"])
-            continue
+        if handlers is not None:
+            try:
+                select_handler(shadow_config, shadow_meta, handlers)
+            except Exception:
+                logger.debug("No handler for shadow request %s", entry["id"])
+                continue
         tasks.append(
             ShadowTask(
                 config_key=config_key,

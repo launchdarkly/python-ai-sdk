@@ -37,6 +37,7 @@ import dataclasses
 import json
 import logging
 import os
+import threading
 import time
 import weakref
 from collections.abc import Callable, Mapping, Sequence
@@ -404,8 +405,9 @@ class _ToolSelection:
     selects the call's tool unless another server is known, listed or seen in an
     earlier call, to define that short name; then the call is denied and the
     ambiguity logged once. A call made before the other server has been seen is
-    allowed (a known limit). When the code enables skills, ``Skill`` stays
-    selected and offered, so a selection never turns skills off."""
+    allowed (a known limit). When the code's run may offer skills (see
+    :func:`_offers_skill`), ``Skill`` stays selected and offered, so a selection
+    never turns skills off."""
 
     def __init__(
         self,
@@ -577,15 +579,32 @@ class _ToolSelection:
 
 
 def _offers_skill(options: ClaudeAgentOptions) -> bool:
-    """Whether the code enables skills: ``skills`` set, or ``Skill`` listed."""
-    skills = getattr(options, "skills", None)
-    if skills == "all" or (isinstance(skills, list) and skills):
-        return True
+    """Whether the code's run may offer skills, so a tool selection keeps ``Skill``.
+
+    Skills are on with ``skills="all"`` or a non-empty list, or with ``Skill`` in
+    the code's tools. With ``skills`` unset, Claude Code finds skills through the
+    filesystem settings it loads (all of them when ``setting_sources`` is unset) and
+    through ``plugins``, which cannot be read before the run, so a code that loads
+    any of them is treated as having skills, unless it lists its tools without
+    ``Skill``. Only ``skills=[]``, or ``setting_sources=[]`` with no plugins, leave
+    them off."""
     listed = [
         *(options.allowed_tools or []),
         *(options.tools if isinstance(options.tools, list) else []),
     ]
-    return any(name == "Skill" or str(name).startswith("Skill(") for name in listed)
+    skills = getattr(options, "skills", None)
+    if skills == "all" or any(
+        name == "Skill" or str(name).startswith("Skill(") for name in listed
+    ):
+        return True
+    if isinstance(skills, list):
+        return bool(skills)
+    if isinstance(options.tools, list):
+        # A tools list without ``Skill`` never offered it to the code's own run.
+        return False
+    sources = getattr(options, "setting_sources", None)
+    loads_settings = sources is None or len(sources) > 0
+    return loads_settings or bool(getattr(options, "plugins", None))
 
 
 async def _tool_selection(
@@ -650,6 +669,15 @@ class _RunState:
         self.key: tuple[str, str] = (session_id, "")
         #: Tool use ids whose Post hook fired.
         self.settled: set[str] = set()
+        #: After ``Stop``: the final message it reported, the entries read so far,
+        #: and the transcript offset the session's next prompt started at, where
+        #: this run's entries end.
+        self.last_message: str | None = None
+        self.latest: list[dict[str, Any]] = []
+        self.end_offset: int | None = None
+        #: Set once the run is being ended as a success, so it ends once.
+        self.finished = False
+        self.lock = threading.Lock()
 
 
 def _hook_key(input_data: Mapping[str, Any]) -> tuple[str, str]:
@@ -686,6 +714,9 @@ class _ResolvedClaudeHooks:
             else None
         )
         self._runs: dict[tuple[str, str], _RunState] = {}
+        #: Runs past their ``Stop`` whose final response is still being read, by
+        #: session. The session's next prompt cuts the read at its own offset.
+        self._stopping: dict[str, _RunState] = {}
         #: Message ids already counted, per session, so a later prompt in the same
         #: session never counts an earlier one's turns.
         self._consumed: dict[str, set[str]] = {}
@@ -723,18 +754,18 @@ class _ResolvedClaudeHooks:
             key = _hook_key(input_data)
             if key in self._runs and not self._runs[key].run.ended:
                 return {}
-            self._end_superseded(key[0], input_data.get("transcript_path"))
+            path = input_data.get("transcript_path")
+            offset = _file_size(path)
+            self._cut_stopping(key[0], path, offset)
+            self._end_superseded(key[0], path)
             run = self._tracker.start_run()
             if run is None:
                 return {}
             prompt = input_data.get("prompt")
             prompt = prompt if isinstance(prompt, str) else None
-            state = _RunState(
-                run, key[0], prompt, _file_size(input_data.get("transcript_path"))
-            )
+            state = _RunState(run, key[0], prompt, offset)
             state.key = key
             self._runs[key] = state
-            path = input_data.get("transcript_path")
             # A fallback end (timeout, release, shutdown, exit) first reads the turns
             # the run completed, so its usage and chat spans are reported.
             run.before_end = lambda: self._read_completed(state, path)
@@ -744,6 +775,18 @@ class _ResolvedClaudeHooks:
                 "Code-defined tracking failed in UserPromptSubmit", exc_info=True
             )
         return {}
+
+    def _cut_stopping(self, session_id: str, path: Any, offset: int) -> None:
+        """The session's next prompt: a run still waiting after its ``Stop`` ends
+        now, as a success, with the entries before *offset*. Its final response is
+        written before this prompt, and what follows is the new run's."""
+        state = self._stopping.pop(session_id, None)
+        if state is None or state.finished:
+            return
+        state.end_offset = offset
+        self._succeed(
+            state, _read_entries(path, state.offset, offset), state.last_message
+        )
 
     def _read_completed(self, state: _RunState, path: Any) -> None:
         """Reads the run's completed turns from the transcript once, for a fallback
@@ -894,10 +937,16 @@ class _ResolvedClaudeHooks:
                 return {}
             # Not awaited: the final turn may reach the transcript only after this
             # hook returns, and the hook must not delay Claude Code. A fallback in
-            # the meantime ends the run as a success with the turns written so far.
+            # the meantime ends the run as a success with the turns written so far,
+            # and with those read so far if its own read outlasts the fallback's
+            # wait. The session's next prompt ends it too.
+            state.last_message = last
+            state.latest = entries
+            self._stopping[state.session_id] = state
             run.before_end = lambda: self._succeed(
-                state, _read_entries(path, state.offset), last
+                state, _read_entries(path, state.offset, state.end_offset), last
             )
+            run.before_end_timeout = lambda: self._succeed(state, state.latest, last)
             run.ending()
             _spawn(self._finish_from_transcript(state, path, last))
         except Exception:
@@ -978,7 +1027,7 @@ class _ResolvedClaudeHooks:
         entries: list[dict[str, Any]] = []
         try:
             consumed = self._consumed.setdefault(state.session_id, set())
-            entries = await _settled_entries(path, state.offset, last_message, consumed)
+            entries = await _settled_entries(path, state, last_message, consumed)
         except Exception:
             logger.warning("Could not read the run's transcript", exc_info=True)
         if not state.run.ended:
@@ -987,9 +1036,17 @@ class _ResolvedClaudeHooks:
     def _succeed(
         self, state: _RunState, entries: list[dict[str, Any]], last_message: str | None
     ) -> None:
-        """Ends the run as a success, with the turns in *entries* counted."""
+        """Ends the run as a success, with the turns in *entries* counted. Once: a
+        fallback, the session's next prompt and the background read may race."""
+        with state.lock:
+            if state.finished:
+                return
+            state.finished = True
+        if self._stopping.get(state.session_id) is state:
+            del self._stopping[state.session_id]
         run = state.run
         run.before_end = None
+        run.before_end_timeout = None
         output = last_message
         try:
             consumed = self._consumed.setdefault(state.session_id, set())
@@ -1058,13 +1115,20 @@ class _ResolvedClaudeHooks:
 
 
 async def _settled_entries(
-    path: Any, offset: int, last_message: str | None, consumed: set[str]
+    path: Any, state: _RunState, last_message: str | None, consumed: set[str]
 ) -> list[dict[str, Any]]:
-    """The transcript entries after *offset*, once the run's final turn is written."""
+    """The run's transcript entries, once its final turn is written, the session's
+    next prompt has cut them, or the wait is over. Each read is kept on *state*, for
+    a fallback that cannot wait."""
     deadline = time.monotonic() + _TRANSCRIPT_SETTLE_S
     while True:
-        entries = _read_entries(path, offset)
-        if _has_final_turn(entries, last_message, consumed):
+        entries = _read_entries(path, state.offset, state.end_offset)
+        if state.finished:
+            return entries
+        state.latest = entries
+        if state.end_offset is not None or _has_final_turn(
+            entries, last_message, consumed
+        ):
             return entries
         if time.monotonic() >= deadline:
             logger.debug(
@@ -1076,13 +1140,16 @@ async def _settled_entries(
         await asyncio.sleep(_TRANSCRIPT_POLL_S)
 
 
-def _read_entries(path: Any, offset: int) -> list[dict[str, Any]]:
+def _read_entries(
+    path: Any, offset: int, end: int | None = None
+) -> list[dict[str, Any]]:
+    """The transcript entries from *offset*, up to *end* when given."""
     if not isinstance(path, str) or not path:
         return []
     try:
         with open(path, "rb") as handle:
             handle.seek(offset)
-            data = handle.read()
+            data = handle.read() if end is None else handle.read(max(0, end - offset))
     except OSError:
         return []
     entries: list[dict[str, Any]] = []

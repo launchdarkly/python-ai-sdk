@@ -1044,10 +1044,21 @@ class _Run:
         #: runs on a worker thread and is waited for at most
         #: :data:`_BEFORE_END_WAIT_S` (the Claude form reads its transcript file once).
         self.before_end: Callable[[], None] | None = None
+        #: Run, at most once, when :attr:`before_end` outlasts that wait: a package
+        #: ends the run here with what it read so far (Claude ends a run past its
+        #: ``Stop`` as a success). It must return at once.
+        self.before_end_timeout: Callable[[], None] | None = None
+        #: The worker running :attr:`before_end`, and when its wait ends: every
+        #: fallback that lands meanwhile shares the one wait.
+        self._before_end_worker: threading.Thread | None = None
+        self._before_end_deadline = 0.0
+        self._before_end_lock = threading.Lock()
         #: Set by :meth:`ending`: the package is reading the run's last signals.
         self._ending = False
         #: Set by :meth:`hold_after_success`: judges and shadows wait for it.
         self._run_returned: asyncio.Event | None = None
+        #: Whether that wait is capped at ``run_timeout_seconds``.
+        self._hold_bounded = True
         #: What the judges and shadows run with, once the run succeeded.
         self._success: tuple[Any, bool] | None = None
         #: Judges and shadows start once: on the run's loop, or on the SDK's.
@@ -1382,37 +1393,58 @@ class _Run:
     def _run_before_end(self) -> None:
         """Runs :attr:`before_end` once, on a worker thread, for at most
         :data:`_BEFORE_END_WAIT_S`: a cleanup that hangs must not hold up the timer,
-        ``shutdown()`` or the exit hook. Past that, the run ends with what it has."""
-        hook, self.before_end = self.before_end, None
-        if hook is None:
+        ``shutdown()`` or the exit hook. A fallback that lands while it runs waits
+        on the same worker, up to the same deadline. Past it,
+        :attr:`before_end_timeout` runs, and the run ends with what it has."""
+        with self._before_end_lock:
+            worker = self._before_end_worker
+            if worker is None:
+                hook, self.before_end = self.before_end, None
+                if hook is None:
+                    return
+
+                def read() -> None:
+                    try:
+                        hook()
+                    except Exception:
+                        logger.warning(
+                            "Could not read a run's completed turns", exc_info=True
+                        )
+
+                worker = threading.Thread(
+                    target=read, name="launchdarkly-ai-run-end", daemon=True
+                )
+                self._before_end_worker = worker
+                self._before_end_deadline = time.monotonic() + _BEFORE_END_WAIT_S
+                worker.start()
+        worker.join(max(0.0, self._before_end_deadline - time.monotonic()))
+        if not worker.is_alive():
             return
-
-        def read() -> None:
-            try:
-                hook()
-            except Exception:
-                logger.warning("Could not read a run's completed turns", exc_info=True)
-
-        worker = threading.Thread(
-            target=read, name="launchdarkly-ai-run-end", daemon=True
+        with self._before_end_lock:
+            on_timeout, self.before_end_timeout = self.before_end_timeout, None
+        logger.warning(
+            "Reading a run's completed turns took longer than %ss; ending the run "
+            "with what it has",
+            _BEFORE_END_WAIT_S,
         )
-        worker.start()
-        worker.join(_BEFORE_END_WAIT_S)
-        if worker.is_alive():
-            logger.warning(
-                "Reading a run's completed turns took longer than %ss; ending the run "
-                "with what it has",
-                _BEFORE_END_WAIT_S,
-            )
+        if on_timeout is not None:
+            try:
+                on_timeout()
+            except Exception:
+                logger.warning("Could not end a run past its wait", exc_info=True)
 
     # ── after success ──
 
-    def hold_after_success(self) -> None:
+    def hold_after_success(self, *, bounded: bool = True) -> None:
         """Makes judges and shadows wait for :meth:`release_after_success`, for a
         package that sees when the framework's runner really returns. Call it before
-        the run succeeds."""
+        the run succeeds. *bounded* ``False`` is for a release that always comes (a
+        wrapped runner call settling): the wait then has no ``run_timeout_seconds``
+        cap, and only ``shutdown()`` ends it early."""
         if self._run_returned is None:
             self._run_returned = asyncio.Event()
+        if not bounded:
+            self._hold_bounded = False
 
     def release_after_success(self) -> None:
         """The framework's runner is returning: judges and shadows may start. They
@@ -1459,6 +1491,9 @@ class _Run:
         held = self._run_returned
         if held is None:
             await asyncio.sleep(self.tracker.after_success_delay_s)
+            return
+        if not self._hold_bounded:
+            await held.wait()
             return
         try:
             # Bounded by the run's own timeout, in case the end signal never comes.
@@ -1564,7 +1599,8 @@ class _Run:
         ):
             return
         handlers = self.tracker.handlers
-        if not handlers or self.user_input is None:
+        deferred = resolution.options.skip_shadows
+        if self.user_input is None or (not handlers and not deferred):
             _log_once(
                 logging.DEBUG,
                 (resolution.config_key, "shadows_skipped"),
@@ -1576,7 +1612,10 @@ class _Run:
             config_key=resolution.config_key,
             evaluation=resolution.evaluation,
             primary_track_data=dict(self.track_data),
-            handlers=handlers,
+            # Deferred tasks run later with the app's own handlers, so coverage is
+            # checked here only against the handlers it passed now, if any, as for
+            # deferred judges.
+            handlers=handlers if not deferred or resolution.options.handlers else None,
             user_input=self.user_input,
             context=resolution.context,
             variables=resolution.options.variables,

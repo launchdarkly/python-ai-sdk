@@ -2768,3 +2768,73 @@ class TestRunnerProviderRouting:
         parameters = inspect.signature(resolve_openai_agent).parameters
         assert parameters["run_timeout_seconds"].default == 600.0
         assert parameters["shadow_timeout_seconds"].default == 30.0
+
+
+class TestWrappedRunnerHoldsJudges:
+    async def test_shadows_wait_for_the_runner_past_run_timeout_seconds(self) -> None:
+        """After a handoff away, the Runner goes on for longer than
+        ``run_timeout_seconds``: inside a wrapped ``Runner.run`` the shadow still
+        waits for that call to return."""
+        _client(_shadowed_variation())
+        shadowed: list[Any] = []
+        provider = ScriptedProvider()
+        other = Agent(name="b", instructions="B", model="fake-slow")
+        agent = await _resolve(
+            _code_agent(handoffs=[other]),
+            handlers=[_shadow_handler(shadowed)],
+            run_timeout_seconds=0.05,
+        )
+        original = provider.script
+
+        def script(model: str, input: Any) -> list[Any]:
+            if model == "fake-code":
+                return [_call("transfer_to_b", call_id="h1")]
+            return original(model, input)
+
+        async def slow_other(*args: Any, **kwargs: Any) -> None:
+            await asyncio.sleep(0.3)
+
+        provider.script = script  # type: ignore[method-assign]
+        base = provider.get_model
+
+        def get_model(name: str | None) -> Model:
+            model = base(name)
+            if name == "fake-slow":
+                inner = model.get_response
+
+                async def get_response(*args: Any, **kwargs: Any) -> Any:
+                    await asyncio.sleep(0.3)
+                    return await inner(*args, **kwargs)
+
+                model.get_response = get_response  # type: ignore[method-assign]
+            return model
+
+        provider.get_model = get_model  # type: ignore[method-assign]
+        await Runner.run(agent, "the question", run_config=_run_config(provider))
+        returned = time.monotonic()
+        await _settle()
+        assert len(shadowed) == 1 and shadowed[0][0] >= returned
+
+
+class TestToolCancellation:
+    async def test_a_tool_that_raises_a_cancellation_is_cancelled(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        @function_tool(name_override="add")
+        async def cancelling(a: int, b: int) -> int:
+            """Add two numbers."""
+            raise asyncio.CancelledError()
+
+        client = _client(_variation())
+        agent = await _resolve(_code_agent(tools=[cancelling]))
+        # The Runner answers a tool's own cancellation through its failure
+        # function, and the run goes on.
+        result = await Runner.run(
+            agent, "use the tool", run_config=_run_config(ScriptedProvider())
+        )
+        await _settle()
+        assert result.final_output == "the answer"
+        assert _names(client).count("$ld:ai:generation:success") == 1
+        (tool,) = _by_name(exporter.get_finished_spans(), "execute_tool")
+        assert tool.status.status_code == StatusCode.ERROR
+        assert tool.attributes["error.type"] == "cancelled"

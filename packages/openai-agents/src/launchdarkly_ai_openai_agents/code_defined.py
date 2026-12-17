@@ -52,6 +52,7 @@ from launchdarkly_ai_server import (
     tool_result_string,
 )
 from launchdarkly_ai_server.code_defined import (
+    CANCELLED,
     TOOL_ERROR,
     _cannot_run,
     _CannotRun,
@@ -296,6 +297,17 @@ def _instrument(copy: Any, hooks: _ResolvedAgentHooks, model_provider: Any) -> A
             for g in copy.output_guardrails or []
         ],
     )
+
+
+def _tool_error_type(error: BaseException) -> str:
+    """The ``error.type`` of a failed tool call: ``cancelled`` for a cancellation the
+    tool raised, else ``tool_error``. The Runner answers a tool's cancellation
+    through the failure function, which gets it wrapped with the original on
+    ``cancelled_error`` (Agents SDK 0.18)."""
+    cancelled = isinstance(error, asyncio.CancelledError) or isinstance(
+        getattr(error, "cancelled_error", None), asyncio.CancelledError
+    )
+    return CANCELLED if cancelled else TOOL_ERROR
 
 
 def _observe_tool(tool: Any, hooks: _ResolvedAgentHooks) -> Any:
@@ -881,10 +893,13 @@ class _ResolvedAgentHooks(_AgentHooksBase):
             error = state.tool_errors.pop(call_id, None)
             if error is not None:
                 # The failure function answered the model, so the run goes on, but
-                # the call failed: ERROR with ``tool_error`` and no result.
+                # the call failed: ERROR with ``tool_error`` and no result, or
+                # ``cancelled`` for a tool that raised a cancellation.
                 run.tool_finished(call_id, error=str(error) or type(error).__name__)
                 _mark_error(
-                    run.close_child(f"tool:{call_id}"), error, error_type=TOOL_ERROR
+                    run.close_child(f"tool:{call_id}"),
+                    error,
+                    error_type=_tool_error_type(error),
                 )
                 return
             run.tool_finished(call_id, result=tool_result_string(result))

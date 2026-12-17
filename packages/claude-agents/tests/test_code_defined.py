@@ -138,6 +138,9 @@ def _code_options(**overrides: Any) -> ClaudeAgentOptions:
         "model": "claude-haiku-4-5",
         "allowed_tools": ["mcp__tools__add", "mcp__tools__lookup", "Read"],
         "max_turns": 5,
+        # No host settings, so Claude Code can find no skills on its own and a tool
+        # selection leaves ``Skill`` out unless a test turns skills on.
+        "setting_sources": [],
     }
     args.update(overrides)
     return ClaudeAgentOptions(**args)
@@ -901,6 +904,52 @@ class TestFinalResponseAfterStop:
         await _settle()
         assert 1.5 <= time.monotonic() - stopped < 2.0
         assert _names(client).count("$ld:ai:generation:success") == 1
+
+    async def test_the_next_prompt_cuts_the_wait(self, tmp_path: Path) -> None:
+        """The session's next prompt ends a run still waiting after its ``Stop`` at
+        once, with only its own turns: the new run's are never counted on it."""
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
+        await session.prompt("next", prompt_id="p2")
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        first = {n: v for n, _, v in _events(client) if n.startswith("$ld:ai:tokens")}
+        assert first["$ld:ai:tokens:input"] == 10
+        session.write(
+            _assistant(
+                "m3", _text("second"), usage={"input_tokens": 7, "output_tokens": 1}
+            )
+        )
+        await session.stop("second")
+        await _settle()
+        inputs = [v for n, _, v in _events(client) if n == "$ld:ai:tokens:input"]
+        assert inputs == [10, 7]
+        assert _names(client).count("$ld:ai:generation:success") == 2
+
+    async def test_a_fallback_whose_read_outlasts_its_wait_ends_as_a_success(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A fallback during the wait whose own transcript read hangs ends the run
+        as a success with the turns read so far."""
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
+        original = module._read_entries
+
+        def slow(*args: Any) -> Any:
+            time.sleep(1)
+            return original(*args)
+
+        monkeypatch.setattr(module, "_read_entries", slow)
+        monkeypatch.setattr(core, "_BEFORE_END_WAIT_S", 0.1)
+        for run in list(core._open_runs):
+            run.unfinished()
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert "$ld:ai:generation:error" not in names
+        assert self._tokens(client)["$ld:ai:tokens:input"] == 10
+        await asyncio.sleep(1.1)
 
     async def test_shutdown_during_the_wait_ends_it_as_a_success(
         self, tmp_path: Path, exporter: InMemorySpanExporter
@@ -1671,6 +1720,44 @@ class TestToolKeys:
         assert options.skills == "all"
         assert not await _deny_of(options, "Skill", tmp_path)
         assert code.tools == tools
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            {"setting_sources": None},
+            {"setting_sources": ["project"]},
+            {"plugins": [{"type": "local", "path": "/plugins/p"}]},
+            {"skills": ["review"], "tools": ["Read"]},
+        ],
+    )
+    async def test_skill_stays_when_claude_code_can_find_skills_itself(
+        self, code: dict[str, Any], tmp_path: Path
+    ) -> None:
+        """With ``skills`` unset, Claude Code finds skills in the settings it loads
+        (all of them when ``setting_sources`` is unset) and in ``plugins``, so a
+        selection keeps ``Skill``. A non-empty ``skills`` list keeps it too."""
+        _client(_selecting("Read"))
+        options = await _resolve(_code_options(**code))
+        assert "Skill" in options.tools
+        assert "Skill" not in options.disallowed_tools
+        assert not await _deny_of(options, "Skill", tmp_path)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            {"skills": [], "setting_sources": None},
+            {"setting_sources": []},
+            {"setting_sources": None, "tools": ["Read", "Bash"]},
+        ],
+    )
+    async def test_skill_is_left_out_only_when_skills_are_off(
+        self, code: dict[str, Any]
+    ) -> None:
+        """Only an empty ``skills`` list, no settings and no plugins, or a tools list
+        that leaves ``Skill`` out, keep ``Skill`` out of a selection."""
+        _client(_selecting("Read"))
+        options = await _resolve(_code_options(**code))
+        assert "Skill" not in options.tools
 
     @pytest.mark.parametrize("with_mcp", [False, True])
     async def test_a_built_in_key_selects_only_the_built_in(

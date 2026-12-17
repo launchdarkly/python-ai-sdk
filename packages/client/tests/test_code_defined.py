@@ -1311,3 +1311,66 @@ class TestOwnershipAndClientFailures:
         assert result.source == "fallback" and result.prompt is CODE_PROMPT
         response = _chat_completion()
         assert await result.track(lambda: response) is response
+
+
+class TestDeferredWorkWithoutHandlers:
+    async def test_skip_judges_hands_over_the_task_with_no_handlers(self) -> None:
+        _client(
+            _variation(
+                judgeConfiguration={"judges": [{"key": "judge", "samplingRate": 1}]}
+            ),
+            variations={"judge": JUDGE},
+        )
+        tasks: list[Any] = []
+        resolved = await _resolve(skip_judges=True, on_judge_task=tasks.append)
+        await resolved.track(_chat_completion, input="q")
+        await _settle()
+        assert len(tasks) == 1
+
+    async def test_skip_shadows_hands_over_the_task_with_no_handlers(self) -> None:
+        _client(_shadowed())
+        tasks: list[Any] = []
+        resolved = await _resolve(skip_shadows=True, on_shadow_task=tasks.append)
+        await resolved.track(_chat_completion, input="q")
+        await _settle()
+        assert len(tasks) == 1 and tasks[0].user_input == "q"
+
+
+class TestFallbacksShareOneWait:
+    async def test_fallbacks_landing_together_share_the_cleanup(self) -> None:
+        client = _client(_variation())
+        run = (await _resolve())._tracker.start_run()
+        calls: list[int] = []
+
+        def cleanup() -> None:
+            calls.append(1)
+            time.sleep(0.3)
+            run.succeed("done")
+
+        run.before_end = cleanup
+        started = time.monotonic()
+        others = [threading.Thread(target=run.unfinished) for _ in range(2)]
+        for thread in others:
+            thread.start()
+        run.unfinished()
+        for thread in others:
+            thread.join()
+        assert time.monotonic() - started < 1.0
+        assert calls == [1]
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert "$ld:ai:generation:error" not in names
+
+    async def test_a_cleanup_past_its_wait_ends_through_the_timeout_hook(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = _client(_variation())
+        run = (await _resolve())._tracker.start_run()
+        run.before_end = lambda: time.sleep(0.5)
+        run.before_end_timeout = lambda: run.succeed("so far")
+        monkeypatch.setattr(core, "_BEFORE_END_WAIT_S", 0.05)
+        run.unfinished()
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert "$ld:ai:generation:error" not in names
+        await asyncio.sleep(0.5)

@@ -88,7 +88,10 @@ def join_call(run: Any) -> bool:
     call = _CALL.get()
     if call is None:
         return False
-    run.hold_after_success()
+    # The call always settles (a return, a raise, or its stream completing), so
+    # the wait is not capped: after a handoff away the Runner may go on for longer
+    # than run_timeout_seconds, and the judges and shadows still wait for it.
+    run.hold_after_success(bounded=False)
     if call.settled:
         run.release_after_success()
     else:
