@@ -1,6 +1,5 @@
 """Google ADK agents handler tests.
 
-Reference: TESTING.md §1 and §2.x Google ADK, Appendix A.15.
 The ADK runtime is mocked. These tests must not open a network connection.
 """
 
@@ -11,13 +10,14 @@ import inspect
 import json
 from types import SimpleNamespace
 from typing import Any, ClassVar
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 import launchdarkly_ai_google_adk_agents.handler as handler_mod
 import launchdarkly_ai_google_adk_agents.spans as spans_mod
 from launchdarkly_ai_google_adk_agents.handler import (
+    AdkErrorEvent,
     _history_contents,
     create_google_adk_agents_handler,
 )
@@ -957,7 +957,7 @@ class TestStreaming:
         assert spans_mod.fail_span.called
 
     async def test_stream_yields_chunks_then_one_done(self) -> None:
-        # Turn 1 streams partials then an aggregated final; turn 2 is final-only (§1.8).
+        # Turn 1 streams partials then an aggregated final; turn 2 is final-only.
         _FakeRunner.events = [
             _event("pre-", partial=True, usage=_usage(99, 99, 198), final=False),
             _event("pre-tool", usage=_usage(4, 1, 5)),
@@ -1028,8 +1028,8 @@ class TestToolSchemas:
     }
 
     def test_schema_arguments_survive_adk_signature_filtering(self) -> None:
-        def weather(city: str, units: str = "c") -> str:
-            return f"{city}/{units}"
+        def weather(args: dict[str, Any]) -> str:
+            return f"{args['city']}/{args.get('units', 'c')}"
 
         tool = handler_mod.make_function_tool(
             _AdkLikeFunctionTool, weather, name="weather", parameters=self._SCHEMA
@@ -1037,6 +1037,7 @@ class TestToolSchemas:
         params = tool.signature.parameters
         assert set(params) == {"city", "units"}
         assert params["city"].default is inspect.Parameter.empty
+        # ADK calls with keyword args; the adapter packs them into one dict for the handler.
         assert tool.func(city="Paris") == "Paris/c"
 
     def test_schema_becomes_the_declaration(
@@ -1113,3 +1114,312 @@ class TestSessionSeeding:
         )
         appended = _FakeRunner.last.session_service.append_event.await_args_list
         assert [_message_text(call.args[1].content) for call in appended] == ["earlier"]
+
+
+# ---------------------------------------------------------------------------
+# Exporter-based tests: real OTel spans, no mocking of fail_span/finish_*.
+# These undo the autouse _adk_mocks' span patches so spans go through the
+# real OTel pipeline into an InMemorySpanExporter.
+# ---------------------------------------------------------------------------
+
+# Stash the real span functions before the autouse fixture replaces them.
+import launchdarkly_ai_google_adk_agents.spans as _real_spans_mod
+
+_REAL_SPAN_FNS = {
+    "start_root_span": _real_spans_mod.start_root_span,
+    "start_model_span": _real_spans_mod.start_model_span,
+    "start_tool_span": _real_spans_mod.start_tool_span,
+    "finish_model_span": _real_spans_mod.finish_model_span,
+    "finish_root_span": _real_spans_mod.finish_root_span,
+    "fail_span": _real_spans_mod.fail_span,
+    "succeed_span": _real_spans_mod.succeed_span,
+    "abandon_open_spans": _real_spans_mod.abandon_open_spans,
+}
+
+
+@pytest.fixture
+def _restore_real_spans(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Undoes the autouse mock patches so spans go through real OTel."""
+    for name, fn in _REAL_SPAN_FNS.items():
+        monkeypatch.setattr(spans_mod, name, fn)
+
+
+def _exported_spans() -> Any:
+    """A real TracerProvider and InMemorySpanExporter behind the handler's tracer lookup."""
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return patch.object(trace, "get_tracer", provider.get_tracer), exporter
+
+
+def _tool_spans_exported(exporter: Any) -> dict[str, Any]:
+    return {
+        s.attributes.get("gen_ai.tool.name", s.name): s
+        for s in exporter.get_finished_spans()
+        if s.name.startswith("execute_tool")
+    }
+
+
+def _root_span_exported(exporter: Any) -> Any:
+    return next(
+        s for s in exporter.get_finished_spans() if s.name == "invoke_agent"
+    )
+
+
+@pytest.mark.usefixtures("_restore_real_spans")
+class TestExporterToolError:
+    """Exporter-based: tool failure spans carry error.type=tool_error."""
+
+    async def test_tool_error_on_failed_tool_callback(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        ctx, exporter = _exported_spans()
+        with ctx:
+            handler = create_google_adk_agents_handler(capture_content=True)
+            await handler(BASE_CONFIG, "hello")
+            plugin = _FakeRunner.last.plugins[0]
+            await plugin.before_tool_callback(
+                tool=SimpleNamespace(name="bad"),
+                tool_args={"q": "x"},
+                tool_context=SimpleNamespace(function_call_id="call-err"),
+            )
+            await plugin.on_tool_error_callback(
+                tool=SimpleNamespace(name="bad"),
+                tool_args={"q": "x"},
+                tool_context=SimpleNamespace(function_call_id="call-err"),
+                error=RuntimeError("tool broke"),
+            )
+        tools = _tool_spans_exported(exporter)
+        bad = tools["bad"]
+        assert bad.status.status_code is StatusCode.ERROR
+        assert bad.attributes["error.type"] == "tool_error"
+
+    async def test_close_open_spans_marks_tools_with_tool_error(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        ctx, exporter = _exported_spans()
+        with ctx:
+            handler = create_google_adk_agents_handler(capture_content=True)
+            await handler(BASE_CONFIG, "hello")
+            plugin = _FakeRunner.last.plugins[0]
+            await plugin.before_tool_callback(
+                tool=SimpleNamespace(name="bad"),
+                tool_args={"q": "x"},
+                tool_context=SimpleNamespace(function_call_id="call-close"),
+            )
+            plugin.close_open_spans(RuntimeError("run failed"))
+        tools = _tool_spans_exported(exporter)
+        bad = tools["bad"]
+        assert bad.status.status_code is StatusCode.ERROR
+        assert bad.attributes["error.type"] == "tool_error"
+
+    async def test_ok_tool_has_no_error_type(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        ctx, exporter = _exported_spans()
+        with ctx:
+            handler = create_google_adk_agents_handler(capture_content=True)
+            await handler(BASE_CONFIG, "hello")
+            plugin = _FakeRunner.last.plugins[0]
+            await plugin.before_tool_callback(
+                tool=SimpleNamespace(name="good"),
+                tool_args={"q": "x"},
+                tool_context=SimpleNamespace(function_call_id="call-ok"),
+            )
+            await plugin.after_tool_callback(
+                tool=SimpleNamespace(name="good"),
+                tool_args={"q": "x"},
+                tool_context=SimpleNamespace(function_call_id="call-ok"),
+                result="fine",
+            )
+        tools = _tool_spans_exported(exporter)
+        good = tools["good"]
+        assert good.status.status_code is StatusCode.OK
+        assert "error.type" not in good.attributes
+
+
+@pytest.mark.usefixtures("_restore_real_spans")
+class TestExporterCancel:
+    """Exporter-based: cancellation mid-tool marks tool as cancelled."""
+
+    async def test_cancelled_tool_ends_cancelled_not_tool_error(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        ctx, exporter = _exported_spans()
+        with ctx:
+            handler = create_google_adk_agents_handler(capture_content=True)
+            await handler(BASE_CONFIG, "hello")
+            plugin = _FakeRunner.last.plugins[0]
+            await plugin.before_tool_callback(
+                tool=SimpleNamespace(name="bad"),
+                tool_args={"q": "x"},
+                tool_context=SimpleNamespace(function_call_id="call-cancel"),
+            )
+            plugin.close_open_spans(asyncio.CancelledError())
+        tools = _tool_spans_exported(exporter)
+        bad = tools["bad"]
+        assert bad.status.status_code is StatusCode.ERROR
+        assert bad.attributes["error.type"] == "cancelled"
+        assert bad.attributes["launchdarkly.run.cancelled"] is True
+
+
+@pytest.mark.usefixtures("_restore_real_spans")
+class TestExporterStreamAbandoned:
+    """Exporter-based: abandoned stream gets stream.abandoned and error.type cancelled."""
+
+    async def test_early_close_marks_root_span_abandoned(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        _FakeRunner.events = [
+            _event("partial", partial=True, final=False),
+            _event("full answer"),
+        ]
+        ctx, exporter = _exported_spans()
+        with ctx:
+            handler = create_google_adk_agents_handler()
+            gen = await handler.stream(BASE_CONFIG, "hello")
+            first = await gen.__anext__()
+            assert first["type"] == "chunk"
+            await gen.aclose()
+        root = _root_span_exported(exporter)
+        assert root.status.status_code is StatusCode.ERROR
+        assert root.attributes.get("launchdarkly.stream.abandoned") is True
+        assert root.attributes.get("launchdarkly.run.cancelled") is True
+        assert root.attributes.get("error.type") == "cancelled"
+
+
+class _EventsThenBoom(_FakeRunner):
+    """Yields events, then raises."""
+
+    boom: ClassVar[BaseException | None] = None
+
+    async def run_async(self, **kwargs: Any) -> Any:
+        self.run_calls.append(kwargs)
+        plugin = self.plugins[0] if self.plugins else None
+        if plugin is not None and hasattr(plugin, "after_model_callback"):
+            await plugin.before_model_callback(
+                callback_context=SimpleNamespace(), llm_request=SimpleNamespace()
+            )
+            response = SimpleNamespace(
+                content=_FakeRunner.events[-1].content if _FakeRunner.events else None,
+                usage_metadata=_usage(),
+                partial=False,
+            )
+            result = plugin.after_model_callback(
+                callback_context=SimpleNamespace(), llm_response=response,
+            )
+            if inspect.isawaitable(result):
+                await result
+        for event in _FakeRunner.events:
+            yield event
+        if _EventsThenBoom.boom is not None:
+            raise _EventsThenBoom.boom
+
+
+@pytest.mark.usefixtures("_restore_real_spans")
+class TestExporterSpentUsage:
+    """Exporter-based: failed runs write usage on the root span."""
+
+    async def test_failed_run_writes_usage_on_root(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from opentelemetry.trace import StatusCode
+
+        _FakeRunner.events = [
+            _event("", usage=_usage(10, 5, 15), final=False),
+        ]
+        _EventsThenBoom.boom = RuntimeError("boom")
+        monkeypatch.setattr(handler_mod, "InMemoryRunner", _EventsThenBoom)
+        ctx, exporter = _exported_spans()
+        with ctx, pytest.raises(RuntimeError, match="boom"):
+            await create_google_adk_agents_handler()(BASE_CONFIG, "hello")
+        _EventsThenBoom.boom = None
+        root = _root_span_exported(exporter)
+        assert root.status.status_code is StatusCode.ERROR
+        assert root.attributes.get("gen_ai.usage.input_tokens") == 10
+        assert root.attributes.get("gen_ai.usage.output_tokens") == 5
+
+    async def test_cancelled_run_writes_usage_on_root(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from opentelemetry.trace import StatusCode
+
+        _FakeRunner.events = [
+            _event("", usage=_usage(10, 5, 15), final=False),
+        ]
+        _EventsThenBoom.boom = asyncio.CancelledError()
+        monkeypatch.setattr(handler_mod, "InMemoryRunner", _EventsThenBoom)
+        ctx, exporter = _exported_spans()
+        with ctx, pytest.raises(asyncio.CancelledError):
+            await create_google_adk_agents_handler()(BASE_CONFIG, "hello")
+        _EventsThenBoom.boom = None
+        root = _root_span_exported(exporter)
+        assert root.status.status_code is StatusCode.ERROR
+        assert root.attributes.get("gen_ai.usage.input_tokens") == 10
+        assert root.attributes.get("gen_ai.usage.output_tokens") == 5
+
+
+@pytest.mark.usefixtures("_restore_real_spans")
+class TestExporterAdkErrorEvent:
+    """Exporter-based: ADK error events (safety block, etc.) fail the run."""
+
+    async def test_error_event_fails_blocking_run(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        error_event = SimpleNamespace(
+            content=SimpleNamespace(parts=[SimpleNamespace(text="blocked")]),
+            partial=False,
+            usage_metadata=_usage(5, 0, 5),
+            error_code="SAFETY",
+            error_message="Content was blocked by safety settings",
+        )
+        error_event.is_final_response = lambda: True
+        _FakeRunner.events = [error_event]
+        ctx, exporter = _exported_spans()
+        with ctx, pytest.raises(AdkErrorEvent, match="SAFETY"):
+            await create_google_adk_agents_handler()(BASE_CONFIG, "hello")
+        root = _root_span_exported(exporter)
+        assert root.status.status_code is StatusCode.ERROR
+
+    async def test_error_event_fails_streaming_run(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        error_event = SimpleNamespace(
+            content=SimpleNamespace(parts=[SimpleNamespace(text="blocked")]),
+            partial=False,
+            usage_metadata=_usage(5, 0, 5),
+            error_code="SAFETY",
+            error_message="Content was blocked by safety settings",
+        )
+        error_event.is_final_response = lambda: True
+        _FakeRunner.events = [error_event]
+        ctx, exporter = _exported_spans()
+        with ctx, pytest.raises(AdkErrorEvent, match="SAFETY"):
+            handler = create_google_adk_agents_handler()
+            async for _ in await handler.stream(BASE_CONFIG, "hello"):
+                pass
+        root = _root_span_exported(exporter)
+        assert root.status.status_code is StatusCode.ERROR
+
+    async def test_error_event_not_raised_on_partial(self) -> None:
+        """Partial events with error fields should not trigger failure."""
+        partial_error = SimpleNamespace(
+            content=SimpleNamespace(parts=[SimpleNamespace(text="partial")]),
+            partial=True,
+            usage_metadata=_usage(1, 0, 1),
+            error_code="SAFETY",
+            error_message="Content was blocked",
+        )
+        partial_error.is_final_response = lambda: False
+        _FakeRunner.events = [partial_error, _event("final answer")]
+        ctx, exporter = _exported_spans()
+        with ctx:
+            result = await create_google_adk_agents_handler()(BASE_CONFIG, "hello")
+        assert result["output"] == "final answer"

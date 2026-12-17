@@ -1,4 +1,4 @@
-"""Span helpers for the ADK telemetry plugin. Reference: TESTING.md §2.x.3."""
+"""Span helpers for the ADK telemetry plugin."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Native ADK workflow adapter. Reference: TESTING.md §2.2 and §2.x.4."""
+"""Native ADK workflow adapter tests."""
 
 from __future__ import annotations
 
@@ -197,8 +197,8 @@ class TestToAdkAgents:
             }
         }
 
-        def lookup(q: str) -> str:
-            return q
+        def lookup(args: dict[str, Any]) -> str:
+            return str(args["q"])
 
         tracker = MagicMock()
         with pytest.MonkeyPatch.context() as patch:
@@ -359,9 +359,14 @@ class TestToAdkAgents:
                 "hi"
             )
         calls = [(call.args[0], call.args[2]) for call in tracker.track.call_args_list]
-        assert [name for name, _ in calls] == [
+        names = [name for name, _ in calls]
+        assert names == [
             "$ld:ai:graph:node",
+            "$ld:ai:duration:total",
             "$ld:ai:generation:success",
+            "$ld:ai:tokens:total",
+            "$ld:ai:tokens:input",
+            "$ld:ai:tokens:output",
             "$ld:ai:graph:duration:total",
             "$ld:ai:graph:total_tokens",
             "$ld:ai:graph:invocation_success",
@@ -372,8 +377,15 @@ class TestToAdkAgents:
             0,
             "root",
         )
-        assert calls[1][1]["configKey"] == "root"
-        assert {data["configKey"] for _, data in calls[2:]} == {"graph-flag"}
+        # The per-node events (duration, generation:success, tokens) are under the node's config key
+        assert calls[2][1]["configKey"] == "root"
+        # The graph-level aggregated events have the graph flag key
+        graph_agg = [
+            (n, d) for n, d in calls
+            if n in ("$ld:ai:graph:duration:total", "$ld:ai:graph:total_tokens",
+                     "$ld:ai:graph:invocation_success")
+        ]
+        assert {data["configKey"] for _, data in graph_agg} == {"graph-flag"}
 
     async def test_runner_error_tracks_invocation_failure_and_ends_the_span(
         self, monkeypatch: pytest.MonkeyPatch
@@ -401,7 +413,9 @@ class TestToAdkAgents:
         events = [call.args[0] for call in tracker.track.call_args_list]
         assert events == [
             "$ld:ai:graph:node",
+            "$ld:ai:duration:total",
             "$ld:ai:generation:error",
+            "$ld:ai:graph:duration:total",
             "$ld:ai:graph:invocation_failure",
         ]
         assert tracker.track.call_args_list[-1].args[2]["configKey"] == "graph-flag"
@@ -524,7 +538,9 @@ class TestToAdkAgents:
         events = [call.args[0] for call in tracker.track.call_args_list]
         assert events == [
             "$ld:ai:graph:node",
+            "$ld:ai:duration:total",
             "$ld:ai:generation:error",
+            "$ld:ai:graph:duration:total",
             "$ld:ai:graph:invocation_failure",
         ]
         attrs = {

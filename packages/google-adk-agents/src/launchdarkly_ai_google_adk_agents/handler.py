@@ -14,6 +14,7 @@ import base64
 import copy
 import inspect
 import keyword
+import logging
 import os
 from collections.abc import Callable, Mapping
 from types import SimpleNamespace
@@ -28,6 +29,7 @@ from launchdarkly_ai_server import (
     SpanMessagePart,
     _config,
     _create_handler,
+    _report_spent_usage,
     end_span_once,
     parse_template,
     report_usage,
@@ -46,7 +48,7 @@ from ._version import PACKAGE_NAME, __version__
 #: ``GenerateContentConfig`` generation settings this handler takes from ``model.parameters``.
 #: ``max_tokens`` / ``max_completion_tokens`` rename to ``max_output_tokens``; ``stop`` renames
 #: to ``stop_sequences``. Credentials, endpoints, ``http_options``, ``safety_settings``,
-#: ``labels``, tools, and structured-output fields are never forwarded (§1.12).
+#: ``labels``, tools, and structured-output fields are never forwarded.
 _GENERATE_CONTENT_FORWARDED_KEYS = frozenset(
     {
         "temperature",
@@ -99,10 +101,14 @@ try:
 except ImportError:  # pragma: no cover
     genai_types = None
 
+logger = logging.getLogger(__name__)
+
 _GOOGLE_PROVIDERS = frozenset(
     {"google", "gemini", "vertex", "google-genai", "gcp.gemini"}
 )
 _APP_NAME = "launchdarkly"
+
+_warned_native_keys: set[str] = set()
 
 
 class LaunchDarklyTelemetryPlugin(BasePlugin):  # type: ignore[misc]
@@ -207,7 +213,7 @@ class LaunchDarklyTelemetryPlugin(BasePlugin):  # type: ignore[misc]
         span = self._tool_spans.pop(call_id, None) or spanlib.start_tool_span(
             name, call_id, self.parent
         )
-        spanlib.fail_span(span, error)
+        spanlib.fail_span(span, error, error_type="tool_error")
         return {"error": str(error)}
 
     def abandon_open_spans(self) -> None:
@@ -216,10 +222,12 @@ class LaunchDarklyTelemetryPlugin(BasePlugin):  # type: ignore[misc]
         self._model_span = None
 
     def close_open_spans(self, err: BaseException) -> None:
-        for span in self._open_spans():
-            spanlib.fail_span(span, err, self._ended)
+        for span in self._tool_spans.values():
+            spanlib.fail_span(span, err, self._ended, error_type="tool_error")
         self._tool_spans.clear()
-        self._model_span = None
+        if self._model_span is not None:
+            spanlib.fail_span(self._model_span, err, self._ended)
+            self._model_span = None
 
     def _open_spans(self) -> list[Any]:
         spans = list(self._tool_spans.values())
@@ -298,6 +306,7 @@ def _create_google_adk_agents_handler(
             cfg, spanlib.parent_context_of(root), capture, ended
         )
         settled = False
+        usage: dict[str, int] = _zero_usage()
         try:
             if capture:
                 set_input_content_attributes(
@@ -306,7 +315,7 @@ def _create_google_adk_agents_handler(
                     system_instructions=instruction or None,
                     messages=[text_message("user", user_input or "")],
                 )
-            output, usage = await _execute(
+            output = await _execute(
                 cfg,
                 user_input,
                 tool_handlers,
@@ -320,6 +329,7 @@ def _create_google_adk_agents_handler(
                 location=location,
                 model=model,
                 output_schema=cfg.get("outputFormat"),
+                usage=usage,
             )
             if capture:
                 set_output_content_attributes(
@@ -337,18 +347,41 @@ def _create_google_adk_agents_handler(
         except asyncio.CancelledError as err:
             settled = True
             plugin.close_open_spans(err)
+            if usage["total"] > 0:
+                spanlib.finish_root_span(
+                    root,
+                    cfg,
+                    spanlib.span_usage_from_counts(usage["input"], usage["output"]),
+                )
             spanlib.fail_span(root, err, ended)
             raise
         except Exception as err:
             settled = True
             plugin.close_open_spans(err)
+            if usage["total"] > 0:
+                spanlib.finish_root_span(
+                    root,
+                    cfg,
+                    spanlib.span_usage_from_counts(usage["input"], usage["output"]),
+                )
             spanlib.fail_span(root, err, ended)
             raise
         finally:
             plugin.abandon_open_spans()
             if not settled and id(root) not in ended:
-                # A BaseException such as KeyboardInterrupt or SystemExit: a cancelled run (§3.10a).
+                if usage["total"] > 0:
+                    spanlib.finish_root_span(
+                        root,
+                        cfg,
+                        spanlib.span_usage_from_counts(usage["input"], usage["output"]),
+                    )
                 end_span_once(root, ended, cancelled=True)
+            _report_spent_usage(
+                variables,
+                spanlib.span_usage_from_counts(usage["input"], usage["output"])
+                if usage["total"] > 0
+                else None,
+            )
 
     async def _stream(
         cfg: AiConfigRep,
@@ -366,6 +399,7 @@ def _create_google_adk_agents_handler(
             cfg, spanlib.parent_context_of(root), capture, ended
         )
         settled = False
+        usage: dict[str, int] = _zero_usage()
         try:
             if capture:
                 set_input_content_attributes(
@@ -389,10 +423,8 @@ def _create_google_adk_agents_handler(
                 model=model,
                 output_schema=None,
             )
-            # §1.8 / §2.x.2: done.output concatenates every streaming turn; blocking keeps last only.
             output = ""
             turn_had_partials = False
-            usage = _zero_usage()
             async for event in runner.run_async(
                 user_id=user_id,
                 session_id=session.id,
@@ -407,16 +439,15 @@ def _create_google_adk_agents_handler(
                         turn_had_partials = True
                     continue
                 usage = _add_usage(usage, event)
-                # Final-only turns (e.g. post-tool) never streamed partials — emit and append once.
                 if _is_final(event) and text and not turn_had_partials:
                     yield {"type": "chunk", "text": text}
                     output += text
                 turn_had_partials = False
+                _check_error_event(event)
             if capture:
                 set_output_content_attributes(
                     root, True, [text_message("assistant", output)]
                 )
-            # The root ends before `done`: a consumer may stop iterating at `done`.
             spanlib.finish_root_span(
                 root,
                 cfg,
@@ -429,20 +460,41 @@ def _create_google_adk_agents_handler(
         except asyncio.CancelledError as err:
             settled = True
             plugin.close_open_spans(err)
+            if usage["total"] > 0:
+                spanlib.finish_root_span(
+                    root,
+                    cfg,
+                    spanlib.span_usage_from_counts(usage["input"], usage["output"]),
+                )
             spanlib.fail_span(root, err, ended)
             raise
         except Exception as err:
             settled = True
             plugin.close_open_spans(err)
+            if usage["total"] > 0:
+                spanlib.finish_root_span(
+                    root,
+                    cfg,
+                    spanlib.span_usage_from_counts(usage["input"], usage["output"]),
+                )
             spanlib.fail_span(root, err, ended)
             raise
         finally:
             plugin.abandon_open_spans()
             if not settled and id(root) not in ended:
-                # A consumer that stopped reading before `done` abandoned the stream, which
-                # is a cancellation: ERROR, error.type cancelled, run.cancelled and
-                # stream.abandoned (§1.8, §3.10a).
+                if usage["total"] > 0:
+                    spanlib.finish_root_span(
+                        root,
+                        cfg,
+                        spanlib.span_usage_from_counts(usage["input"], usage["output"]),
+                    )
                 spanlib.abandon_open_spans([root], ended)
+            _report_spent_usage(
+                variables,
+                spanlib.span_usage_from_counts(usage["input"], usage["output"])
+                if usage["total"] > 0
+                else None,
+            )
 
     return _create_handler(
         ("*", "agent"), _run, _stream, capture_content=capture_content
@@ -493,7 +545,9 @@ async def _execute(
     model: Any,
     output_schema: Any,
     instruction: str,
-) -> tuple[str, dict[str, int]]:
+    usage: dict[str, int],
+) -> str:
+    """Runs the agent and accumulates usage into the caller's *usage* dict."""
     runner, session, user_id = await _open_run(
         cfg,
         user_input,
@@ -510,7 +564,6 @@ async def _execute(
         output_schema=output_schema,
     )
     output = ""
-    usage = _zero_usage()
     async for event in runner.run_async(
         user_id=user_id,
         session_id=session.id,
@@ -518,10 +571,14 @@ async def _execute(
     ):
         if getattr(event, "partial", False):
             continue
-        usage = _add_usage(usage, event)
+        added = _add_usage(usage, event)
+        usage["input"] = added["input"]
+        usage["output"] = added["output"]
+        usage["total"] = added["total"]
         if _is_final(event):
             output = event_text(event)
-    return output, usage
+        _check_error_event(event)
+    return output
 
 
 async def _open_run(
@@ -594,7 +651,7 @@ def _generate_content_config(cfg: AiConfigRep) -> dict[str, Any] | None:
     """
     params = dict(model_parameters(cfg))
     if "max_output_tokens" not in params:
-        # An explicit max_output_tokens wins, then max_completion_tokens, then max_tokens (§1.12).
+        # An explicit max_output_tokens wins, then max_completion_tokens, then max_tokens.
         if "max_completion_tokens" in params:
             params["max_output_tokens"] = params.pop("max_completion_tokens")
         elif "max_tokens" in params:
@@ -683,7 +740,7 @@ def normalize_output_schema(schema: Any) -> Any:
     copied = copy.deepcopy(schema)
     properties = copied.get("properties")
     if isinstance(properties, dict):
-        # Every property is required; an authored partial list does not survive (§1.9).
+        # Every property is required; an authored partial list does not survive.
         copied["required"] = list(properties)
         copied.setdefault("additionalProperties", False)
     return copied
@@ -723,6 +780,12 @@ def _tools(
             builtin = builtin_tool(native.tool_name)
             if builtin is not None:
                 built.append(builtin)
+            elif native.tool_name not in _warned_native_keys:
+                _warned_native_keys.add(native.tool_name)
+                logger.warning(
+                    "Unknown NativeTool key %r — no ADK built-in found; skipping",
+                    native.tool_name,
+                )
             continue
         built.append(
             make_function_tool(
@@ -737,22 +800,22 @@ def _tools(
 
 
 def adapt_handler(func: Any, name: str, parameters: Any = None) -> Any:
-    """ADK calls tools with keywords. Mapping-style handlers still get one dict.
+    """ADK calls tools with keywords. Handlers always receive one dict argument.
 
     ADK drops every argument not named in the callable's signature, so the adapter carries a
-    signature built from the tool's JSON schema when there is one.
+    signature built from the tool's JSON schema when there is one. The handler is always
+    called with a single dict of keyword arguments, matching the convention used by every
+    sibling handler package.
     """
-    params = [
-        param
-        for param in inspect.signature(func).parameters.values()
-        if param.name not in {"self", "tool_context", "cls"}
-    ]
-    single_mapping = len(params) == 1 and params[0].name in {"args", "input"}
 
     def _call(*args: Any, **kwargs: Any) -> Any:
-        if single_mapping and kwargs and not args:
+        if kwargs and not args:
             return func(kwargs)
-        return func(*args, **kwargs)
+        if args and not kwargs:
+            return func(args[0] if len(args) == 1 else args)
+        if not args and not kwargs:
+            return func()
+        return func(kwargs)
 
     if inspect.iscoroutinefunction(func):
         adapted: Any = _async_adapter(_call)
@@ -884,7 +947,7 @@ def _session_event(content: Any) -> Any:
 
 
 def _request_messages(llm_request: Any, user_text: str) -> list[Any]:
-    """The composed conversation for the model span input (§1.5).
+    """The composed conversation for the model span input.
 
     ``llm_request.contents`` holds the session turns and the current user turn, including
     tool-continuation turns (function-call / function-response) even when those turns have
@@ -984,6 +1047,30 @@ def _is_final(event: Any) -> bool:
     return True
 
 
+class AdkErrorEvent(RuntimeError):
+    """An ADK event carried an ``error_code`` or ``error_message``, signalling the
+    model blocked the request or returned an empty response without raising."""
+
+    pass
+
+
+def _check_error_event(event: Any) -> None:
+    """Raise when ADK yields a final event with ``error_code`` / ``error_message``.
+
+    Some failure modes (safety block, empty response, content filter) surface as a final
+    event with error fields set, rather than as a raised exception. The run must still fail.
+    """
+    if getattr(event, "partial", False):
+        return
+    error_code = getattr(event, "error_code", None)
+    error_message = getattr(event, "error_message", None)
+    if error_code or error_message:
+        detail = str(error_message or error_code or "unknown error")
+        raise AdkErrorEvent(
+            f"ADK event error ({error_code or 'unknown'}): {detail}"
+        )
+
+
 def _zero_usage() -> dict[str, int]:
     return {"input": 0, "output": 0, "total": 0}
 
@@ -1013,7 +1100,7 @@ def _parts(content: Any) -> list[Any]:
         elif block.get("type") == "image":
             source = block.get("source") or {}
             if source.get("type") != "base64" or not source.get("data"):
-                # A URL image is not silently fetched; only inline bytes are mapped (§1.11).
+                # A URL image is not silently fetched; only inline bytes are mapped.
                 continue
             raw = base64.b64decode(str(source["data"]))
             parts.append(_image_part(str(source.get("media_type") or "image/png"), raw))

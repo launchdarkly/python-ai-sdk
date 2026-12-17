@@ -1,4 +1,4 @@
-"""Tests for TESTING.md §3.27 — google-adk-agents."""
+"""SDK usage event tests for google-adk-agents."""
 
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch

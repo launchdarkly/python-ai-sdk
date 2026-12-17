@@ -31,6 +31,7 @@ from . import spans as spanlib
 from ._version import PACKAGE_NAME, __version__
 from .handler import (
     LaunchDarklyTelemetryPlugin,
+    _check_error_event,
     _config_turns,
     _generate_content_config,
     _history_contents,
@@ -118,6 +119,7 @@ class _AdkGraphRunner:
         # fails or is cancelled can end that entry.
         open_node: Any = None
         open_run_id = ""
+        open_node_start = 0.0
         open_plugin: LaunchDarklyTelemetryPlugin | None = None
         spent = {"input": 0, "output": 0, "total": 0}
         try:
@@ -175,6 +177,8 @@ class _AdkGraphRunner:
                 # graph-level events keep the graph's.
                 node_run_id = str(uuid.uuid4())
                 open_node, open_run_id = current, node_run_id
+                node_start = time.monotonic()
+                open_node_start = node_start
                 spent = {"input": 0, "output": 0, "total": 0}
                 node_config = current.config or {}
                 plugin = LaunchDarklyTelemetryPlugin(
@@ -202,12 +206,17 @@ class _AdkGraphRunner:
                 for key in usage:
                     usage[key] += spent[key]
                 if ld_context is not None:
-                    get_client().track(
+                    td = make_track_data(current, graph_def.key, node_run_id)
+                    client = get_client()
+                    dur = int((time.monotonic() - node_start) * 1000)
+                    client.track("$ld:ai:duration:total", ld_context, td, dur)
+                    client.track(
                         "$ld:ai:generation:success",
                         ld_context,
-                        make_track_data(current, graph_def.key, node_run_id),
+                        td,
                         1,
                     )
+                    _track_node_tokens(client, ld_context, td, spent)
                 target = handoff["target"]
                 if target and ld_context is not None:
                     get_client().track(
@@ -252,12 +261,21 @@ class _AdkGraphRunner:
             if ld_context is not None:
                 if open_node is not None:
                     _fail_open_entry(
-                        ld_context, open_node, graph_def.key, open_run_id, spent
+                        ld_context, open_node, graph_def.key, open_run_id, spent,
+                        open_node_start,
                     )
-                get_client().track(
+                graph_td = make_graph_track_data(graph_def.key, run_id)
+                client = get_client()
+                client.track(
+                    "$ld:ai:graph:duration:total",
+                    ld_context,
+                    graph_td,
+                    int((time.monotonic() - start) * 1000),
+                )
+                client.track(
                     "$ld:ai:graph:invocation_failure",
                     ld_context,
-                    make_graph_track_data(graph_def.key, run_id),
+                    graph_td,
                     1,
                 )
             raise
@@ -309,25 +327,35 @@ def _track_success(
     client.track("$ld:ai:graph:invocation_success", ld_context, data, 1)
 
 
+def _track_node_tokens(
+    client: Any, ld_context: Any, td: dict[str, Any], usage: dict[str, int]
+) -> None:
+    total = usage.get("input", 0) + usage.get("output", 0)
+    if total > 0:
+        client.track("$ld:ai:tokens:total", ld_context, td, total)
+    if usage.get("input", 0) > 0:
+        client.track("$ld:ai:tokens:input", ld_context, td, usage["input"])
+    if usage.get("output", 0) > 0:
+        client.track("$ld:ai:tokens:output", ld_context, td, usage["output"])
+
+
 def _fail_open_entry(
     ld_context: Any,
     node: Any,
     graph_key: str,
     node_run_id: str,
     spent: dict[str, int],
+    node_start: float,
 ) -> None:
     """Ends the node entry that was running when the run failed or was cancelled:
-    ``$ld:ai:generation:error`` once under the entry's run id, then the tokens it spent, when any."""
+    duration, ``$ld:ai:generation:error`` once under the entry's run id, then the tokens
+    it spent, when any."""
     client = get_client()
     data = make_track_data(node, graph_key, node_run_id)
+    dur = int((time.monotonic() - node_start) * 1000)
+    client.track("$ld:ai:duration:total", ld_context, data, dur)
     client.track("$ld:ai:generation:error", ld_context, data, 1)
-    for key, value in (
-        ("$ld:ai:tokens:total", spent["input"] + spent["output"]),
-        ("$ld:ai:tokens:input", spent["input"]),
-        ("$ld:ai:tokens:output", spent["output"]),
-    ):
-        if value > 0:
-            client.track(key, ld_context, data, value)
+    _track_node_tokens(client, ld_context, data, spent)
 
 
 class _NodeNames:
@@ -375,7 +403,7 @@ def _build_agents(
 
 
 def _handoff_description(edge: Any, graph_def: Any, target_key: str) -> str:
-    """``Transfer control to <key>. <detail>``, the same prefix the core graph builds (§2.2)."""
+    """``Transfer control to <key>. <detail>``, the same prefix the core graph builds."""
     handoff = getattr(edge, "handoff", None)
     detail = None
     if isinstance(handoff, dict):
@@ -529,6 +557,7 @@ async def _run_agent(
         checker = getattr(event, "is_final_response", None)
         if not callable(checker) or checker():
             output = event_text(event)
+        _check_error_event(event)
         prompt, candidates, total = usage_counts(getattr(event, "usage_metadata", None))
         spent["input"] += prompt
         spent["output"] += candidates

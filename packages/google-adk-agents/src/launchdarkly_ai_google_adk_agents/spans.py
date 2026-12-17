@@ -161,12 +161,17 @@ def mark_ok(span: Any) -> None:
     span.set_status(SpanStatusCode.OK)
 
 
-def fail_span(span: Any, error: BaseException, tracker: set[int] | None = None) -> None:
+def fail_span(
+    span: Any,
+    error: BaseException,
+    tracker: set[int] | None = None,
+    *,
+    error_type: str | None = None,
+) -> None:
     if span is None:
         return
     span.record_exception(error)
-    # ``error.type`` and, for a cancellation, ``launchdarkly.run.cancelled`` (§1.5, §3.10a).
-    _set_error_attributes(span, error)
+    _set_error_attributes(span, error, error_type=error_type)
     if SpanStatusCode is not None:
         span.set_status(SpanStatusCode.ERROR, str(error))
     if tracker is not None:
