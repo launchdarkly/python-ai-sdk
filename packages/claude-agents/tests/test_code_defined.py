@@ -906,16 +906,47 @@ class TestFinalResponseAfterStop:
         assert _names(client).count("$ld:ai:generation:success") == 1
 
     async def test_the_next_prompt_cuts_the_wait(self, tmp_path: Path) -> None:
-        """The session's next prompt ends a run still waiting after its ``Stop`` at
-        once, with only its own turns: the new run's are never counted on it."""
+        """The session's next prompt ends a run whose final response is already
+        written at once, and a run still waiting never takes the new run's turns."""
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
+        self._write_final(session)
+        await session.prompt("next", prompt_id="p2")
+        assert _names(client).count("$ld:ai:generation:success") == 1
+        first = {n: v for n, _, v in _events(client) if n.startswith("$ld:ai:tokens")}
+        assert first["$ld:ai:tokens:input"] == 18
+
+        client = _client(_variation())
+        other = Session(await _resolve(), tmp_path, "s2")
+        await self._run_to_stop(other)
+        await other.prompt("next", prompt_id="p2")
+        other.write(
+            _assistant(
+                "m3", _text("second"), usage={"input_tokens": 7, "output_tokens": 1}
+            )
+        )
+        await other.stop("second")
+        await _settle()
+        inputs = [v for n, _, v in _events(client) if n == "$ld:ai:tokens:input"]
+        assert sorted(inputs) == [7, 10]
+        assert _names(client).count("$ld:ai:generation:success") == 2
+
+    async def test_a_final_response_written_after_the_next_prompt_is_still_found(
+        self, tmp_path: Path
+    ) -> None:
+        """Claude Code may write a run's final response after the session's next
+        prompt: the waiting run still finds it past the cut by its text, and the
+        next run never counts it."""
         client = _client(_variation())
         session = Session(await _resolve(), tmp_path)
         await self._run_to_stop(session)
         await session.prompt("next", prompt_id="p2")
-        names = _names(client)
-        assert names.count("$ld:ai:generation:success") == 1
-        first = {n: v for n, _, v in _events(client) if n.startswith("$ld:ai:tokens")}
-        assert first["$ld:ai:tokens:input"] == 10
+        assert "$ld:ai:generation:success" not in _names(client)
+        self._write_final(session)
+        await asyncio.sleep(0.2)
+        inputs = [v for n, _, v in _events(client) if n == "$ld:ai:tokens:input"]
+        assert inputs == [18]
         session.write(
             _assistant(
                 "m3", _text("second"), usage={"input_tokens": 7, "output_tokens": 1}
@@ -924,8 +955,7 @@ class TestFinalResponseAfterStop:
         await session.stop("second")
         await _settle()
         inputs = [v for n, _, v in _events(client) if n == "$ld:ai:tokens:input"]
-        assert inputs == [10, 7]
-        assert _names(client).count("$ld:ai:generation:success") == 2
+        assert inputs == [18, 7]
 
     async def test_a_fallback_whose_read_outlasts_its_wait_ends_as_a_success(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1951,3 +1981,29 @@ class TestConcurrentSettlement:
         state.run.succeed("ok")
         tokens = {n: v for n, _, v in _events(client) if n.startswith("$ld:ai:tokens")}
         assert tokens["$ld:ai:tokens:output"] == 5
+
+
+class TestPermissionRules:
+    async def test_a_rule_stays_with_its_selected_tool(self, tmp_path: Path) -> None:
+        _client(_selecting("Bash"))
+        options = await _resolve(
+            _code_options(allowed_tools=["Bash(git status:*)", "Read"])
+        )
+        assert options.allowed_tools == ["Bash(git status:*)"]
+        assert "Bash" in options.tools
+        assert "Read" in options.disallowed_tools
+        assert not any("(" in name for name in options.disallowed_tools)
+        assert not await _deny_of(options, "Bash", tmp_path)
+
+    async def test_an_unselected_tool_is_disallowed_by_its_name(
+        self, tmp_path: Path
+    ) -> None:
+        _client(_selecting("Read"))
+        options = await _resolve(
+            _code_options(allowed_tools=["Bash(git status:*)", "Read"])
+        )
+        assert options.allowed_tools == ["Read"]
+        assert "Bash" in options.disallowed_tools
+        assert "Bash(git status:*)" not in options.disallowed_tools
+        assert "Bash" not in options.tools
+        assert await _deny_of(options, "Bash", tmp_path)

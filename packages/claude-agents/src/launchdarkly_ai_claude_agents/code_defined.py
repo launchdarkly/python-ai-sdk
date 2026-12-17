@@ -306,6 +306,14 @@ _DENIED: dict[str, Any] = {
 }
 
 
+def _rule_tool(name: str) -> str:
+    """The tool a permission rule names: ``Bash`` for ``Bash(git status:*)``, and the
+    name itself when it is no rule."""
+    name = str(name)
+    head, sep, _ = name.partition("(")
+    return head if sep and head and name.endswith(")") else name
+
+
 def _qualified(name: str) -> tuple[str, str] | None:
     """``(server, tool)`` of an ``mcp__<server>__<tool>`` name, or ``None``."""
     if not name.startswith("mcp__"):
@@ -429,7 +437,7 @@ class _ToolSelection:
         self.seen: dict[str, set[str]] = {}
         self.skills = _offers_skill(options)
         own = {
-            str(n)
+            _rule_tool(n)
             for n in [
                 *(options.allowed_tools or []),
                 *(options.tools if isinstance(options.tools, list) else []),
@@ -455,7 +463,10 @@ class _ToolSelection:
                 self._log_ambiguous(key, mcp_tools[key])
 
     def selected(self, name: str) -> bool:
-        if self.skills and (name == "Skill" or name.startswith("Skill(")):
+        """Whether the selection keeps *name*, a tool name or a permission rule such
+        as ``Bash(git status:*)``, which is matched by the tool it names."""
+        name = _rule_tool(name)
+        if self.skills and name == "Skill":
             return True
         if name in self.keys:
             return True
@@ -522,8 +533,13 @@ class _ToolSelection:
 
     def _known(self) -> set[str]:
         return {
-            *(self.options.allowed_tools or []),
-            *(self.options.tools if isinstance(self.options.tools, list) else []),
+            *(_rule_tool(n) for n in self.options.allowed_tools or []),
+            *(
+                _rule_tool(n)
+                for n in (
+                    self.options.tools if isinstance(self.options.tools, list) else []
+                )
+            ),
             *(q for names in self.mcp_tools.values() for q in names),
         }
 
@@ -540,10 +556,15 @@ class _ToolSelection:
         # tools (an in-process SDK MCP tool stays offered, and the PreToolUse hook
         # denies it). A code ``tools`` list (the built-ins offered) is filtered too.
         mcp_names = [q for names in self.mcp_tools.values() for q in sorted(names)]
+        # A permission rule (``Bash(git status:*)``) is kept with its tool, and an
+        # unselected tool is disallowed by its name, never by the rule.
+        kept = {_rule_tool(name) for name in changes["allowed_tools"]}
         unselected = [
             name
-            for name in dict.fromkeys([*allowed, *code_tools, *mcp_names])
-            if not self.selected(name) and name not in changes["allowed_tools"]
+            for name in dict.fromkeys(
+                _rule_tool(n) for n in [*allowed, *code_tools, *mcp_names]
+            )
+            if not self.selected(name) and name not in kept
         ]
         disallowed = list(options.disallowed_tools or [])
         changes["disallowed_tools"] = disallowed + [
@@ -569,7 +590,7 @@ class _ToolSelection:
             changes["tools"] = list(
                 dict.fromkeys(
                     [
-                        *(n for n in listed if not n.startswith("Skill(")),
+                        *(_rule_tool(n) for n in listed if not n.startswith("Skill(")),
                         *chosen,
                         *(["Skill"] if self.skills else []),
                     ]
@@ -779,16 +800,19 @@ class _ResolvedClaudeHooks:
         return {}
 
     def _cut_stopping(self, session_id: str, path: Any, offset: int) -> None:
-        """The session's next prompt: a run still waiting after its ``Stop`` ends
-        now, as a success, with the entries before *offset*. Its final response is
-        written before this prompt, and what follows is the new run's."""
-        state = self._stopping.pop(session_id, None)
+        """The session's next prompt: a run still waiting after its ``Stop`` keeps
+        only the entries before *offset*, which are the new run's from there on,
+        plus its own final response if Claude Code writes that after the cut (found
+        by its text). It ends now when that response is already there, and
+        otherwise when its wait finds it or runs out."""
+        state = self._stopping.get(session_id)
         if state is None or state.finished:
             return
         state.end_offset = offset
-        self._succeed(
-            state, _read_entries(path, state.offset, offset), state.last_message
-        )
+        consumed = self._consumed.setdefault(session_id, set())
+        entries = _run_entries(path, state, state.last_message, consumed)
+        if _has_final_turn(entries, state.last_message, consumed):
+            self._succeed(state, entries, state.last_message)
 
     def _read_completed(self, state: _RunState, path: Any) -> None:
         """Reads the run's completed turns from the transcript once, for a fallback
@@ -946,7 +970,7 @@ class _ResolvedClaudeHooks:
             state.latest = entries
             self._stopping[state.session_id] = state
             run.before_end = lambda: self._succeed(
-                state, _read_entries(path, state.offset, state.end_offset), last
+                state, _run_entries(path, state, last, consumed), last
             )
             run.before_end_timeout = lambda: self._succeed(state, state.latest, last)
             run.ending()
@@ -1134,13 +1158,11 @@ async def _settled_entries(
     a fallback that cannot wait."""
     deadline = time.monotonic() + _TRANSCRIPT_SETTLE_S
     while True:
-        entries = _read_entries(path, state.offset, state.end_offset)
+        entries = _run_entries(path, state, last_message, consumed)
         if state.finished:
             return entries
         state.latest = entries
-        if state.end_offset is not None or _has_final_turn(
-            entries, last_message, consumed
-        ):
+        if _has_final_turn(entries, last_message, consumed):
             return entries
         if time.monotonic() >= deadline:
             logger.debug(
@@ -1150,6 +1172,44 @@ async def _settled_entries(
             )
             return entries
         await asyncio.sleep(_TRANSCRIPT_POLL_S)
+
+
+def _run_entries(
+    path: Any, state: _RunState, last_message: str | None, consumed: set[str]
+) -> list[dict[str, Any]]:
+    """A run's transcript entries: up to the session's next prompt once it came
+    (``end_offset``), plus the run's own final response when Claude Code wrote it
+    after that prompt. That response is found by matching ``Stop``'s final message,
+    and is counted on this run only, once per session."""
+    entries = _read_entries(path, state.offset, state.end_offset)
+    if state.end_offset is None or _has_final_turn(entries, last_message, consumed):
+        return entries
+    return entries + _final_past_cut(path, state.end_offset, last_message, consumed)
+
+
+def _final_past_cut(
+    path: Any, end_offset: int, last_message: str | None, consumed: set[str]
+) -> list[dict[str, Any]]:
+    """The entries of the first response after *end_offset* that calls no tool and
+    whose text is *last_message*, ignoring whitespace, or ``[]``."""
+    if last_message is None:
+        return []
+    wanted = "".join(last_message.split())
+    by_id: dict[Any, list[dict[str, Any]]] = {}
+    for entry in _assistants(_read_entries(path, end_offset), consumed):
+        by_id.setdefault(entry["message"].get("id"), []).append(entry)
+    for message_id, group in by_id.items():
+        if message_id is None:
+            continue
+        calls_tool = any(
+            isinstance(block, Mapping) and block.get("type") == "tool_use"
+            for entry in group
+            for block in entry["message"].get("content") or []
+        )
+        text = "".join(_entry_text(entry) for entry in group)
+        if not calls_tool and "".join(text.split()) == wanted:
+            return group
+    return []
 
 
 def _read_entries(
