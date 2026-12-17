@@ -93,18 +93,15 @@ Tier 0 — Core Client           (launchdarkly-ai-server)
 
 ### Versioning
 
-Each package has its own version, and release-please releases a package only when it changes, so the packages are not all at the same version. They all share major version 1: each package depends on `launchdarkly-ai-server` within that major (`>=1.0.0,<2` or `>=1.1.0,<2`), and a breaking change is a new major for the package it changes. Names exported from `launchdarkly_ai_server.experimental` are the exception: they may change in a minor release.
+Each package has its own version, and release-please releases a package only when it changes, so the packages are not all at the same version. They all share major version 1: each package depends on `launchdarkly-ai-server` within that major (`>=1.3.0,<2`), and a breaking change is a new major for the package it changes. No names are experimental at the moment. An experimental name would be allowed to change in a minor release, and the deprecated `launchdarkly_ai_server.experimental.shadow_requests` wrappers stay until the next major release.
 
 Every third-party floor sits on the release line CI tests: the same major as the tested version for a 1.x or later library, the same minor for a 0.x one, where a minor release may break. A floor that was below that line was raised to the tested version; a floor already on it stayed where it was.
 
 <!-- experimental-features:start (generated; do not edit by hand) -->
 ## Experimental features
 
-These features are experimental. Their names and behavior may change in a minor release, and every change is listed under **Experimental** in the changelog.
+No features are experimental at the moment. An experimental feature's names and behavior may change in a minor release, and every change is listed under **Experimental** in the changelog.
 
-| Feature | What it does | Import from | Changelog scope |
-| --- | --- | --- | --- |
-| [Shadow requests](packages/client/README.md#shadow-requests-experimental) | Run another AI Config variation in the background on the same input and report it as its own metrics, without changing the response. | `launchdarkly_ai_server.experimental.shadow_requests` | `shadow-requests` |
 <!-- experimental-features:end -->
 
 ## Quick Start
@@ -178,6 +175,8 @@ asyncio.run(main())
 | `vercel_messages` | `launchdarkly-ai-vercel-messages` | `ai` | Vercel AI SDK stream runtime |
 | `vercel_agents` | `launchdarkly-ai-vercel-agents` | `ai` | Native Vercel `ai.Agent` |
 
+A convenience function runs shadow requests like `config()` does, but it brings only its own provider's handler, so a shadow on another provider runs only if you pass a `registry` with a handler for it, and is skipped otherwise.
+
 ---
 
 #### 3b. `config()`
@@ -194,8 +193,6 @@ Use `create_handler(provides_for, fn)` to build a custom handler. It attaches ro
 | `registry` | `Registry` | No | Registry to source handlers and tools from |
 
 Returns a `ConfigInstance` with `.invoke(user_input, context, variables?)` and `.stream(user_input, context, variables?)`.
-
-Only the tools attached to the variation are offered to the model, and only those with an implementation in `tool_handlers`. If the model names a tool it was not offered, the call raises `ValueError: No handler registered for tool "<name>"`. A tool implementation receives the model's arguments as one `dict`.
 
 ```python
 import asyncio
@@ -296,15 +293,15 @@ def_obj = await resolve_graph(
     context={"kind": "user", "key": "user-123"},
 )
 
-if def_obj["enabled"]:
+if def_obj.enabled:
     # Walk root → leaves
     async def visitor(node, ctx):
-        print(node["key"], node["config"])
+        print(node.key, node.config)
 
-    await def_obj["traverse"](visitor)
+    await def_obj.traverse(visitor)
 
     # Or leaves → root
-    await def_obj["reverse_traverse"](visitor)
+    await def_obj.reverse_traverse(visitor)
 ```
 
 `GraphDefinition` also exposes `get_node`, `get_child_nodes`, `get_parent_nodes`, `terminal_nodes`, `edges_from`, `run_node`, and `route` for fine-grained control.
@@ -361,6 +358,8 @@ result = await to_litellm_agents(
 
 Uses a pre-order traversal (root → leaves) to build a compiled `StateGraph`. Single-child edges become direct edges; multi-child edges use `Command`-returning handoff tools so the model picks exactly one target.
 
+Without a `model_factory`, each node gets the same model the LangChain handler builds for that node's config, chosen by its `provider.name`, so one graph can mix providers. The [package installation section](packages/langchain-agents/README.md#installation) lists which class each provider gets and the extra it needs.
+
 ```python
 from launchdarkly_ai_server import resolve_graph
 from launchdarkly_ai_langchain_agents import to_lang_graph
@@ -372,7 +371,7 @@ result = await to_lang_graph(
         "tool_handlers": registry.tools,
         "context": ctx,
         # optional: supply your own model per node
-        "model_factory": lambda node: ChatOpenAI(model=node["config"]["model"]["name"]),
+        "model_factory": lambda node: ChatOpenAI(model=node.config["model"]["name"]),
     },
 ).invoke("I was double charged")
 ```
@@ -542,6 +541,12 @@ invoke_agent                     one per call. Carries the LaunchDarkly identity
 
 Tool spans are siblings of `chat`, not children of it. Both hang off the root.
 
+A tool call that ends in error, including one the run was still in when it failed, ends its span
+ERROR with the exception recorded and `error.type` set to `tool_error`, and writes no tool result.
+A call cut short by cancellation or by a consumer that stopped reading a stream ends ERROR with
+`error.type` set to `cancelled` and `launchdarkly.run.cancelled` (plus `launchdarkly.stream.abandoned`
+for an abandoned stream), never `tool_error`.
+
 The root is the only span carrying `launchdarkly.config.key`, `launchdarkly.variation.key`,
 `launchdarkly.run.id` and the `feature_flag` event. That is what a config-scoped query in AI Config
 Monitoring finds, which is also why the root carries a run total: summing the children requires
@@ -581,10 +586,26 @@ at.
 
 ### Streaming
 
-The streaming path emits the same spans as the blocking path. A consumer that stops reading early is
-a normal thing, not a failure: the run's spans still close and export, marked with
-`launchdarkly.stream.abandoned` and left at an unset status rather than an error, which matches what
-LaunchDarkly's own metrics record for an abandoned stream.
+The streaming path emits the same spans as the blocking path.
+
+### Failed and cancelled calls
+
+A call that raises, and a call your application cancels, is reported as a failure. That includes an
+`asyncio.CancelledError` during `invoke()` (a timeout or `task.cancel()`) and a `stream()` the
+caller stops iterating, closes, or cancels. `config()` sends `$ld:ai:generation:error` and
+`$ld:ai:duration:total` once, and the exception, including a `CancelledError`, still reaches the
+caller. The run's root span ends with an ERROR status and an `error.type`: the exception's class
+name (with `http.response.status_code` when the error carries one), or `cancelled` with
+`launchdarkly.run.cancelled` set to `true` for a cancellation. A stream the caller stopped reading
+also carries `launchdarkly.stream.abandoned`.
+
+The tokens a failed or cancelled call had already spent are still reported: a stream that reported
+usage and then errored, or an agent run whose first turn succeeded and whose second failed, sends
+its `$ld:ai:tokens:*` events once, alongside the error, and the root span carries that usage. A call
+that failed before any usage was reported sends no token events. Shadow requests follow the same
+rules under their `$ld:ai-shadow:` keys, and so does each node of a graph run, under the node's own
+run id. A graph run that fails or is cancelled sends `$ld:ai:graph:invocation_failure` once and its
+`launchdarkly.graph` span carries the same `error.type`.
 
 ### Graph runs
 
@@ -605,6 +626,7 @@ The OpenTelemetry SDK packages are **optional** — detected at runtime via `imp
 | `LD_SDK_KEY` | LaunchDarkly server-side SDK key |
 | `LD_SERVICE_NAME` | OTel `service.name` resource attribute (default: `python-sdk`) |
 | `LD_ENVIRONMENT` | `deployment.environment` resource attribute (e.g. `production`, `staging`) |
+| `LD_ENVIRONMENT_ID` | LaunchDarkly environment ID for AI Config Monitoring trace correlation. Sent as `environmentId` on AI events, as `feature_flag.set.id` on the root span's `feature_flag` event and as `launchdarkly.environment.id` on the root span itself, shadow roots included. The Python SDK cannot read the ID from the LaunchDarkly client, so this variable is the only source; all three are omitted when it is unset |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP endpoint override (default: LaunchDarkly Observability backend) |
 
 See `.env.example` for a complete template.

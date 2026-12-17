@@ -17,6 +17,8 @@ from launchdarkly_ai_server import (
     SpanUsage,
     _config,
     _create_handler,
+    _report_spent_usage,
+    _set_error_attributes,
     content_to_text,
     end_span_once,
     image_block_to_url,
@@ -31,11 +33,16 @@ from launchdarkly_ai_server import (
     set_usage_span_attributes,
     text_message,
     to_semconv_finish_reason,
+    tool_result_string,
     validate_max_retries,
 )
 from launchdarkly_ai_server.lifecycle import effective_capture_content
 from launchdarkly_ai_server.parameter_forwarding import select_forwarded_parameters
-from launchdarkly_ai_server.utils import litellm_model_name, model_parameters
+from launchdarkly_ai_server.utils import (
+    litellm_model_name,
+    model_parameters,
+    to_handler_usage,
+)
 
 from ._version import PACKAGE_NAME, __version__
 
@@ -164,7 +171,12 @@ def _retry_option(model: str) -> str:
 
 
 def _provider_name(config_value: AiConfigRep) -> str:
-    return str((config_value.get("provider") or {}).get("name") or "litellm").lower()
+    """The configured provider, lower-cased, with Bedrock and Gemini as their semconv values
+    ``aws.bedrock`` and ``gcp.gemini``."""
+    provider = str(
+        (config_value.get("provider") or {}).get("name") or "litellm"
+    ).lower()
+    return {"bedrock": "aws.bedrock", "gemini": "gcp.gemini"}.get(provider, provider)
 
 
 def _usage(value: Any) -> SpanUsage:
@@ -172,6 +184,10 @@ def _usage(value: Any) -> SpanUsage:
     return SpanUsage(
         input=int(_value(raw, "prompt_tokens", 0) or 0),
         output=int(_value(raw, "completion_tokens", 0) or 0),
+        cache_read=int(
+            _value(_value(raw, "prompt_tokens_details"), "cached_tokens", 0) or 0
+        ),
+        cache_creation=int(_value(raw, "cache_creation_input_tokens", 0) or 0),
     )
 
 
@@ -374,8 +390,11 @@ def _succeed_span(span: Any, ended: set[int]) -> None:
     end_span_once(span, ended)
 
 
-def _fail_span(span: Any, error: BaseException, ended: set[int]) -> None:
+def _fail_span(
+    span: Any, error: BaseException, ended: set[int], *, error_type: str | None = None
+) -> None:
     span.record_exception(error)
+    _set_error_attributes(span, error, error_type=error_type)
     span.set_status(StatusCode.ERROR, str(error))
     end_span_once(span, ended)
 
@@ -429,7 +448,7 @@ async def _execute_tools(
             result = await _invoke_tool(handler, arguments)
             if capture_content:
                 set_tool_call_content_attributes(span, True, result=result)
-            content = result if isinstance(result, str) else json.dumps(result)
+            content = tool_result_string(result)
             _succeed_span(span, ended)
             return {
                 "role": "tool",
@@ -437,10 +456,12 @@ async def _execute_tools(
                 "content": content,
             }
         except Exception as exc:
-            _fail_span(span, exc, ended)
+            _fail_span(span, exc, ended, error_type="tool_error")
             raise
         finally:
-            end_span_once(span, ended, abandoned=True)
+            # Only a BaseException (in practice CancelledError) reaches here with the span open:
+            # a generator cannot be abandoned while awaiting a tool.
+            end_span_once(span, ended, cancelled=True)
 
     return await asyncio.gather(*(execute(call) for call in calls))
 
@@ -561,6 +582,8 @@ def _create_litellm_messages_handler(
                     usage_reported = usage_reported or _usage_reported(response)
                     total.input += turn_usage.input
                     total.output += turn_usage.output
+                    total.cache_read += turn_usage.cache_read
+                    total.cache_creation += turn_usage.cache_creation
                     message = _response_message(response)
                     content = _value(message, "content")
                     calls = list(_value(message, "tool_calls", []) or [])
@@ -591,10 +614,7 @@ def _create_litellm_messages_handler(
                     _finish_span(root, total, ended, model=_model_name(config_value))
                     return {
                         "output": output,
-                        "usage": {
-                            "input_tokens": total.input,
-                            "output_tokens": total.output,
-                        },
+                        "usage": to_handler_usage(total),
                     }
                 messages.append(
                     {
@@ -620,8 +640,19 @@ def _create_litellm_messages_handler(
             _fail_span(root, exc, ended)
             raise
         finally:
+            # A no-op once the success or failure path ended the root. On a cancellation it
+            # ends every span ERROR with error.type cancelled, and the root still reports what
+            # the completed turns were billed for.
             if open_model is not None:
                 end_span_once(open_model, ended, cancelled=True)
+            if usage_reported:
+                if id(root) not in ended:
+                    root.set_attribute(
+                        "gen_ai.response.model", _model_name(config_value)
+                    )
+                    set_usage_span_attributes(root, total)
+                # config() tracks these tokens only when the run failed or was cancelled.
+                _report_spent_usage(values, total)
             end_span_once(root, ended, cancelled=True)
 
     def stream(
@@ -715,8 +746,12 @@ async def _stream(
                     usage_reported = usage_reported or _usage_reported(chunk)
                     turn_usage.input += chunk_usage.input
                     turn_usage.output += chunk_usage.output
+                    turn_usage.cache_read += chunk_usage.cache_read
+                    turn_usage.cache_creation += chunk_usage.cache_creation
                     total.input += chunk_usage.input
                     total.output += chunk_usage.output
+                    total.cache_read += chunk_usage.cache_read
+                    total.cache_creation += chunk_usage.cache_creation
                     choices = _value(chunk, "choices", []) or []
                     delta = _value(choices[0], "delta") if choices else None
                     text = _value(delta, "content")
@@ -764,10 +799,7 @@ async def _stream(
                 yield {
                     "type": "done",
                     "output": full_output,
-                    "usage": {
-                        "input_tokens": total.input,
-                        "output_tokens": total.output,
-                    },
+                    "usage": to_handler_usage(total),
                 }
                 return
             calls = [
@@ -810,7 +842,12 @@ async def _stream(
                 await provider_stream.aclose()
             except Exception:
                 pass
+        if usage_reported:
+            # config() tracks these tokens only when the run failed, was cancelled or was
+            # abandoned.
+            _report_spent_usage(variables, total)
         if not completed:
+            # Abandoned or cancelled: every open span ends ERROR with error.type cancelled.
             if open_model is not None:
                 end_span_once(open_model, ended, abandoned=True, cancelled=cancelled)
             if usage_reported:

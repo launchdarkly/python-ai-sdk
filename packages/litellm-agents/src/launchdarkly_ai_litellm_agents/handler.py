@@ -23,6 +23,8 @@ from launchdarkly_ai_server import (
     SpanUsage,
     _config,
     _create_handler,
+    _report_spent_usage,
+    _set_error_attributes,
     content_to_text,
     end_span_once,
     image_block_to_url,
@@ -39,7 +41,11 @@ from launchdarkly_ai_server import (
 )
 from launchdarkly_ai_server.lifecycle import effective_capture_content
 from launchdarkly_ai_server.parameter_forwarding import select_forwarded_parameters
-from launchdarkly_ai_server.utils import litellm_model_name, model_parameters
+from launchdarkly_ai_server.utils import (
+    litellm_model_name,
+    model_parameters,
+    to_handler_usage,
+)
 
 from ._version import PACKAGE_NAME, __version__
 
@@ -296,18 +302,25 @@ def _tools(config_value: AiConfigRep, handlers: Mapping[str, Any]) -> list[Any]:
 
 def _usage(result: Any) -> SpanUsage:
     wrapper = getattr(result, "context_wrapper", None)
-    raw = getattr(wrapper, "usage", None)
-    return SpanUsage(
-        input=int(getattr(raw, "input_tokens", 0) or 0),
-        output=int(getattr(raw, "output_tokens", 0) or 0),
-    )
+    return _direct_usage(getattr(wrapper, "usage", None))
 
 
 def _direct_usage(raw: Any) -> SpanUsage:
+    details = getattr(raw, "input_tokens_details", None)
     return SpanUsage(
         input=int(getattr(raw, "input_tokens", 0) or 0),
         output=int(getattr(raw, "output_tokens", 0) or 0),
+        cache_read=int(getattr(details, "cached_tokens", 0) or 0),
     )
+
+
+def _provider_name(config_value: AiConfigRep) -> str:
+    """The configured provider, lower-cased, with Bedrock and Gemini as their semconv values
+    ``aws.bedrock`` and ``gcp.gemini``."""
+    provider = str(
+        (config_value.get("provider") or {}).get("name") or "litellm"
+    ).lower()
+    return {"bedrock": "aws.bedrock", "gemini": "gcp.gemini"}.get(provider, provider)
 
 
 def _root_span(
@@ -317,9 +330,7 @@ def _root_span(
     capture_content: bool = False,
 ) -> Any:
     model_name = _model_config(config_value)[0]
-    provider = str(
-        (config_value.get("provider") or {}).get("name") or "litellm"
-    ).lower()
+    provider = _provider_name(config_value)
     span = trace.get_tracer("@launchdarkly/ai-litellm-agents").start_span(
         "invoke_agent"
     )
@@ -335,9 +346,7 @@ def _parent_context(span: Any) -> Any:
 
 def _model_span(config_value: AiConfigRep, parent: Any) -> Any:
     model_name = _model_config(config_value)[0]
-    provider = str(
-        (config_value.get("provider") or {}).get("name") or "litellm"
-    ).lower()
+    provider = _provider_name(config_value)
     span = trace.get_tracer("@launchdarkly/ai-litellm-agents").start_span(
         f"chat {model_name}", context=parent
     )
@@ -368,8 +377,11 @@ def _succeed(span: Any, ended: set[int]) -> None:
     end_span_once(span, ended)
 
 
-def _fail(span: Any, error: BaseException, ended: set[int]) -> None:
+def _fail(
+    span: Any, error: BaseException, ended: set[int], *, error_type: str | None = None
+) -> None:
     span.record_exception(error)
+    _set_error_attributes(span, error, error_type=error_type)
     span.set_status(StatusCode.ERROR, str(error))
     end_span_once(span, ended)
 
@@ -419,6 +431,7 @@ class _SpanningHooks(RunHooksBase[Any, Any]):
             usage = _direct_usage(getattr(response, "usage", None))
             self.total.input += usage.input
             self.total.output += usage.output
+            self.total.cache_read += usage.cache_read
             self.usage_reported = (
                 self.usage_reported or getattr(response, "usage", None) is not None
             )
@@ -475,12 +488,12 @@ class _SpanningHooks(RunHooksBase[Any, Any]):
                 set_tool_call_content_attributes(span, True, result=result)
             _succeed(span, self.ended)
         except Exception as exc:
-            _fail(span, exc, self.ended)
+            _fail(span, exc, self.ended, error_type="tool_error")
             raise
 
     def fail_open(self, error: BaseException) -> None:
         for span in self.open_tools.values():
-            _fail(span, error, self.ended)
+            _fail(span, error, self.ended, error_type="tool_error")
         self.open_tools.clear()
         if self.open_model is not None:
             _fail(self.open_model, error, self.ended)
@@ -625,10 +638,7 @@ def _create_litellm_agents_handler(
             _finish(span, model_name, usage, ended)
             return {
                 "output": output,
-                "usage": {
-                    "input_tokens": usage.input,
-                    "output_tokens": usage.output,
-                },
+                "usage": to_handler_usage(usage),
             }
         except Exception as exc:
             hooks.fail_open(exc)
@@ -638,7 +648,16 @@ def _create_litellm_agents_handler(
             _fail(span, exc, ended)
             raise
         finally:
+            # A no-op once the success or failure path ended the root. On a cancellation every
+            # open span ends ERROR with error.type cancelled, and the root still reports what the
+            # completed turns were billed for.
             hooks.close_open(cancelled=True)
+            if hooks.usage_reported:
+                if id(span) not in ended:
+                    span.set_attribute("gen_ai.response.model", model_name)
+                    set_usage_span_attributes(span, hooks.total)
+                # config() tracks these tokens only when the run failed or was cancelled.
+                _report_spent_usage(values, hooks.total)
             end_span_once(span, ended, cancelled=True)
 
     def stream(
@@ -720,10 +739,7 @@ async def _stream(
         yield {
             "type": "done",
             "output": output,
-            "usage": {
-                "input_tokens": usage.input,
-                "output_tokens": usage.output,
-            },
+            "usage": to_handler_usage(usage),
         }
     except asyncio.CancelledError:
         cancelled = True
@@ -742,7 +758,12 @@ async def _stream(
                 streamed.cancel()
             except Exception:
                 pass
+        # Abandoned or cancelled: every open span ends ERROR with error.type cancelled.
         hooks.close_open(abandoned=not completed, cancelled=cancelled)
+        if hooks.usage_reported:
+            # config() tracks these tokens only when the run failed, was cancelled or was
+            # abandoned.
+            _report_spent_usage(variables, hooks.total)
         if not completed:
             if hooks.usage_reported:
                 span.set_attribute(

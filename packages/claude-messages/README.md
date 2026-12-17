@@ -58,7 +58,6 @@ asyncio.run(main())
 - Uses the system prompt and conversation history defined in your LaunchDarkly flag config.
 - Template placeholders (`{{variable}}`) in the prompt are substituted using `variables` before the call.
 - If tools are defined in the flag config, executes them as the model requests and feeds results back until the model produces a final response.
-- Only the tools attached to the variation are offered to the model, and only those with a function in `tool_handlers`; a `NativeTool` is never offered. If the model names a tool it was not offered, the call raises `ValueError: No handler registered for tool "<name>"`. A tool implementation receives the model's arguments as one `dict`.
 - Emits an OTel span and LaunchDarkly telemetry for every call.
 
 ## Choosing Between `claude-agents` and `claude-messages`

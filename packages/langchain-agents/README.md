@@ -1,6 +1,6 @@
 # `launchdarkly-ai-langchain-agents`
 
-LangChain handler for `launchdarkly-ai-server` using **LangGraph's `StateGraph`** (`langgraph`). Delegates the full agentic loop to the LangGraph ReAct agent. Works with any `BaseChatModel` — defaults to `ChatOpenAI`.
+LangChain handler for `launchdarkly-ai-server` using **LangGraph's `StateGraph`** (`langgraph`). Delegates the full agentic loop to the LangGraph ReAct agent. Works with any `BaseChatModel`, and builds one from the config's provider when you don't pass one.
 
 **`provides_for`:** `['*', 'agent']` — matches any flag variation where `meta.mode` is `"agent"` and no more-specific handler is registered. LangChain is a framework adapter, not a provider: it routes through `langchain-anthropic`, `langchain-openai`, and others at runtime based on `config.provider.name`. Use `'*'` so that flags configured with `provider.name = "Anthropic"` or `"OpenAI"` are automatically handled without requiring a separate native handler.
 
@@ -12,18 +12,21 @@ Pass `providers=["Bedrock"]` to `create_langchain_agents_handler`, `langchain_ag
 pip install "launchdarkly-ai-server[ld]" launchdarkly-ai-langchain-agents
 ```
 
-The default model is `ChatOpenAI`, so set `OPENAI_API_KEY` unless you pass a custom `BaseChatModel`.
+Without a custom `BaseChatModel`, set the API key for the config's provider, such as `OPENAI_API_KEY` for OpenAI.
 
-For AI configs whose provider is Anthropic or Bedrock, install the matching extra:
+For AI configs whose provider is Anthropic, Bedrock, or Gemini, install the matching extra:
 
 ```bash
-pip install "launchdarkly-ai-langchain-agents[anthropic]"  # langchain-anthropic
+pip install "launchdarkly-ai-langchain-agents[anthropic]"  # langchain-anthropic (1.7.9 or later)
 pip install "launchdarkly-ai-langchain-agents[aws]"        # langchain-aws (Bedrock)
+pip install "launchdarkly-ai-langchain-agents[google]"     # langchain-google-genai (Gemini)
 ```
+
+Without a model passed in, the handler builds one from the lowercased `provider.name`: `anthropic` builds `ChatAnthropic`, `bedrock` builds `ChatBedrockConverse`, `gemini` builds `ChatGoogleGenerativeAI`, and anything else builds `ChatOpenAI`.
 
 ## Usage
 
-### With the default model (`ChatOpenAI`)
+### With the default model
 
 ```python
 import asyncio
@@ -113,7 +116,11 @@ asyncio.run(main())
 
 ### Native graph adapter — `to_lang_graph()`
 
-Converts a `resolve_graph()` result into a framework-native LangGraph `StateGraph`. Pre-order traversal (root → leaves) builds a compiled `StateGraph`. Single-child edges become direct edges after a tool loop; multi-child edges use `Command`-returning handoff tools (bound with `parallel_tool_calls=False`) so the model picks exactly one target.
+Converts a `resolve_graph()` result into a framework-native LangGraph `StateGraph`. Pre-order traversal (root → leaves) builds a compiled `StateGraph`. Single-child edges become direct edges after a tool loop; multi-child edges use `Command`-returning handoff tools, and only the first hand-off in a model turn routes, so the model picks exactly one target.
+
+Without a `model_factory`, each node gets the same model the handler builds for that node's config, chosen by its `provider.name`, so one graph can mix providers. A node's provider needs its extra installed, as in [Installation](#installation).
+
+If a node fails, is cancelled, or the caller stops reading the run, that node reports the failure and the tokens it had already spent under its own run id. Nodes that already finished keep their success, and the graph run sends `$ld:ai:graph:invocation_failure` once, even for a cancellation.
 
 ```python
 import asyncio
@@ -128,7 +135,7 @@ async def main():
             "tool_handlers": registry.tools,
             "context": ctx,
             # optional: supply your own model per node
-            "model_factory": lambda node: ChatOpenAI(model=node["config"]["model"]["name"]),
+            "model_factory": lambda node: ChatOpenAI(model=node.config["model"]["name"]),
         },
     ).invoke("I was double charged")
     print(result["response"])
@@ -141,6 +148,7 @@ asyncio.run(main())
 - Uses the system prompt and conversation history defined in your LaunchDarkly flag config.
 - Template placeholders (`{{variable}}`) in the prompt are substituted using `variables` before the call.
 - The LangGraph ReAct agent manages the full reasoning and tool-call loop autonomously — reasoning through steps, calling tools, and deciding when to stop.
+- When the handler builds the model itself (you pass neither a `BaseChatModel` nor a model factory), only the `model.parameters` keys on that provider's forwarded list in `handler.py` reach the model. Any other key is dropped with no error or warning. That includes `store`, `prompt_cache_retention` and `prompt_cache_options`, and for `ChatAnthropic` also `container`, `reasoning_effort` (set `effort` instead) and `user_profile_id`. A model you build yourself gets whatever you pass it, and a model factory you pass gets the full, unfiltered `model.parameters`. To retain requests, set caching on the OpenAI client or account.
 - When the provider is Bedrock, `model.region` (`us`, `global`, ...) is prepended to the model id as its cross-region inference-profile prefix: `anthropic.claude-x` with region `us` becomes `us.anthropic.claude-x`. An id that already has a prefix, an ARN, or a config without a region is sent as configured. The default chat model and a model factory (`llm` as a function) get the rewritten name; a model instance you pass is used as built.
 - Emits an OTel span and LaunchDarkly telemetry for every call.
 
@@ -156,7 +164,8 @@ asyncio.run(main())
 
 | Variable | Description |
 |---|---|
-| `OPENAI_API_KEY` | Required when using the default `ChatOpenAI` model |
+| `OPENAI_API_KEY` | Required when the handler builds the default `ChatOpenAI` model, for OpenAI and unrecognised providers |
+| `GOOGLE_API_KEY` (or `GEMINI_API_KEY`) | Required for `provider.name = Gemini` when the handler builds the default `ChatGoogleGenerativeAI` model |
 | `LD_SDK_KEY` | LaunchDarkly server-side SDK key |
 | `LD_SERVICE_NAME` | OTel `service.name` resource attribute (default: `python-sdk`) |
 | `LD_ENVIRONMENT` | `deployment.environment` attribute attached to telemetry |

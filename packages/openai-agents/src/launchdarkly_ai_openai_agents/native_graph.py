@@ -5,6 +5,7 @@ tree and runs it via Runner.run, mirroring the TypeScript toOpenAIAgents.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
@@ -20,6 +21,9 @@ from launchdarkly_ai_server import (
     LDContext,
     NativeGraphRunner,
     NativeTool,
+    RunUsage,
+    SpanUsage,
+    _set_error_attributes,
     compose_history,
     get_client,
     is_function_tool,
@@ -48,6 +52,38 @@ except ImportError:
     _HAS_OTEL = False
 
 logger = logging.getLogger(__name__)
+
+
+def _fail_open_entries(
+    client: Any,
+    ld_context: Any,
+    graph: GraphDefinition,
+    node_run_ids: Mapping[str, str],
+    entry_usage: Mapping[str, RunUsage],
+) -> None:
+    """Ends every node entry still open when the run failed or was cancelled.
+
+    Each one tracks ``$ld:ai:generation:error`` once under that entry's own run id,
+    then the tokens its model calls had already spent, when any reported usage. An
+    entry that already ended is not here, so it keeps its success."""
+    for node_key, node_run_id in node_run_ids.items():
+        node = graph.get_node(node_key)
+        if node is None:
+            continue
+        td = make_track_data(node, graph.key, node_run_id)
+        client.track("$ld:ai:generation:error", ld_context, td, 1)
+        usage = entry_usage.get(node_key)
+        if usage is None or not usage.reported:
+            continue
+        spent = usage.total
+        if spent.input + spent.output > 0:
+            client.track(
+                "$ld:ai:tokens:total", ld_context, td, spent.input + spent.output
+            )
+        if spent.input > 0:
+            client.track("$ld:ai:tokens:input", ld_context, td, spent.input)
+        if spent.output > 0:
+            client.track("$ld:ai:tokens:output", ld_context, td, spent.output)
 
 
 def _sanitize_name(key: str) -> str:
@@ -184,6 +220,12 @@ def to_openai_agents(
         else:
             span = None
 
+        # Declared outside the try so the failure path can end the node entries
+        # still open when the run stopped, with what each had already spent.
+        node_run_ids: dict[str, str] = {}
+        entry_usage: dict[str, RunUsage] = {}
+        run_started = False
+
         # One try covers setup and the run, so a setup error (an agent that
         # fails to build) is recorded on the span and tracked as an invocation
         # failure, like a run error. The span ends exactly once, in the finally.
@@ -199,6 +241,15 @@ def to_openai_agents(
             path: list[str] = []
             agent_name_to_key: dict[str, str] = {}
             agent_ctx: dict[str, Any] = {}
+            # Each entry into a node is its own model call, so it is tracked
+            # under its own run id. The id is minted when the run enters the
+            # node: at the start of the run for the root, else at the handoff
+            # or the start hook, whichever fires first (a handoff target can
+            # start without its own start hook); a start hook after the handoff
+            # is the same entry. The entry ends at on_agent_end or at a handoff
+            # out, which clear the id, so a later entry gets a new one.
+            # Graph-level events keep the graph's run id.
+            node_run_ids[root.key] = str(uuid.uuid4())
             edges_from = def_obj.edges_from
 
             # Post-order traversal (leaves first) using the edges_from function
@@ -259,23 +310,47 @@ def to_openai_agents(
                 raise ValueError(f'Root agent "{root.key}" was not built')
 
             # Lifecycle hooks for LD tracking
+            def _end_entry(node_key: str) -> None:
+                """Ends the node's current entry: tracks its generation under the
+                entry's run id and clears the id."""
+                node_run_id = node_run_ids.pop(node_key, None)
+                entry_usage.pop(node_key, None)
+                if node_run_id is None:
+                    logger.warning(
+                        'Node "%s" ended without being entered; not tracking it',
+                        node_key,
+                    )
+                    return
+                if ld_context:
+                    node = def_obj.get_node(node_key)
+                    if node:
+                        td = make_track_data(node, def_obj.key, node_run_id)
+                        get_client().track(
+                            "$ld:ai:generation:success", ld_context, td, 1
+                        )
+
             class _LDHooks(RunHooks):  # type: ignore[misc, valid-type]
+                # The Agents SDK calls on_agent_end only for the agent that gives
+                # the final output. An agent that hands off gets on_handoff
+                # instead, so the handoff ends its entry.
                 async def on_agent_end(
                     self, context: Any, agent: Any, output: Any
                 ) -> None:
                     node_key = agent_name_to_key.get(agent.name)
-                    if node_key and ld_context:
-                        node = def_obj.get_node(node_key)
-                        if node:
-                            td = make_track_data(node, def_obj.key, run_id)
-                            get_client().track(
-                                "$ld:ai:generation:success", ld_context, td, 1
-                            )
+                    if node_key:
+                        _end_entry(node_key)
 
                 async def on_handoff(
                     self, context: Any, from_agent: Any, to_agent: Any
                 ) -> None:
                     from_key = agent_name_to_key.get(from_agent.name)
+                    if from_key:
+                        _end_entry(from_key)
+                    to_key = agent_name_to_key.get(to_agent.name)
+                    if to_key:
+                        # A handoff always enters its target anew.
+                        node_run_ids[to_key] = str(uuid.uuid4())
+                        entry_usage.pop(to_key, None)
                     if from_key and ld_context:
                         from_node = def_obj.get_node(from_key)
                         if from_node:
@@ -284,9 +359,30 @@ def to_openai_agents(
                                 "$ld:ai:graph:handoff_success", ld_context, td, 1
                             )
 
+                async def on_llm_end(
+                    self, context: Any, agent: Any, response: Any
+                ) -> None:
+                    # Each model call's usage, kept per node entry so a run that
+                    # fails mid-node can still report what that node spent.
+                    node_key = agent_name_to_key.get(agent.name)
+                    usage = getattr(response, "usage", None)
+                    if node_key is None or usage is None:
+                        return
+                    entry_usage.setdefault(node_key, RunUsage()).add(
+                        SpanUsage(
+                            input=int(getattr(usage, "input_tokens", 0) or 0),
+                            output=int(getattr(usage, "output_tokens", 0) or 0),
+                        )
+                    )
+
                 async def on_agent_start(self, context: Any, agent: Any) -> None:
                     node_key = agent_name_to_key.get(agent.name)
-                    if not node_key or node_key in path:
+                    if not node_key:
+                        return
+                    # Keeps the id the handoff (or the run's start) minted for
+                    # this entry.
+                    node_run_ids.setdefault(node_key, str(uuid.uuid4()))
+                    if node_key in path:
                         return
                     index = len(path)
                     path.append(node_key)
@@ -338,6 +434,8 @@ def to_openai_agents(
             root_run_kwargs = (
                 {"max_turns": root_max_turns} if root_max_turns is not None else {}
             )
+            # From here the root's entry is open, so a failure ends it as failed.
+            run_started = True
             result = await Runner.run(
                 root_agent, root_prompt, hooks=hooks, **root_run_kwargs
             )
@@ -387,17 +485,28 @@ def to_openai_agents(
             if span:
                 span.set_status(SpanStatusCode.OK)
             return {"response": final_output, "usage": total_usage}
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            # A cancelled run is a failed run, the same as for config(). The
+            # CancelledError still propagates.
             if span:
-                span.record_exception(exc)
-                span.set_status(SpanStatusCode.ERROR, str(exc))
+                if isinstance(exc, Exception):
+                    span.record_exception(exc)
+                _set_error_attributes(span, exc)
+                span.set_status(SpanStatusCode.ERROR, str(exc) or type(exc).__name__)
             if ld_context:
-                get_client().track(
-                    "$ld:ai:graph:invocation_failure",
+                client = get_client()
+                if run_started:
+                    _fail_open_entries(
+                        client, ld_context, def_obj, node_run_ids, entry_usage
+                    )
+                graph_td = make_graph_track_data(def_obj.key, run_id)
+                client.track(
+                    "$ld:ai:graph:duration:total",
                     ld_context,
-                    make_graph_track_data(def_obj.key, run_id),
-                    1,
+                    graph_td,
+                    int((time.monotonic() - start_time) * 1000),
                 )
+                client.track("$ld:ai:graph:invocation_failure", ld_context, graph_td, 1)
             raise
         finally:
             if span:

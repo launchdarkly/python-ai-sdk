@@ -5,7 +5,6 @@ import base64
 import inspect
 import json
 from collections.abc import AsyncGenerator, Callable, Mapping
-from types import SimpleNamespace
 from typing import Any
 
 import ai
@@ -20,17 +19,20 @@ from launchdarkly_ai_server import (
     SpanUsage,
     _config,
     _create_handler,
+    _report_spent_usage,
     compose_history,
+    create_run_usage,
+    end_span_once,
     is_function_tool,
     parse_template,
     report_usage,
 )
 from launchdarkly_ai_server.lifecycle import effective_capture_content
 from launchdarkly_ai_server.parameter_forwarding import select_forwarded_parameters
-from launchdarkly_ai_server.utils import model_parameters
+from launchdarkly_ai_server.utils import model_parameters, to_handler_usage
 
 from ._version import PACKAGE_NAME, __version__
-from .model_id import gateway_model_id
+from .model_id import gateway_inference_region, gateway_model_id
 from .spans import (
     fail_span,
     finish_model_span,
@@ -86,7 +88,8 @@ _INFERENCE_PARAMS_FORWARDED_KEYS = frozenset(
 #: * ``routing``: endpoint and routing selection.
 #: * ``context_management``: server-side state.
 #: * ``provider_params``: carries credentials, data-retention and timeout settings.
-#: * ``extra_headers``, ``extra_query``, ``extra_body``: raw request injection.
+#: * ``extra_headers``, ``extra_query``, ``extra_body``: raw request injection. The handler itself
+#:   sets ``extra_body`` for a Bedrock region on a Gateway model (:func:`build_request_params`).
 _INFERENCE_PARAMS_EXCLUDED_FIELDS = frozenset(
     {
         "metadata",
@@ -147,7 +150,19 @@ def _reasoning_effort(value: Any) -> tuple[bool, str | None]:
     return True, None if effort == "none" else effort
 
 
-def build_request_params(config: AiConfigRep, runtime: Any = None) -> Any:
+def _is_gateway_model(model: Any) -> bool:
+    return (
+        getattr(getattr(model, "provider", None), "provider_class_id", None)
+        == "gateway"
+    )
+
+
+def build_request_params(
+    config: AiConfigRep, runtime: Any = None, *, model: Any = None
+) -> Any:
+    """``ai.InferenceRequestParams`` for *config*. When *model* is an AI Gateway model, a Bedrock
+    region becomes ``providerOptions.gateway.inferenceRegion``, sent through ``extra_body``, which
+    the library merges key by key into the gateway options it writes itself."""
     runtime = runtime or ai
     params = select_forwarded_parameters(
         _renamed_parameters(model_parameters(config)), _INFERENCE_PARAMS_FORWARDED_KEYS
@@ -194,6 +209,13 @@ def build_request_params(config: AiConfigRep, runtime: Any = None) -> Any:
         )
     if isinstance(params.get("prompt_cache_key"), str):
         kwargs["cache"] = runtime.CacheParams(key=params["prompt_cache_key"])
+    inference_region = (
+        gateway_inference_region(config) if _is_gateway_model(model) else None
+    )
+    if inference_region is not None:
+        kwargs["extra_body"] = {
+            "providerOptions": {"gateway": {"inferenceRegion": inference_region}}
+        }
     return runtime.InferenceRequestParams(**kwargs)
 
 
@@ -310,10 +332,10 @@ def build_agent_tools(
             except BaseException as exc:
                 if tool_span is not None:
                     if isinstance(exc, Exception):
-                        fail_span(tool_span, exc)
+                        fail_span(tool_span, exc, error_type="tool_error")
                     else:
-                        tool_span.set_attribute("launchdarkly.run.cancelled", True)
-                        tool_span.end()
+                        # A cancelled tool call fails as cancelled, like the run.
+                        end_span_once(tool_span, set(), cancelled=True)
                 raise
             if tool_span is not None:
                 mark_ok(tool_span)
@@ -337,19 +359,24 @@ def build_agent_tools(
     return result
 
 
-def _usage_values(usage: Any) -> tuple[int, int]:
+def _span_usage(usage: Any) -> SpanUsage:
     if usage is None:
-        return 0, 0
+        return SpanUsage()
     input_tokens = getattr(usage, "input_tokens", None)
     output_tokens = getattr(usage, "output_tokens", None)
     if input_tokens is None:
         input_tokens = getattr(usage, "input", 0)
     if output_tokens is None:
         output_tokens = getattr(usage, "output", 0)
-    return int(input_tokens or 0), int(output_tokens or 0)
+    return SpanUsage(
+        input=int(input_tokens or 0),
+        output=int(output_tokens or 0),
+        cache_read=int(getattr(usage, "cache_read_tokens", 0) or 0),
+        cache_creation=int(getattr(usage, "cache_write_tokens", 0) or 0),
+    )
 
 
-def usage_of(stream: Any) -> dict[str, int]:
+def span_usage_of(stream: Any) -> SpanUsage:
     """Total token usage for an agent run.
 
     ``AgentStream`` carries no aggregate usage — each message in the run holds its
@@ -357,16 +384,17 @@ def usage_of(stream: Any) -> dict[str, int]:
     summed rather than read off the stream.
     """
     messages = getattr(stream, "messages", None)
-    if messages:
-        totals = [
-            _usage_values(getattr(message, "usage", None)) for message in messages
-        ]
-        return {
-            "input_tokens": sum(total[0] for total in totals),
-            "output_tokens": sum(total[1] for total in totals),
-        }
-    input_tokens, output_tokens = _usage_values(getattr(stream, "usage", None))
-    return {"input_tokens": input_tokens, "output_tokens": output_tokens}
+    if not messages:
+        return _span_usage(getattr(stream, "usage", None))
+    total = create_run_usage()
+    for message in messages:
+        total.add(_span_usage(getattr(message, "usage", None)))
+    return total.total
+
+
+def usage_of(stream: Any) -> dict[str, int]:
+    usage = span_usage_of(stream)
+    return {"input_tokens": usage.input, "output_tokens": usage.output}
 
 
 def output_of(stream: Any) -> str:
@@ -433,37 +461,32 @@ class _ChatTurns:
         self._parent = parent
         self._open: Any = start_model_span(cfg, parent)
         self._closed_a_turn = False
+        #: The usage of every turn that finished, so a failed, cancelled or abandoned run
+        #: can still report what it spent.
+        self.spent = create_run_usage()
 
     def observe(self, event: Any) -> str | None:
         kind = getattr(event, "kind", None)
         if kind == "stream_end":
             if self._open is None:
                 self._open = start_model_span(self._cfg, self._parent)
-            self._close(getattr(event, "usage", None))
+            raw = getattr(event, "usage", None)
+            self._close(None if raw is None else _span_usage(raw))
             self._closed_a_turn = True
         elif kind == "stream_start" and self._open is None:
             self._open = start_model_span(self._cfg, self._parent)
         return text_delta(event)
 
-    def finish(self, usage: dict[str, int]) -> None:
+    def finish(self, usage: SpanUsage) -> None:
         """Close a turn that never emitted ``stream_end``."""
         if self._open is None:
             return
-        if self._closed_a_turn:
-            self._close(None)
-            return
-        self._close(
-            SimpleNamespace(
-                input_tokens=usage["input_tokens"],
-                output_tokens=usage["output_tokens"],
-            )
-        )
+        self._close(None if self._closed_a_turn else usage)
 
     def cancel(self) -> None:
         if self._open is None:
             return
-        self._open.set_attribute("launchdarkly.run.cancelled", True)
-        self._open.end()
+        end_span_once(self._open, set(), cancelled=True)
         self._open = None
 
     def fail(self, exc: BaseException) -> None:
@@ -475,16 +498,26 @@ class _ChatTurns:
     def abandon(self) -> None:
         if self._open is None:
             return
-        self._open.set_attribute("launchdarkly.stream.abandoned", True)
-        self._open.end()
+        end_span_once(self._open, set(), abandoned=True)
         self._open = None
 
-    def _close(self, usage: Any) -> None:
-        incoming, outgoing = _usage_values(usage)
+    def report_spent(
+        self, root: Any, cfg: AiConfigRep, variables: dict[str, Any]
+    ) -> None:
+        """Writes the finished turns' usage onto *root* and reports it to ``config()``,
+        for a run that ended without succeeding. Nothing when no turn finished."""
+        if not self.spent.reported:
+            return
+        finish_root_span(root, model_name(cfg), self.spent.total)
+        _report_spent_usage(variables, self.spent.total)
+
+    def _close(self, usage: SpanUsage | None) -> None:
+        if usage is not None:
+            self.spent.add(usage)
         finish_model_span(
             self._open,
             model_name(self._cfg),
-            SpanUsage(input=incoming, output=outgoing),
+            usage or SpanUsage(),
         )
         mark_ok(self._open)
         self._open.end()
@@ -536,27 +569,25 @@ def _create_vercel_agents_handler(
             agent = ai.Agent(
                 tools=build_agent_tools(cfg.get("tools"), tool_handlers, parent=parent)
             )
+            resolved_model = await resolve_model(model, cfg)
             run_kwargs: dict[str, Any] = {
-                "model": await resolve_model(model, cfg),
+                "model": resolved_model,
                 "messages": build_messages(cfg, user_input, vs, history),
-                "params": build_request_params(cfg),
+                "params": build_request_params(cfg, model=resolved_model),
             }
             if cfg.get("outputFormat"):
                 run_kwargs["output_type"] = build_output_type(cfg["outputFormat"])
             async with agent.run(**run_kwargs) as provider_stream:
                 async for event in provider_stream:
                     turns.observe(event)
-            usage = usage_of(provider_stream)
+            usage = span_usage_of(provider_stream)
             output = output_of(provider_stream)
             turns.finish(usage)
-            span_usage = SpanUsage(
-                input=usage["input_tokens"], output=usage["output_tokens"]
-            )
-            finish_root_span(span, model_name(cfg), span_usage)
+            finish_root_span(span, model_name(cfg), usage)
             mark_ok(span)
-            return {"output": output, "usage": usage}
+            return {"output": output, "usage": to_handler_usage(usage)}
         except asyncio.CancelledError:
-            # Not an Exception: a timeout or task.cancel() must still mark the run
+            # Not an Exception: a timeout or task.cancel() must still fail the run as
             # cancelled, matching the other handlers and the native graph path.
             cancelled = True
             turns.cancel()
@@ -564,12 +595,14 @@ def _create_vercel_agents_handler(
         except Exception as exc:
             failed = True
             turns.fail(exc)
+            turns.report_spent(span, cfg, vs)
             fail_span(span, exc)
             raise
         finally:
             if cancelled:
-                span.set_attribute("launchdarkly.run.cancelled", True)
-            if not failed:
+                turns.report_spent(span, cfg, vs)
+                end_span_once(span, set(), cancelled=True)
+            elif not failed:
                 span.end()
 
     async def stream(
@@ -593,27 +626,25 @@ def _create_vercel_agents_handler(
             agent = ai.Agent(
                 tools=build_agent_tools(cfg.get("tools"), tool_handlers, parent=parent)
             )
+            resolved_model = await resolve_model(model, cfg)
             async with agent.run(
-                model=await resolve_model(model, cfg),
+                model=resolved_model,
                 messages=build_messages(cfg, user_input, vs, history),
-                params=build_request_params(cfg),
+                params=build_request_params(cfg, model=resolved_model),
             ) as provider_stream:
                 async for event in provider_stream:
                     text = turns.observe(event)
                     if text is not None:
                         yield {"type": "chunk", "text": text}
             completed = True
-            usage = usage_of(provider_stream)
+            usage = span_usage_of(provider_stream)
             turns.finish(usage)
-            span_usage = SpanUsage(
-                input=usage["input_tokens"], output=usage["output_tokens"]
-            )
-            finish_root_span(span, model_name(cfg), span_usage)
+            finish_root_span(span, model_name(cfg), usage)
             mark_ok(span)
             yield {
                 "type": "done",
                 "output": output_of(provider_stream),
-                "usage": usage,
+                "usage": to_handler_usage(usage),
             }
         except asyncio.CancelledError:
             cancelled = True
@@ -622,15 +653,20 @@ def _create_vercel_agents_handler(
         except Exception as exc:
             failed = True
             turns.fail(exc)
+            turns.report_spent(span, cfg, vs)
             fail_span(span, exc)
             raise
         finally:
+            # A cancelled or abandoned stream fails as cancelled: ERROR, error.type cancelled,
+            # matching the $ld:ai:generation:error config() tracks for the same run.
             if cancelled:
-                span.set_attribute("launchdarkly.run.cancelled", True)
+                turns.report_spent(span, cfg, vs)
+                end_span_once(span, set(), cancelled=True)
             elif not completed and not failed:
                 turns.abandon()
-                span.set_attribute("launchdarkly.stream.abandoned", True)
-            if not failed:
+                turns.report_spent(span, cfg, vs)
+                end_span_once(span, set(), abandoned=True)
+            elif not failed:
                 span.end()
 
     return _create_handler(("*", "agent"), run, stream, capture_content=capture_content)

@@ -25,6 +25,7 @@ from launchdarkly_ai_server import (
     RunUsage,
     SpanUsage,
     ToolDefinitionInput,
+    _set_error_attributes,
     create_run_usage,
     end_span_once,
     end_unfinished_spans,
@@ -67,9 +68,12 @@ def serving_provider(config: AiConfigRep) -> str:
 
     ``gen_ai.provider.name`` names who served the request, and its semconv enum has no
     ``langchain`` member: LangChain is the framework, not the provider. Empty or missing
-    names fall back to ``openai``. ``gen_ai.system`` stays the literal ``langchain``.
+    names fall back to ``openai``, and Bedrock and Gemini are written ``aws.bedrock`` and ``gcp.gemini``,
+    their semconv values.
+    ``gen_ai.system`` stays the literal ``langchain``.
     """
-    return str((config.get("provider") or {}).get("name") or "openai").lower()
+    provider = str((config.get("provider") or {}).get("name") or "openai").lower()
+    return {"bedrock": "aws.bedrock", "gemini": "gcp.gemini"}.get(provider, provider)
 
 
 # ─── Span starts ─────────────────────────────────────────────────────────────
@@ -192,8 +196,15 @@ def mark_ok(span: Any) -> None:
     span.set_status(SpanStatusCode.OK)
 
 
-def fail_span(span: Any, error: BaseException, tracker: set[int] | None = None) -> None:
-    """Records the exception, sets ERROR, and ends the span.
+def fail_span(
+    span: Any,
+    error: BaseException,
+    tracker: set[int] | None = None,
+    *,
+    error_type: str | None = None,
+) -> None:
+    """Records the exception, sets ERROR with ``error.type`` (and the HTTP
+    status, when the error has one), and ends the span.
 
     *tracker* is passed only from the streaming path, where a ``finally`` may race this to the same
     span; elsewhere there is exactly one end and the tracker is unnecessary.
@@ -201,6 +212,7 @@ def fail_span(span: Any, error: BaseException, tracker: set[int] | None = None) 
     if span is None:
         return
     span.record_exception(error)
+    _set_error_attributes(span, error, error_type=error_type)
     span.set_status(SpanStatusCode.ERROR, str(error))
     if tracker is not None:
         end_span_once(span, tracker)
@@ -422,7 +434,7 @@ class SpanCallbackHandler(AsyncCallbackHandler):
             )
             succeed_span(span)
         except Exception as exc:
-            fail_span(span, exc)
+            fail_span(span, exc, error_type="tool_error")
             raise
 
     async def on_tool_error(
@@ -432,24 +444,24 @@ class SpanCallbackHandler(AsyncCallbackHandler):
         span = self.tool_spans.pop(key, None)
         if span is None:
             return
-        fail_span(span, error)
+        fail_span(span, error, error_type="tool_error")
 
     def close_open_spans(self, error: BaseException) -> None:
         """Fails every span this run opened but never closed, for the caller's failure path."""
         for span in self.model_spans.values():
             fail_span(span, error)
         for span in self.tool_spans.values():
-            fail_span(span, error)
+            fail_span(span, error, error_type="tool_error")
         self.model_spans.clear()
         self.tool_spans.clear()
 
     def abandon_open_spans(self, ended: set[int], cancelled: bool = False) -> None:
         """Ends every span this run has open, for stream abandonment.
 
-        Unlike :meth:`close_open_spans`, nothing failed: a consumer stopping early is normal.
-        ``end_span_once`` leaves each span at ``UNSET`` and marks ``launchdarkly.stream.abandoned``,
-        rather than recording a synthetic exception and setting ``ERROR``, which would make an early
-        consumer stop indistinguishable from a provider failure in a trace.
+        A consumer that stops reading cancelled the run. ``end_span_once`` sets each span ``ERROR``
+        with ``error.type`` ``cancelled`` and marks ``launchdarkly.run.cancelled`` (and
+        ``launchdarkly.stream.abandoned`` when the consumer stopped reading), without recording a
+        synthetic exception, so a cancellation stays distinguishable from a provider failure.
         """
         for span in self.model_spans.values():
             end_span_once(span, ended, abandoned=True, cancelled=cancelled)
@@ -464,8 +476,8 @@ class SpanCallbackHandler(AsyncCallbackHandler):
         ``asyncio.CancelledError`` is a ``BaseException``, so the blocking handler's
         ``except Exception`` never sees it and its ``finally`` calls this instead of
         :meth:`close_open_spans`. Uses :func:`end_unfinished_spans` so a chat or tool span left open
-        by cancellation agrees with the root: marked ``launchdarkly.run.cancelled`` and left at
-        ``UNSET``, rather than the ``launchdarkly.stream.abandoned`` a stopped stream gets.
+        by cancellation agrees with the root: ``ERROR`` with ``error.type`` ``cancelled`` and
+        marked ``launchdarkly.run.cancelled``.
         """
         end_unfinished_spans(*self.model_spans.values(), *self.tool_spans.values())
         self.model_spans.clear()

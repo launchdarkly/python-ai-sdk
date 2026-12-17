@@ -10,6 +10,8 @@ OpenAI handler for `launchdarkly-ai-server` using the **OpenAI Agents SDK** (`op
 pip install "launchdarkly-ai-server[ld]" launchdarkly-ai-openai-agents
 ```
 
+Needs `openai-agents` 0.18.1 or later, below 0.25. pip installs a matching version.
+
 Set `OPENAI_API_KEY` in your environment (the OpenAI SDK reads it automatically).
 
 ## Usage
@@ -79,6 +81,8 @@ asyncio.run(main())
 ### Native graph adapter — `to_openai_agents()`
 
 Converts a `resolve_graph()` result into a framework-native OpenAI Agents swarm (post-order traversal: leaves → root). Children are wired as handoffs; the root is run with `Runner.run`.
+
+If a node fails, is cancelled, or the caller stops reading the run, that node reports the failure and the tokens it had already spent under its own run id. Nodes that already finished keep their success, and the graph run sends `$ld:ai:graph:invocation_failure` once, even for a cancellation.
 
 ```python
 import asyncio
