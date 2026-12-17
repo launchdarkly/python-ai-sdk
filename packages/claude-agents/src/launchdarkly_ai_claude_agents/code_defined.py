@@ -1324,7 +1324,8 @@ def _final_past_cut(
         first.append(entry)
     if not first or first[0]["message"].get("id") is None:
         return [], False
-    if not _links_to(first[0], own, after):
+    # The chain may pass through entries written after Stop and before the cut.
+    if not _links_to(first[0], own, _read_entries(path, state.stop_offset)):
         return [], True
     calls_tool = any(
         isinstance(block, Mapping) and block.get("type") == "tool_use"
@@ -1357,8 +1358,8 @@ def _links_to(
 ) -> bool:
     """Whether *entry*'s ``parentUuid`` chain reaches one of *own*, the entries
     written before the run's ``Stop``. The chain is followed through the entries
-    after the cut (*after*), and stops at a user prompt, which starts the next
-    run, or at an entry it cannot find."""
+    written since that ``Stop`` (*after*), before the cut and after it, and stops
+    at a user prompt, which starts the next run, or at an entry it cannot find."""
     by_uuid = {
         uuid: e for e in after if isinstance(uuid := e.get("uuid"), str) and uuid
     }

@@ -2255,6 +2255,30 @@ class TestLinkedTranscripts:
         await _settle()
         assert self._inputs(client) == [7, 18]
 
+    async def test_a_chain_through_an_entry_written_before_the_cut_is_followed(
+        self, tmp_path: Path
+    ) -> None:
+        """An entry written after ``Stop`` and before the next prompt sits in the
+        late final's chain: it is followed back to the run's entries."""
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
+        session.write(_linked({"type": "system", "content": "note"}, "s1", "r1"))
+        await session.prompt("next", prompt_id="p2")
+        session.write(
+            _linked(
+                _assistant(
+                    "m2", _text("Done."), usage={"input_tokens": 8, "output_tokens": 32}
+                ),
+                "a2",
+                "s1",
+            )
+        )
+        self._next_answer(session)
+        await session.stop("second")
+        await _settle()
+        assert self._inputs(client) == [7, 18]
+
     async def test_a_later_runs_stop_failure_waits_for_the_earlier_runs_read(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
