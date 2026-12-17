@@ -1315,18 +1315,36 @@ def _final_past_cut(
             "with its turns before that prompt"
         )
         return [], True
-    after = _read_entries(path, state.end_offset)
-    first: list[dict[str, Any]] = []
-    for entry in _assistants(after, consumed):
+    responses: list[list[dict[str, Any]]] = []
+    for entry in _assistants(_read_entries(path, state.end_offset), consumed):
         message_id = entry["message"].get("id")
-        if first and first[0]["message"].get("id") != message_id:
-            break
-        first.append(entry)
-    if not first or first[0]["message"].get("id") is None:
+        if responses and responses[-1][0]["message"].get("id") == message_id:
+            responses[-1].append(entry)
+        else:
+            responses.append([entry])
+    if not responses:
         return [], False
-    # The chain may pass through entries written after Stop and before the cut.
-    if not _links_to(first[0], own, _read_entries(path, state.stop_offset)):
+    if not any(_parent(group[0]) for group in responses):
+        # Unlinked only when nothing after the cut carries a link.
+        logger.debug(
+            "The responses after the next prompt carry no entry links; a run cut by "
+            "that prompt ends with its turns before it"
+        )
         return [], True
+    # The chain may pass through entries written after Stop and before the cut.
+    chain = _read_entries(path, state.stop_offset)
+    first: list[dict[str, Any]] | None = None
+    for group in responses:
+        if group[0]["message"].get("id") is None or not _parent(group[0]):
+            # One unlinked response does not hide a linked final after it.
+            continue
+        if not _links_to(group[0], own, chain):
+            # The next run's: this run's final will not come.
+            return [], True
+        first = group
+        break
+    if first is None:
+        return [], False
     calls_tool = any(
         isinstance(block, Mapping) and block.get("type") == "tool_use"
         for entry in first
@@ -1376,10 +1394,18 @@ def _links_to(
     return False
 
 
+def _parent(entry: Mapping[str, Any]) -> str | None:
+    parent = entry.get("parentUuid")
+    return parent if isinstance(parent, str) and parent else None
+
+
 def _is_prompt(entry: Mapping[str, Any]) -> bool:
-    """Whether *entry* is a user prompt, not a tool result Claude Code records as a
-    user entry."""
+    """Whether *entry* is a user prompt: not a tool result Claude Code records as a
+    user entry, nor context the CLI adds itself (``isMeta``) or a compaction
+    summary (``isCompactSummary``)."""
     if entry.get("type") != "user":
+        return False
+    if entry.get("isMeta") is True or entry.get("isCompactSummary") is True:
         return False
     message = entry.get("message")
     content = message.get("content") if isinstance(message, Mapping) else None

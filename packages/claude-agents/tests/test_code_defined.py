@@ -2279,6 +2279,48 @@ class TestLinkedTranscripts:
         await _settle()
         assert self._inputs(client) == [7, 18]
 
+    async def test_an_unlinked_response_does_not_hide_a_linked_final_after_it(
+        self, tmp_path: Path
+    ) -> None:
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
+        await session.prompt("next", prompt_id="p2")
+        session.write(
+            _assistant(
+                "mx", _text("aside"), usage={"input_tokens": 1, "output_tokens": 1}
+            )
+        )
+        self._late_final(session)
+        await asyncio.sleep(0.2)
+        assert _names(client).count("$ld:ai:generation:success") == 1
+        assert self._inputs(client) == [18]
+
+    @pytest.mark.parametrize("marker", ["isMeta", "isCompactSummary"])
+    async def test_a_final_linked_through_cli_context_is_the_runs(
+        self, marker: str, tmp_path: Path
+    ) -> None:
+        """Context entries the CLI writes itself, and compaction summaries, are user
+        entries but not prompts: a late final linked through one is the run's."""
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
+        await session.prompt("next", prompt_id="p2")
+        session.write({**_linked(_user("context"), "c1", "r1"), marker: True})
+        session.write(
+            _linked(
+                _assistant(
+                    "m2", _text("Done."), usage={"input_tokens": 8, "output_tokens": 32}
+                ),
+                "a2",
+                "c1",
+            )
+        )
+        self._next_answer(session)
+        await session.stop("second")
+        await _settle()
+        assert self._inputs(client) == [7, 18]
+
     async def test_a_later_runs_stop_failure_waits_for_the_earlier_runs_read(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
