@@ -172,8 +172,9 @@ def _settle_when_streamed(result: Any, call: _Call) -> None:
     """Settles *call* when the streamed run's stream completes: when the app's
     ``stream_events()`` iteration ends, once the run loop has finished. A run whose
     stream nobody is reading settles when its run loop finishes. A stream the app
-    stops reading without closing it settles ``run_timeout_seconds`` after the run
-    loop finished, so its judges and shadows are never held for good."""
+    stops reading without closing it settles once ``run_timeout_seconds`` pass
+    after the run loop finished with no event read, so its judges and shadows are
+    never held for good, and a slow reader is never cut short."""
     task = getattr(result, "run_loop_task", None)
     if task is None:
         call.settle()
@@ -181,13 +182,13 @@ def _settle_when_streamed(result: Any, call: _Call) -> None:
     reading = [0]
     abandoned: list[Any] = []
 
-    def settle_if_idle(*_: Any) -> None:
-        if not task.done():
-            return
-        if reading[0] == 0:
-            call.settle()
-            return
-        if abandoned or call.settled:
+    def arm_abandoned() -> None:
+        """(Re)starts the wait for a reader that may have stopped: each event it
+        reads starts it again, so only a stream left unread that long settles."""
+        for handle in abandoned:
+            handle.cancel()
+        abandoned.clear()
+        if call.settled:
             return
         timeout = max(
             (r.tracker.resolution.options.run_timeout_seconds for r in call.runs),
@@ -198,12 +199,25 @@ def _settle_when_streamed(result: Any, call: _Call) -> None:
         except Exception:  # pragma: no cover - defensive
             call.settle()
 
+    def settle_if_idle(*_: Any) -> None:
+        if not task.done():
+            return
+        if reading[0] == 0:
+            for handle in abandoned:
+                handle.cancel()
+            call.settle()
+            return
+        if not abandoned:
+            arm_abandoned()
+
     original = result.stream_events
 
     async def stream_events() -> Any:
         reading[0] += 1
         try:
             async for event in original():
+                if abandoned:
+                    arm_abandoned()
                 yield event
         finally:
             reading[0] -= 1

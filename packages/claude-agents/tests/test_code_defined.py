@@ -15,6 +15,7 @@ import logging
 import os
 import time
 from collections.abc import Iterator
+from datetime import UTC
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -2048,3 +2049,83 @@ class TestStoppingBookkeeping:
         first.run.unfinished()
         assert hooks._stopping[first.session_id] is later
         assert _names(client).count("$ld:ai:generation:success") == 1
+
+
+class TestDelayedFinalAcrossPrompts:
+    async def _waiting_then_next_prompt(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[MagicMock, Session, Any]:
+        # A slow poll, so the waiting run's own read does not get there first.
+        monkeypatch.setattr(module, "_TRANSCRIPT_POLL_S", 1.0)
+        client = _client(_variation())
+        options = await _resolve()
+        session = Session(options, tmp_path)
+        await TestFinalResponseAfterStop()._run_to_stop(session)
+        await session.prompt("next", prompt_id="p2")
+        return client, session, options.hooks["Stop"][-1].hooks[0].__self__
+
+    def _inputs_by_run(self, client: MagicMock) -> list[Any]:
+        return sorted(v for n, _, v in _events(client) if n == "$ld:ai:tokens:input")
+
+    async def test_the_next_run_never_claims_the_earlier_runs_delayed_final(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client, session, _hooks = await self._waiting_then_next_prompt(
+            tmp_path, monkeypatch
+        )
+        TestFinalResponseAfterStop()._write_final(session)
+        session.write(
+            _assistant(
+                "m3", _text("second"), usage={"input_tokens": 7, "output_tokens": 1}
+            )
+        )
+        await session.stop("second")
+        assert self._inputs_by_run(client) == [7, 18]
+        await _settle()
+        assert self._inputs_by_run(client) == [7, 18]
+
+    async def test_a_later_prompt_never_moves_the_cut(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _, session, hooks = await self._waiting_then_next_prompt(tmp_path, monkeypatch)
+        (earlier,) = hooks._stopping.values()
+        cut = earlier.end_offset
+        session.write(_assistant("m3", _text("second")))
+        await session.prompt("third", prompt_id="p3")
+        assert earlier.end_offset == cut
+
+    async def test_the_next_runs_answer_with_the_same_text_is_never_taken(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The earlier run's final never arrives, and the next run answers with the
+        same text: written after the cut, that answer stays the next run's."""
+        from datetime import datetime, timedelta
+
+        client, session, _hooks = await self._waiting_then_next_prompt(
+            tmp_path, monkeypatch
+        )
+        later = (datetime.now(UTC) + timedelta(seconds=1)).isoformat()
+        session.write(
+            _assistant(
+                "m3",
+                _text("Done."),
+                ts=later,
+                usage={"input_tokens": 7, "output_tokens": 1},
+            )
+        )
+        # The waiting run reads the transcript before the next run's Stop.
+        monkeypatch.setattr(module, "_TRANSCRIPT_POLL_S", 0.05)
+        await asyncio.sleep(1.1)
+        await session.stop("Done.")
+        await _settle()
+        assert self._inputs_by_run(client) == [7, 10]
+
+
+class TestPermissionRuleToolsForJudges:
+    async def test_judges_see_the_tool_name_not_the_rule(self) -> None:
+        _client(_selecting("Bash"))
+        options = await _resolve(
+            _code_options(allowed_tools=["Bash(git status:*)", "Read"])
+        )
+        hooks = options.hooks["Stop"][-1].hooks[0].__self__
+        assert hooks._tracker.tools_available == ["Bash"]

@@ -2616,6 +2616,30 @@ class TestReviewFindings:
         await _settle()
         assert len(calls) == 1 and calls[0][0] - returned < 1.0
 
+    async def test_a_slow_reader_is_not_cut_short_by_the_abandonment_wait(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each read starts the wait again: a stream read for longer than
+        ``run_timeout_seconds`` after its run loop ended, with shorter gaps, still
+        holds the shadow until it completes."""
+        finished: list[float] = []
+
+        async def run(agent: Any, input: Any, **kwargs: Any) -> None:
+            result = Runner.run_streamed(agent, input, **kwargs)
+            assert result.run_loop_task is not None
+            stream = result.stream_events()
+            await stream.__anext__()  # reading when the run loop ends
+            await asyncio.wait([result.run_loop_task])
+            started = time.monotonic()
+            async for _event in stream:
+                await asyncio.sleep(0.05)
+            finished.append(time.monotonic())
+            assert finished[0] - started > 0.15
+
+        calls, _ = await self._handoff_run(monkeypatch, run, run_timeout_seconds=0.1)
+        await _settle()
+        assert len(calls) == 1 and calls[0][0] >= finished[0]
+
     async def test_an_abandoned_stream_settles_after_run_timeout_seconds(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

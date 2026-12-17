@@ -220,7 +220,7 @@ async def resolve_claude_agent_options(
                 setting_sources=options.setting_sources,
             ),
             tools_available=[
-                _bare_tool_name(t)
+                _bare_tool_name(_rule_tool(t))
                 for t in changes.get("allowed_tools", options.allowed_tools) or []
             ],
             system_prompt=_code_prompt_text(system_prompt),
@@ -696,6 +696,9 @@ class _RunState:
         self.last_message: str | None = None
         self.latest: list[dict[str, Any]] = []
         self.end_offset: int | None = None
+        #: When the session's next prompt cut the run, and the transcript it reads.
+        self.cut_ns: int | None = None
+        self.path: Any = None
         #: Set once the run is being ended as a success, so it ends once.
         self.finished = False
         self.lock = threading.Lock()
@@ -810,9 +813,11 @@ class _ResolvedClaudeHooks:
         otherwise when its wait finds it or runs out."""
         with self._stopping_lock:
             state = self._stopping.get(session_id)
-        if state is None or state.finished:
+        if state is None or state.finished or state.end_offset is not None:
+            # Cut once, at the first next prompt: a later prompt never widens it.
             return
         state.end_offset = offset
+        state.cut_ns = time.time_ns()
         consumed = self._consumed.setdefault(session_id, set())
         entries = _run_entries(path, state, state.last_message, consumed)
         if _has_final_turn(entries, state.last_message, consumed):
@@ -972,6 +977,7 @@ class _ResolvedClaudeHooks:
             # wait. The session's next prompt ends it too.
             state.last_message = last
             state.latest = entries
+            state.path = path
             with self._stopping_lock:
                 self._stopping[state.session_id] = state
             run.before_end = lambda: self._succeed(
@@ -1096,8 +1102,27 @@ class _ResolvedClaudeHooks:
         counted. Serialized: a fallback's cleanup on a worker thread and a hook on
         the loop may both read a run's turns, and *consumed* then counts each
         response once."""
+        self._settle_predecessor(state)
         with self._emit_lock:
             self._emit_turns_locked(state, entries, consumed)
+
+    def _settle_predecessor(self, state: _RunState) -> None:
+        """Before a run's turns are counted, the session's earlier run still
+        waiting past its cut takes its own final response, if it is there now: it
+        sits after this run's offset, and would otherwise be counted here."""
+        with self._stopping_lock:
+            earlier = self._stopping.get(state.session_id)
+        if (
+            earlier is None
+            or earlier is state
+            or earlier.finished
+            or earlier.end_offset is None
+        ):
+            return
+        consumed = self._consumed.setdefault(state.session_id, set())
+        entries = _run_entries(earlier.path, earlier, earlier.last_message, consumed)
+        if _has_final_turn(entries, earlier.last_message, consumed):
+            self._succeed(earlier, entries, earlier.last_message)
 
     def _emit_turns_locked(
         self, state: _RunState, entries: list[dict[str, Any]], consumed: set[str]
@@ -1190,32 +1215,46 @@ def _run_entries(
     entries = _read_entries(path, state.offset, state.end_offset)
     if state.end_offset is None or _has_final_turn(entries, last_message, consumed):
         return entries
-    return entries + _final_past_cut(path, state.end_offset, last_message, consumed)
+    return entries + _final_past_cut(
+        path, state.end_offset, last_message, consumed, state.cut_ns
+    )
 
 
 def _final_past_cut(
-    path: Any, end_offset: int, last_message: str | None, consumed: set[str]
+    path: Any,
+    end_offset: int,
+    last_message: str | None,
+    consumed: set[str],
+    cut_ns: int | None = None,
 ) -> list[dict[str, Any]]:
-    """The entries of the first response after *end_offset* that calls no tool and
-    whose text is *last_message*, ignoring whitespace, or ``[]``."""
+    """The entries of the run's final response written after *end_offset*, or
+    ``[]``. Only the first response after the cut can be it, since the next run's
+    own responses come after it: it must call no tool, hold *last_message*'s text
+    ignoring whitespace, and, when it carries a timestamp, not be later than the
+    cut (*cut_ns*). So the next run's answer is never taken, even with the same
+    text."""
     if last_message is None:
         return []
-    wanted = "".join(last_message.split())
-    by_id: dict[Any, list[dict[str, Any]]] = {}
+    first: list[dict[str, Any]] = []
     for entry in _assistants(_read_entries(path, end_offset), consumed):
-        by_id.setdefault(entry["message"].get("id"), []).append(entry)
-    for message_id, group in by_id.items():
-        if message_id is None:
-            continue
-        calls_tool = any(
-            isinstance(block, Mapping) and block.get("type") == "tool_use"
-            for entry in group
-            for block in entry["message"].get("content") or []
-        )
-        text = "".join(_entry_text(entry) for entry in group)
-        if not calls_tool and "".join(text.split()) == wanted:
-            return group
-    return []
+        message_id = entry["message"].get("id")
+        if first and first[0]["message"].get("id") != message_id:
+            break
+        first.append(entry)
+    if not first or first[0]["message"].get("id") is None:
+        return []
+    calls_tool = any(
+        isinstance(block, Mapping) and block.get("type") == "tool_use"
+        for entry in first
+        for block in entry["message"].get("content") or []
+    )
+    text = "".join(_entry_text(entry) for entry in first)
+    if calls_tool or "".join(text.split()) != "".join(last_message.split()):
+        return []
+    written = [_timestamp_ns(entry.get("timestamp")) for entry in first]
+    if cut_ns is not None and any(ns is not None and ns > cut_ns for ns in written):
+        return []
+    return first
 
 
 def _read_entries(
