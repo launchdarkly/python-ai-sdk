@@ -2007,3 +2007,44 @@ class TestPermissionRules:
         assert "Bash(git status:*)" not in options.disallowed_tools
         assert "Bash" not in options.tools
         assert await _deny_of(options, "Bash", tmp_path)
+
+
+class TestStoppingBookkeeping:
+    async def test_a_stopping_entry_gone_before_its_delete_still_ends_the_run(
+        self, tmp_path: Path
+    ) -> None:
+        """The session's next prompt may take a run's stopping entry while a
+        fallback is ending that run: the run still ends once, as a success."""
+        client = _client(_variation())
+        options = await _resolve()
+        session = Session(options, tmp_path)
+        await TestFinalResponseAfterStop()._run_to_stop(session)
+        hooks = options.hooks["Stop"][-1].hooks[0].__self__
+
+        class Racing(dict):  # type: ignore[type-arg]
+            def get(self, key: Any, default: Any = None) -> Any:
+                value = super().get(key, default)
+                super().pop(key, None)  # the next prompt took it meanwhile
+                return value
+
+        hooks._stopping = Racing(hooks._stopping)
+        for run in list(core._open_runs):
+            run.unfinished()
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert "$ld:ai:generation:error" not in names
+
+    async def test_ending_a_run_never_removes_a_later_runs_entry(
+        self, tmp_path: Path
+    ) -> None:
+        client = _client(_variation())
+        options = await _resolve()
+        session = Session(options, tmp_path)
+        await TestFinalResponseAfterStop()._run_to_stop(session)
+        hooks = options.hooks["Stop"][-1].hooks[0].__self__
+        (first,) = hooks._stopping.values()
+        later = object()
+        hooks._stopping[first.session_id] = later
+        first.run.unfinished()
+        assert hooks._stopping[first.session_id] is later
+        assert _names(client).count("$ld:ai:generation:success") == 1

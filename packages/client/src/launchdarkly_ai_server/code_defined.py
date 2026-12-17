@@ -290,8 +290,14 @@ async def _in_context(
 ) -> Any:
     """Runs *coro* in *context*, the request's context variables (the OpenTelemetry
     context among them), which ``run_coroutine_threadsafe`` would not carry over.
-    Cancelling this cancels *coro* too."""
-    return await asyncio.get_running_loop().create_task(coro, context=context)
+    Cancelling this cancels *coro* too: awaiting a task already passes a cancel on
+    to it, and it is cancelled here as well, so no path leaves it running."""
+    task = asyncio.get_running_loop().create_task(coro, context=context)
+    try:
+        return await task
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
 
 
 async def _wait_for_endings() -> None:

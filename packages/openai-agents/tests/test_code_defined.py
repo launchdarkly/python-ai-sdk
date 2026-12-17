@@ -2616,6 +2616,31 @@ class TestReviewFindings:
         await _settle()
         assert len(calls) == 1 and calls[0][0] - returned < 1.0
 
+    async def test_an_abandoned_stream_settles_after_run_timeout_seconds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The app reads one event and stops without closing the stream: once the
+        run loop has finished, the call settles ``run_timeout_seconds`` later, so
+        the shadow is not held for good."""
+        streams: list[Any] = []
+
+        async def run(agent: Any, input: Any, **kwargs: Any) -> None:
+            result = Runner.run_streamed(agent, input, **kwargs)
+            stream = result.stream_events()
+            streams.append(stream)  # kept open, never closed
+            await stream.__anext__()
+            assert result.run_loop_task is not None
+            await asyncio.wait([result.run_loop_task])
+
+        calls, returned = await self._handoff_run(
+            monkeypatch, run, run_timeout_seconds=0.2
+        )
+        await asyncio.sleep(0.1)
+        assert calls == []
+        await asyncio.sleep(0.3)
+        await _settle()
+        assert len(calls) == 1 and calls[0][0] - returned >= 0.15
+
     def test_a_run_sync_call_holds_shadows_until_it_returns(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

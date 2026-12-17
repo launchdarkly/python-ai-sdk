@@ -738,6 +738,9 @@ class _ResolvedClaudeHooks:
         #: Runs past their ``Stop`` whose final response is still being read, by
         #: session. The session's next prompt cuts the read at its own offset.
         self._stopping: dict[str, _RunState] = {}
+        #: Guards :attr:`_stopping`, which a fallback's cleanup on a worker thread
+        #: and the hooks on the loop both change.
+        self._stopping_lock = threading.Lock()
         #: Held while a run's turns are emitted (see :meth:`_emit_turns`).
         self._emit_lock = threading.Lock()
         #: Message ids already counted, per session, so a later prompt in the same
@@ -805,7 +808,8 @@ class _ResolvedClaudeHooks:
         plus its own final response if Claude Code writes that after the cut (found
         by its text). It ends now when that response is already there, and
         otherwise when its wait finds it or runs out."""
-        state = self._stopping.get(session_id)
+        with self._stopping_lock:
+            state = self._stopping.get(session_id)
         if state is None or state.finished:
             return
         state.end_offset = offset
@@ -968,7 +972,8 @@ class _ResolvedClaudeHooks:
             # wait. The session's next prompt ends it too.
             state.last_message = last
             state.latest = entries
-            self._stopping[state.session_id] = state
+            with self._stopping_lock:
+                self._stopping[state.session_id] = state
             run.before_end = lambda: self._succeed(
                 state, _run_entries(path, state, last, consumed), last
             )
@@ -1068,8 +1073,9 @@ class _ResolvedClaudeHooks:
             if state.finished:
                 return
             state.finished = True
-        if self._stopping.get(state.session_id) is state:
-            del self._stopping[state.session_id]
+        with self._stopping_lock:
+            if self._stopping.get(state.session_id) is state:
+                self._stopping.pop(state.session_id, None)
         run = state.run
         run.before_end = None
         run.before_end_timeout = None

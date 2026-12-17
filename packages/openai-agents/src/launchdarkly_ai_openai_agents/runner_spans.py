@@ -171,15 +171,31 @@ def _wrap_runner() -> None:
 def _settle_when_streamed(result: Any, call: _Call) -> None:
     """Settles *call* when the streamed run's stream completes: when the app's
     ``stream_events()`` iteration ends, once the run loop has finished. A run whose
-    stream nobody is reading settles when its run loop finishes."""
+    stream nobody is reading settles when its run loop finishes. A stream the app
+    stops reading without closing it settles ``run_timeout_seconds`` after the run
+    loop finished, so its judges and shadows are never held for good."""
     task = getattr(result, "run_loop_task", None)
     if task is None:
         call.settle()
         return
     reading = [0]
+    abandoned: list[Any] = []
 
     def settle_if_idle(*_: Any) -> None:
-        if reading[0] == 0 and task.done():
+        if not task.done():
+            return
+        if reading[0] == 0:
+            call.settle()
+            return
+        if abandoned or call.settled:
+            return
+        timeout = max(
+            (r.tracker.resolution.options.run_timeout_seconds for r in call.runs),
+            default=0.0,
+        )
+        try:
+            abandoned.append(task.get_loop().call_later(timeout, call.settle))
+        except Exception:  # pragma: no cover - defensive
             call.settle()
 
     original = result.stream_events

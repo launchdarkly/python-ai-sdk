@@ -1446,3 +1446,22 @@ class TestBugbotFindings:
             REQUEST_ID.reset(token)
         await _settle()
         assert seen == ["r-2"]
+
+
+class TestSdkLoopCancellation:
+    def test_cancelling_sdk_loop_work_cancels_the_work_itself(self) -> None:
+        started = threading.Event()
+        cancelled = threading.Event()
+
+        async def work() -> None:
+            started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        future = core._spawn_on_sdk_loop(work())
+        assert started.wait(3)
+        future.cancel()
+        assert cancelled.wait(3), "the work kept running after its future was cancelled"
