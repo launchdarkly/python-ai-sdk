@@ -38,7 +38,7 @@ asyncio.run(main())
 
 Entering the handler starts `opencode serve` and returns once it is healthy. The process stops when the context exits, after `config().stream()` returns. Put a wall-clock limit around `config().stream()`, not around the context. The handler yields AG-UI text and tool events. `config().stream()` yields `chunk` then `done`.
 
-For an `amazon-bedrock` model (provider Bedrock, or a `bedrock/...` model name), `model.region` (`us`, `global`, ...) is prepended to the model id as its cross-region inference-profile prefix, unless the id already has one or is an ARN. A config without a region is sent as configured.
+For an `amazon-bedrock` model (provider Bedrock, or a `bedrock/...` model name), `model.region` (`us`, `global`, ...) is prepended once, as the cross-region inference-profile prefix, to the whole model id (for a `bedrock/...` name, everything after the first `/`), unless that id already starts with a prefix or with `arn:`. A config without a region is sent as configured.
 
 ## Tools
 
