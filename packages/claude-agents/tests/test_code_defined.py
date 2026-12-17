@@ -2409,3 +2409,68 @@ class TestLinkedTranscriptRaces:
         await _settle()
         inputs = [v for n, _, v in _events(client) if n == "$ld:ai:tokens:input"]
         assert inputs == [18, 7]
+
+
+class TestNextPromptEntryAndPartialFinals:
+    _helpers = TestLinkedTranscripts()
+
+    async def test_the_next_prompt_written_first_is_not_the_runs_own_entry(
+        self, tmp_path: Path
+    ) -> None:
+        """The run's prompt was written before its hook and its final never came:
+        the next prompt is the first entry after the run's offset, and the answer
+        linked to it is the next run's."""
+        client = _client(_variation())
+        options = await _resolve()
+        session = Session(options, tmp_path)
+        session.write(_linked(_user("q1"), "u1", None))
+        session.prompt_id = "p1"
+        await session._ours("UserPromptSubmit")(
+            session._input("UserPromptSubmit", prompt="q1"), None, {}
+        )
+        await session.stop("Done.")
+        session.write(_linked(_user("q2"), "u2", "u1"))
+        session.prompt_id = "p2"
+        await session._ours("UserPromptSubmit")(
+            session._input("UserPromptSubmit", prompt="q2"), None, {}
+        )
+        session.write(
+            _linked(
+                _assistant(
+                    "m3",
+                    _text("Done."),
+                    ts=TestLinkedTranscripts._LATER,
+                    usage={"input_tokens": 7, "output_tokens": 1},
+                ),
+                "a3",
+                "u2",
+            )
+        )
+        await session.stop("Done.")
+        await _settle()
+        assert _names(client).count("$ld:ai:generation:success") == 2
+        runs = list(dict.fromkeys(d["runId"] for _, d, _ in _events(client)))
+        tokens = [
+            (d["runId"], v) for n, d, v in _events(client) if n == "$ld:ai:tokens:input"
+        ]
+        # The answer is counted on the next run, not the earlier one.
+        assert tokens == [(runs[1], 7)]
+
+    async def test_a_partly_written_unlinked_final_is_left_to_the_waiting_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(module, "_TRANSCRIPT_POLL_S", 0.3)
+        client = _client(_variation())
+        options = await _resolve()
+        session = Session(options, tmp_path)
+        await TestFinalResponseAfterStop()._run_to_stop(session)
+        await session.prompt("next", prompt_id="p2")
+        usage = {"input_tokens": 8, "output_tokens": 32}
+        session.write(_assistant("m2", _text("Do"), usage=usage))
+        hooks = options.hooks["Stop"][-1].hooks[0].__self__
+        (later,) = hooks._runs.values()
+        later.run.unfinished()  # a release or timeout of the next run
+        session.write(_assistant("m2", _text("ne."), usage=usage))
+        await _settle()
+        inputs = [v for n, _, v in _events(client) if n == "$ld:ai:tokens:input"]
+        assert inputs == [18]

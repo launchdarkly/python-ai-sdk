@@ -710,6 +710,10 @@ class _RunState:
         self.ended = threading.Event()
         #: When the wait after ``Stop`` for the final response ends.
         self.settle_deadline = 0.0
+        #: Whether the run's own prompt entry was already in the transcript at
+        #: ``UserPromptSubmit``, before :attr:`offset`, so it is not one of the
+        #: run's entries after it.
+        self.prompt_before_offset = False
         #: Set once the run is being ended as a success, so it ends once.
         self.finished = False
         self.lock = threading.Lock()
@@ -804,6 +808,7 @@ class _ResolvedClaudeHooks:
             if run is None:
                 return {}
             state = _RunState(run, key[0], prompt, offset)
+            state.prompt_before_offset = _ends_with_prompt(path, offset, prompt)
             state.key = key
             self._runs[key] = state
             # A fallback end (timeout, release, shutdown, exit) first reads the turns
@@ -1169,6 +1174,7 @@ class _ResolvedClaudeHooks:
                 earlier.path, earlier, earlier.last_message, consumed
             )
             claimed.update(e["message"].get("id") for e in final)
+            claimed.update(_partial_past_cut(earlier, consumed))
         if not claimed:
             return entries
         return [
@@ -1330,7 +1336,7 @@ def _final_past_cut(
     )
     parent = first[0].get("parentUuid")
     if isinstance(parent, str) and parent:
-        own = _entry_uuids(path, state.offset, state.end_offset, state.cut_prompt)
+        own = _entry_uuids(path, state)
         if own:
             if parent not in own:
                 return [], True
@@ -1345,27 +1351,75 @@ def _final_past_cut(
     return [], False
 
 
-def _entry_uuids(
-    path: Any, offset: int, end: int | None, next_prompt: str | None
-) -> set[str]:
-    """The ``uuid`` of every transcript entry of a run, between *offset* and *end*,
-    leaving out the next prompt's own entry when it was written before the cut: the
-    last user entry with its text, and never the run's first entry, which may be
-    the run's own prompt with the same text."""
-    entries = _read_entries(path, offset, end)
+def _partial_past_cut(state: _RunState, consumed: set[str]) -> set[Any]:
+    """The message id of a waiting run's final response still being written past
+    its cut in a transcript without links: the first response after the cut, while
+    the run's wait lasts, when it calls no tool and its text so far begins its
+    final message. A later run leaves it alone until the waiting run has ended."""
+    if (
+        state.end_offset is None
+        or state.last_message is None
+        or time.monotonic() >= state.settle_deadline
+    ):
+        return set()
+    first: list[dict[str, Any]] = []
+    for entry in _assistants(_read_entries(state.path, state.end_offset), consumed):
+        message_id = entry["message"].get("id")
+        if first and first[0]["message"].get("id") != message_id:
+            break
+        first.append(entry)
+    if not first or first[0].get("parentUuid"):
+        return set()
+    if any(
+        isinstance(block, Mapping) and block.get("type") == "tool_use"
+        for entry in first
+        for block in entry["message"].get("content") or []
+    ):
+        return set()
+    text = "".join("".join(_entry_text(entry) for entry in first).split())
+    if not "".join(state.last_message.split()).startswith(text):
+        return set()
+    return {first[0]["message"].get("id")}
+
+
+def _entry_uuids(path: Any, state: _RunState) -> set[str]:
+    """The ``uuid`` of every transcript entry of a waiting run, between its offset
+    and its cut, leaving out the next prompt's own entry when that was written
+    before the cut: the last user entry with the next prompt's text. That entry is
+    kept only when it can be the run's own prompt instead, which is when it is the
+    first entry, has the run's own prompt text, and the run's prompt was not
+    already written before its offset."""
+    entries = _read_entries(path, state.offset, state.end_offset)
+    next_prompt = state.cut_prompt
     skip = None
     if next_prompt is not None:
-        for index in range(len(entries) - 1, 0, -1):
+        for index in range(len(entries) - 1, -1, -1):
             entry = entries[index]
             if entry.get("type") == "user" and _entry_text(entry) == next_prompt:
                 skip = index
                 break
+        own_prompt_here = (
+            skip == 0 and not state.prompt_before_offset and state.prompt == next_prompt
+        )
+        if own_prompt_here:
+            skip = None
     uuids: set[str] = set()
     for index, entry in enumerate(entries):
         uuid = entry.get("uuid")
         if index != skip and isinstance(uuid, str) and uuid:
             uuids.add(uuid)
     return uuids
+
+
+def _ends_with_prompt(path: Any, offset: int, prompt: str | None) -> bool:
+    """Whether the transcript before *offset* ends with a user entry holding
+    *prompt*: Claude Code wrote the run's prompt before ``UserPromptSubmit``."""
+    if prompt is None or offset <= 0:
+        return False
+    start = max(0, offset - 65536)
+    tail = _read_entries(path, start, offset)
+    users = [e for e in tail if e.get("type") == "user"]
+    return bool(users) and tail[-1] is users[-1] and _entry_text(users[-1]) == prompt
 
 
 def _read_entries(
