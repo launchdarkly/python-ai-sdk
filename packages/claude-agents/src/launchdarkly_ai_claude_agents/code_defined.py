@@ -98,10 +98,14 @@ from .spans import (
 
 logger = logging.getLogger("launchdarkly_ai_claude_agents.code_defined")
 
-#: How long after ``Stop`` the transcript is re-read for the run's final model turn.
-#: Inside the core's 2-second wait at ``shutdown()``, so a ``shutdown()`` during it
-#: still ends the run as a success.
-_TRANSCRIPT_SETTLE_S = 1.5
+#: How long after ``Stop`` the transcript is re-read for the run's final model turn:
+#: Claude Code has been seen to write it up to about 5 seconds late. The run is
+#: marked ending for this long (plus a margin), so a ``shutdown()`` or process exit
+#: during it still ends the run as a success with that turn. Independent of the
+#: core's 2-second bound on other fallbacks.
+_TRANSCRIPT_SETTLE_S = 5.0
+#: The margin on that bound for ``shutdown()``, exit and a later run's wait.
+_SETTLE_MARGIN_S = 0.5
 #: How often it is re-read in that window.
 _TRANSCRIPT_POLL_S = 0.05
 
@@ -704,6 +708,8 @@ class _RunState:
         #: Set once the run has ended as a success after its ``Stop``: a later run
         #: of the session waits for it before it counts its own turns.
         self.ended = threading.Event()
+        #: When the wait after ``Stop`` for the final response ends.
+        self.settle_deadline = 0.0
         #: Set once the run is being ended as a success, so it ends once.
         self.finished = False
         self.lock = threading.Lock()
@@ -837,7 +843,7 @@ class _ResolvedClaudeHooks:
         to end, each within its own bounded wait, before a later run counts its
         turns: an earlier run's late final response sits past the later run's
         offset. Bounded here too, in case a read failed midway."""
-        deadline = time.monotonic() + _TRANSCRIPT_SETTLE_S + 0.5
+        deadline = time.monotonic() + _TRANSCRIPT_SETTLE_S + _SETTLE_MARGIN_S
         while True:
             with self._stopping_lock:
                 waiting = [
@@ -1007,13 +1013,14 @@ class _ResolvedClaudeHooks:
             state.last_message = last
             state.latest = entries
             state.path = path
+            state.settle_deadline = time.monotonic() + _TRANSCRIPT_SETTLE_S
             with self._stopping_lock:
                 self._stopping.setdefault(state.session_id, []).append(state)
             run.before_end = lambda: self._succeed(
-                state, _run_entries(path, state, last, consumed)[0], last
+                state, _read_until_complete(path, state, last, consumed), last
             )
             run.before_end_timeout = lambda: self._succeed(state, state.latest, last)
-            run.ending()
+            run.ending(within=_TRANSCRIPT_SETTLE_S + _SETTLE_MARGIN_S)
             _spawn(self._finish_from_transcript(state, path, last))
         except Exception:
             logger.warning("Code-defined tracking failed in Stop", exc_info=True)
@@ -1110,12 +1117,6 @@ class _ResolvedClaudeHooks:
             if state.finished:
                 return
             state.finished = True
-        with self._stopping_lock:
-            waiting = self._stopping.get(state.session_id)
-            if waiting is not None and state in waiting:
-                waiting.remove(state)
-                if not waiting:
-                    self._stopping.pop(state.session_id, None)
         run = state.run
         run.before_end = None
         run.before_end_timeout = None
@@ -1128,7 +1129,15 @@ class _ResolvedClaudeHooks:
         except Exception:
             logger.warning("Could not read the run's transcript", exc_info=True)
         run.succeed(output, judge_output=output is not None)
+        # Only now, with its turns counted: a later run waiting for it, or leaving
+        # its final out, sees it as waiting until then.
         state.ended.set()
+        with self._stopping_lock:
+            waiting = self._stopping.get(state.session_id)
+            if waiting is not None and state in waiting:
+                waiting.remove(state)
+                if not waiting:
+                    self._stopping.pop(state.session_id, None)
 
     def _emit_turns(
         self, state: _RunState, entries: list[dict[str, Any]], consumed: set[str]
@@ -1137,8 +1146,40 @@ class _ResolvedClaudeHooks:
         counted. Serialized: a fallback's cleanup on a worker thread and a hook on
         the loop may both read a run's turns, and *consumed* then counts each
         response once."""
+        entries = self._without_earlier_finals(state, entries, consumed)
         with self._emit_lock:
             self._emit_turns_locked(state, entries, consumed)
+
+    def _without_earlier_finals(
+        self, state: _RunState, entries: list[dict[str, Any]], consumed: set[str]
+    ) -> list[dict[str, Any]]:
+        """*entries* without the final response of an earlier run of the session
+        that is still waiting past its cut (:func:`_final_past_cut`). It sits after
+        this run's offset, and every path that counts this run's turns, a fallback
+        or a superseded run included, leaves it to that run."""
+        with self._stopping_lock:
+            waiting = [
+                s
+                for s in self._stopping.get(state.session_id, ())
+                if s is not state and not s.ended.is_set() and s.end_offset is not None
+            ]
+        claimed: set[Any] = set()
+        for earlier in waiting:
+            final, _complete = _final_past_cut(
+                earlier.path, earlier, earlier.last_message, consumed
+            )
+            claimed.update(e["message"].get("id") for e in final)
+        if not claimed:
+            return entries
+        return [
+            e
+            for e in entries
+            if not (
+                e.get("type") == "assistant"
+                and isinstance(e.get("message"), Mapping)
+                and e["message"].get("id") in claimed
+            )
+        ]
 
     def _emit_turns_locked(
         self, state: _RunState, entries: list[dict[str, Any]], consumed: set[str]
@@ -1203,7 +1244,7 @@ async def _settled_entries(
     """The run's transcript entries, once its final turn is written, the session's
     next prompt has cut them, or the wait is over. Each read is kept on *state*, for
     a fallback that cannot wait."""
-    deadline = time.monotonic() + _TRANSCRIPT_SETTLE_S
+    deadline = state.settle_deadline or time.monotonic() + _TRANSCRIPT_SETTLE_S
     while True:
         entries, complete = _run_entries(path, state, last_message, consumed)
         if state.finished:
@@ -1219,6 +1260,22 @@ async def _settled_entries(
             )
             return entries
         await asyncio.sleep(_TRANSCRIPT_POLL_S)
+
+
+def _read_until_complete(
+    path: Any, state: _RunState, last_message: str | None, consumed: set[str]
+) -> list[dict[str, Any]]:
+    """For a fallback during the wait after ``Stop``, on its worker thread: re-reads
+    the run's entries until they are complete or the wait is over, keeping each read
+    on *state* for a fallback that cannot wait that long."""
+    while True:
+        entries, complete = _run_entries(path, state, last_message, consumed)
+        if state.finished:
+            return entries
+        state.latest = entries
+        if complete or time.monotonic() >= state.settle_deadline:
+            return entries
+        time.sleep(_TRANSCRIPT_POLL_S)
 
 
 def _run_entries(
@@ -1292,19 +1349,22 @@ def _entry_uuids(
     path: Any, offset: int, end: int | None, next_prompt: str | None
 ) -> set[str]:
     """The ``uuid`` of every transcript entry of a run, between *offset* and *end*,
-    leaving out the next prompt's own entry when it was written before the cut."""
+    leaving out the next prompt's own entry when it was written before the cut: the
+    last user entry with its text, and never the run's first entry, which may be
+    the run's own prompt with the same text."""
+    entries = _read_entries(path, offset, end)
+    skip = None
+    if next_prompt is not None:
+        for index in range(len(entries) - 1, 0, -1):
+            entry = entries[index]
+            if entry.get("type") == "user" and _entry_text(entry) == next_prompt:
+                skip = index
+                break
     uuids: set[str] = set()
-    for entry in _read_entries(path, offset, end):
+    for index, entry in enumerate(entries):
         uuid = entry.get("uuid")
-        if not isinstance(uuid, str) or not uuid:
-            continue
-        if (
-            next_prompt is not None
-            and entry.get("type") == "user"
-            and _entry_text(entry) == next_prompt
-        ):
-            continue
-        uuids.add(uuid)
+        if index != skip and isinstance(uuid, str) and uuid:
+            uuids.add(uuid)
     return uuids
 
 

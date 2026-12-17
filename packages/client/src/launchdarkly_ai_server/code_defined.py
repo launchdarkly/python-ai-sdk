@@ -203,8 +203,10 @@ _sdk_loop_lock = threading.Lock()
 #: Work submitted to the SDK's loop, for ``shutdown()``.
 _sdk_futures: set[Any] = set()
 #: How long ``shutdown()`` waits for runs a package is still ending (see
-#: :meth:`_Run.ending`) before it ends them as a fallback.
+#: :meth:`_Run.ending`) before it ends them as a fallback, unless the package gave
+#: the run a longer bound, capped at :data:`_ENDING_MAX_WAIT_S`.
 _ENDING_WAIT_S = 2.0
+_ENDING_MAX_WAIT_S = 10.0
 #: How often it checks in that wait.
 _ENDING_POLL_S = 0.05
 #: How long the end-of-run fallback waits for a run's :attr:`_Run.before_end`
@@ -301,12 +303,19 @@ async def _in_context(
 
 
 async def _wait_for_endings() -> None:
-    """Waits, for up to :data:`_ENDING_WAIT_S`, for the runs a package is ending, so
-    ``shutdown()`` reports them as they end and not as unfinished. Polls, so a run
-    ending on another thread's loop is waited for too."""
-    deadline = time.monotonic() + _ENDING_WAIT_S
-    while any(run.is_ending for run in list(_open_runs)):
-        if time.monotonic() >= deadline:
+    """Waits for the runs a package is ending, each up to its own bound (see
+    :meth:`_Run.ending`), so ``shutdown()`` reports them as they end and not as
+    unfinished. Polls, so a run ending on another thread's loop is waited for too."""
+    start = time.monotonic()
+    cap = start + _ENDING_MAX_WAIT_S
+    while True:
+        now = time.monotonic()
+        waiting = [
+            run
+            for run in list(_open_runs)
+            if run.is_ending and now < max(run.ending_deadline, start + _ENDING_WAIT_S)
+        ]
+        if not waiting or now >= cap:
             return
         await asyncio.sleep(_ENDING_POLL_S)
 
@@ -338,7 +347,7 @@ def _at_exit() -> None:
     if not _open_runs:
         return
     for run in list(_open_runs):
-        run.unfinished()
+        run.unfinished(wait_ending=True)
     _open_runs.clear()
     client = _existing_client()
     if client is None:
@@ -1084,8 +1093,10 @@ class _Run:
         self._before_end_worker: threading.Thread | None = None
         self._before_end_deadline = 0.0
         self._before_end_lock = threading.Lock()
-        #: Set by :meth:`ending`: the package is reading the run's last signals.
+        #: Set by :meth:`ending`: the package is reading the run's last signals,
+        #: until this deadline.
         self._ending = False
+        self.ending_deadline = 0.0
         #: Set by :meth:`hold_after_success`: judges and shadows wait for it.
         self._run_returned: asyncio.Event | None = None
         #: Whether that wait is capped at ``run_timeout_seconds``.
@@ -1374,7 +1385,7 @@ class _Run:
         except Exception:
             logger.warning("Could not end a code-defined run", exc_info=True)
 
-    def unfinished(self) -> None:
+    def unfinished(self, *, wait_ending: bool = False) -> None:
         """The end-of-run fallback: a run that started and never reported
         success did not succeed. First runs :attr:`before_end`, through which a
         package reads the turns the run completed (Claude reads its transcript), so the
@@ -1382,10 +1393,15 @@ class _Run:
         ERROR and ``error.type`` ``run_unfinished`` (``tool_error`` on an open
         ``execute_tool`` span), and tracks the error, the duration up to the last
         framework signal and the tokens spent, once. A noted :attr:`pending_error` is
-        reported instead, with its own ``error.type``."""
+        reported instead, with its own ``error.type``. *wait_ending* is for process
+        exit, which nothing else will wait for: a run the package is still ending
+        gives its :attr:`before_end` up to the bound :meth:`ending` set."""
         if self.ended:
             return
-        self._run_before_end()
+        wait = _BEFORE_END_WAIT_S
+        if wait_ending and self.is_ending:
+            wait = max(wait, self.ending_deadline - time.monotonic())
+        self._run_before_end(wait)
         if self.pending_error is not None:
             self.fail(self.pending_error)
             return
@@ -1414,20 +1430,27 @@ class _Run:
         except Exception:
             logger.warning("Could not end a code-defined run", exc_info=True)
 
-    def ending(self) -> None:
+    def ending(self, within: float | None = None) -> None:
         """Says the package has seen the run end and is reading its last signals,
-        such as a response Claude Code writes after its ``Stop`` hook. ``shutdown()``
-        then waits for the run to end, for at most :data:`_ENDING_WAIT_S`, before
-        it ends the run as a fallback. A fallback that cannot wait (a timeout, a
-        release, process exit) still ends it through :attr:`before_end`."""
+        such as a response Claude Code writes after its ``Stop`` hook, for up to
+        *within* seconds (:data:`_ENDING_WAIT_S` when not given, capped at
+        :data:`_ENDING_MAX_WAIT_S`). ``shutdown()`` then waits that long for the run
+        to end before it ends the run as a fallback, and process exit gives its
+        :attr:`before_end` that long. A fallback that cannot wait (a timeout, a
+        release) still ends it through :attr:`before_end`, within
+        :data:`_BEFORE_END_WAIT_S`."""
         if not self.ended:
             self._ending = True
+            bound = _ENDING_WAIT_S if within is None else within
+            self.ending_deadline = time.monotonic() + min(
+                max(bound, 0.0), _ENDING_MAX_WAIT_S
+            )
 
     @property
     def is_ending(self) -> bool:
         return self._ending and not self.ended
 
-    def _run_before_end(self) -> None:
+    def _run_before_end(self, wait: float = _BEFORE_END_WAIT_S) -> None:
         """Runs :attr:`before_end` once, on a worker thread, for at most
         :data:`_BEFORE_END_WAIT_S`: a cleanup that hangs must not hold up the timer,
         ``shutdown()`` or the exit hook. A fallback that lands while it runs waits
@@ -1457,7 +1480,7 @@ class _Run:
                     daemon=True,
                 )
                 self._before_end_worker = worker
-                self._before_end_deadline = time.monotonic() + _BEFORE_END_WAIT_S
+                self._before_end_deadline = time.monotonic() + wait
                 worker.start()
         worker.join(max(0.0, self._before_end_deadline - time.monotonic()))
         if not worker.is_alive():
@@ -1465,9 +1488,8 @@ class _Run:
         with self._before_end_lock:
             on_timeout, self.before_end_timeout = self.before_end_timeout, None
         logger.warning(
-            "Reading a run's completed turns took longer than %ss; ending the run "
-            "with what it has",
-            _BEFORE_END_WAIT_S,
+            "Reading a run's completed turns took longer than its wait; ending the "
+            "run with what it has"
         )
         if on_timeout is not None:
             try:

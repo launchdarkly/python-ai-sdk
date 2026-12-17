@@ -107,6 +107,9 @@ def _reset() -> Iterator[None]:
 #: The real bound of the max-turns transcript wait, before the fixture below shortens
 #: it. ``test_the_real_two_second_bound`` runs with it.
 REAL_MAX_TURNS_SETTLE_S = module._MAX_TURNS_SETTLE_S
+#: The real bound of the wait after ``Stop`` for the final response, before the
+#: fixture below shortens it.
+REAL_TRANSCRIPT_SETTLE_S = module._TRANSCRIPT_SETTLE_S
 
 
 @pytest.fixture(autouse=True)
@@ -114,6 +117,8 @@ def _short_max_turns_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     """Most runs here write a tool's response after its hook, or never, so the
     max-turns check would wait out its full bound; a short one keeps the suite fast."""
     monkeypatch.setattr(module, "_MAX_TURNS_SETTLE_S", 0.2)
+    # The 5-second wait after Stop, shortened the same way.
+    monkeypatch.setattr(module, "_TRANSCRIPT_SETTLE_S", 1.0)
 
 
 @pytest.fixture
@@ -881,30 +886,77 @@ class TestFinalResponseAfterStop:
         assert "$ld:ai:generation:error" not in names
         assert self._tokens(client)["$ld:ai:tokens:input"] == 10
 
-    async def test_the_wait_for_the_final_turn_is_one_and_a_half_seconds(
-        self, tmp_path: Path
+    async def test_the_wait_for_the_final_turn_is_five_seconds(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A final response written 1 s after ``Stop`` is still counted, and one that
-        never arrives ends the run as a success once the 1.5 s wait is over."""
-        assert module._TRANSCRIPT_SETTLE_S == 1.5
+        """With the shipped bound, a final response written 4 s after ``Stop`` is
+        still counted."""
+        assert REAL_TRANSCRIPT_SETTLE_S == 5.0
+        monkeypatch.setattr(module, "_TRANSCRIPT_SETTLE_S", REAL_TRANSCRIPT_SETTLE_S)
         client = _client(_variation())
         session = Session(await _resolve(), tmp_path)
         await self._run_to_stop(session)
-        asyncio.get_running_loop().call_later(1.0, self._write_final, session)
-        await asyncio.sleep(0.9)
+        asyncio.get_running_loop().call_later(4.0, self._write_final, session)
+        await asyncio.sleep(3.8)
         assert "$ld:ai:generation:success" not in _names(client)
         await _settle()
         assert self._tokens(client)["$ld:ai:tokens:input"] == 18
 
+    async def test_a_final_that_never_comes_ends_the_run_once_the_wait_is_over(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Under the shortened bound of this suite: the run ends as a success with
+        the turns read so far, logged at debug."""
+        bound = module._TRANSCRIPT_SETTLE_S
         client = _client(_variation())
-        other = Session(await _resolve(), tmp_path, "s2")
-        await self._run_to_stop(other)
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
         stopped = time.monotonic()
-        await asyncio.sleep(1.3)
+        await asyncio.sleep(bound - 0.2)
         assert "$ld:ai:generation:success" not in _names(client)
-        await _settle()
-        assert 1.5 <= time.monotonic() - stopped < 2.0
+        with caplog.at_level(logging.DEBUG):
+            await _settle()
+        assert bound <= time.monotonic() - stopped < bound + 0.5
         assert _names(client).count("$ld:ai:generation:success") == 1
+        assert self._tokens(client)["$ld:ai:tokens:input"] == 10
+        assert any(
+            "did not show the run's final turn" in r.message for r in caplog.records
+        )
+
+    async def test_shutdown_waits_past_two_seconds_for_the_final_turn(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``shutdown()`` during the wait waits for the run's own bound, not the
+        core's 2 seconds, and the run ends as a success with its final turn."""
+        monkeypatch.setattr(module, "_TRANSCRIPT_SETTLE_S", REAL_TRANSCRIPT_SETTLE_S)
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
+        asyncio.get_running_loop().call_later(2.6, self._write_final, session)
+        at_flush: list[str] = []
+        client.flush.side_effect = lambda: at_flush.extend(_names(client))
+        await shutdown()
+        assert "$ld:ai:generation:success" in at_flush
+        assert "$ld:ai:generation:error" not in at_flush
+        assert self._tokens(client)["$ld:ai:tokens:input"] == 18
+
+    async def test_process_exit_waits_past_two_seconds_for_the_final_turn(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import threading
+
+        monkeypatch.setattr(module, "_TRANSCRIPT_SETTLE_S", REAL_TRANSCRIPT_SETTLE_S)
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
+        writer = threading.Timer(2.6, self._write_final, args=(session,))
+        writer.start()
+        core._at_exit()
+        writer.join()
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert "$ld:ai:generation:error" not in names
+        assert self._tokens(client)["$ld:ai:tokens:input"] == 18
 
     async def test_the_next_prompt_cuts_the_wait(self, tmp_path: Path) -> None:
         """The session's next prompt ends a run whose final response is already
@@ -2256,3 +2308,104 @@ class TestLinkedTranscripts:
         assert names.count("$ld:ai:generation:success") == 1
         assert names.count("$ld:ai:generation:error") == 1
         assert self._inputs(client) == [18]
+
+
+class TestLinkedTranscriptRaces:
+    _helpers = TestLinkedTranscripts()
+
+    def _hooks(self, options: Any) -> Any:
+        return options.hooks["Stop"][-1].hooks[0].__self__
+
+    async def test_a_repeated_prompt_keeps_the_runs_own_prompt_entry(
+        self, tmp_path: Path
+    ) -> None:
+        """The next prompt has the same text as the run's own: the run's own
+        prompt entry still counts as its own, so a late final linked to it is the
+        run's."""
+        client = _client(_variation())
+        options = await _resolve()
+        session = Session(options, tmp_path)
+        session.prompt_id = "p1"
+        await session._ours("UserPromptSubmit")(
+            session._input("UserPromptSubmit", prompt="again"), None, {}
+        )
+        session.write(_linked(_user("again"), "u1", None))
+        session.write(
+            _linked(
+                _assistant("m1", _text("thinking it over"), usage={"input_tokens": 5}),
+                "a1",
+                "u1",
+            )
+        )
+        await session.stop("Done.")
+        session.prompt_id = "p2"
+        await session._ours("UserPromptSubmit")(
+            session._input("UserPromptSubmit", prompt="again"), None, {}
+        )
+        session.write(_linked(_user("again"), "u2", "u1"))
+        session.write(
+            _linked(
+                _assistant(
+                    "m2", _text("Done."), usage={"input_tokens": 8, "output_tokens": 1}
+                ),
+                "a2",
+                "u1",
+            )
+        )
+        self._helpers._next_answer(session)
+        await session.stop("second")
+        await _settle()
+        # The earlier run: its first response (5) and its late final (8).
+        assert self._helpers._inputs(client) == [7, 13]
+
+    async def test_a_fallback_on_the_next_run_leaves_the_late_final_alone(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(module, "_TRANSCRIPT_POLL_S", 0.5)
+        client = _client(_variation())
+        options = await _resolve()
+        session = Session(options, tmp_path)
+        await self._helpers._run_to_stop(session)
+        await session.prompt("next", prompt_id="p2")
+        self._helpers._late_final(session)
+        self._helpers._next_answer(session)
+        (later,) = self._hooks(options)._runs.values()
+        later.run.unfinished()  # a release or timeout of the next run
+        await _settle()
+        assert sorted(
+            v for n, _, v in _events(client) if n == "$ld:ai:tokens:input"
+        ) == [
+            7,
+            18,
+        ]
+
+    async def test_a_later_run_waits_until_the_earlier_runs_turns_are_counted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import threading
+
+        monkeypatch.setattr(module, "_TRANSCRIPT_POLL_S", 0.5)
+        client = _client(_variation())
+        options = await _resolve()
+        session = Session(options, tmp_path)
+        await self._helpers._run_to_stop(session)
+        await session.prompt("next", prompt_id="p2")
+        self._helpers._late_final(session)
+        self._helpers._next_answer(session)
+        hooks = self._hooks(options)
+        ((earlier,),) = hooks._stopping.values()
+        record = module.InferenceSpans.record
+
+        def slow(self: Any, *args: Any) -> Any:
+            time.sleep(0.1)
+            return record(self, *args)
+
+        monkeypatch.setattr(module.InferenceSpans, "record", slow)
+        fallback = threading.Thread(target=earlier.run.unfinished)
+        fallback.start()
+        await asyncio.sleep(0.05)  # the fallback is counting the earlier run's turns
+        await session.stop("second")
+        fallback.join()
+        await _settle()
+        inputs = [v for n, _, v in _events(client) if n == "$ld:ai:tokens:input"]
+        assert inputs == [18, 7]
