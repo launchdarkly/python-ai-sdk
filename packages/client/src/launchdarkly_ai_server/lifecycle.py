@@ -11,7 +11,7 @@ from typing import Any
 
 from .sdk_info import flush_ai_sdk_info, reset_ai_sdk_info
 from .sdk_usage import flush_sdk_usage, report_usage, reset_sdk_usage
-from .shutdown_hooks import run_shutdown_hooks
+from .shutdown_hooks import run_shutdown_hooks, run_shutdown_waits
 from .types import InitClientOptions, LDClientInterface, SDKOptions
 from .utils import model_stamps_from_meta
 
@@ -606,7 +606,8 @@ async def shutdown() -> None:
 
     Also runs the registered shutdown hooks, which clear feature state such as
     the configured skill store, and restores process-wide SDK defaults from
-    ``configure``.
+    ``configure``. First it waits, for at most two seconds, for work a feature
+    is finishing, such as a run whose last signals are still being read.
 
     When telemetry was running, this also releases the process-global tracer
     provider so a later ``init_client`` can install its own — see
@@ -615,9 +616,10 @@ async def shutdown() -> None:
     global _client, _attempt, _generation, _tracer_provider, _owns_otel_globals
     global _sdk_options, _ai_invoked
 
+    await run_shutdown_waits()
     run_shutdown_hooks()
 
-    # Null the singleton before any awaits so a second call is a no-op.
+    # Null the singleton before awaiting the client so a second call is a no-op.
     # Dropping the attempt abandons one still connecting: it closes the client
     # it builds instead of adopting it after this shutdown.
     # Options reset even when no client was initialized: configure() does not

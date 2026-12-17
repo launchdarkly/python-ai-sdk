@@ -268,6 +268,7 @@ def _assistant(
     output_tokens: int = 5,
     model: str = "claude-haiku-4-5-20251001",
     ts: str = "2026-12-10T10:00:01.000Z",
+    usage: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     return {
         "type": "assistant",
@@ -278,7 +279,8 @@ def _assistant(
             "role": "assistant",
             "content": [block],
             "stop_reason": None,
-            "usage": {
+            "usage": usage
+            or {
                 "input_tokens": 3,
                 "cache_read_input_tokens": 100,
                 "cache_creation_input_tokens": 7,
@@ -706,6 +708,23 @@ class TestTracking:
         output = [v for n, _, v in _events(client) if n == "$ld:ai:tokens:output"]
         assert output == [14]
 
+    async def test_a_linked_run_names_the_codes_model(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        # The variation says claude-haiku-4-5. The code runs claude-sonnet-4-5.
+        client = _client(_variation())
+        session = Session(
+            await _resolve(_code_options(model="claude-sonnet-4-5")), tmp_path
+        )
+        await session.prompt("hi")
+        session.write(_assistant("m", _text("ok")))
+        await session.stop("ok")
+        await _settle()
+        assert {d["modelName"] for _, d, _ in _events(client)} == {"claude-sonnet-4-5"}
+        (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        assert root.attributes["gen_ai.request.model"] == "claude-sonnet-4-5"
+        assert root.attributes["gen_ai.response.model"] == "claude-sonnet-4-5"
+
     async def test_two_prompts_in_one_session_are_two_runs(
         self, tmp_path: Path
     ) -> None:
@@ -782,6 +801,105 @@ class TestTracking:
         session.write(_assistant("m", _text("ok")))
         assert await session.stop("ok") == {}
         await _settle()
+
+
+class TestFinalResponseAfterStop:
+    """Claude Code 2.1.220 (Agent SDK 0.3.220) fires ``Stop``, then writes the final
+    response to the transcript."""
+
+    async def _run_to_stop(self, session: Session) -> None:
+        await session.prompt("Use the tool, then say done.")
+        session.write(
+            _assistant(
+                "m1",
+                _tool_use("t1", "mcp__tools__lookup", {"q": "x"}),
+                model="claude-haiku-4-5",
+                usage={"input_tokens": 10, "output_tokens": 132},
+            )
+        )
+        await session.tool("mcp__tools__lookup", "t1", {"q": "x"}, "found")
+        await session.stop("Done.")
+
+    def _write_final(self, session: Session) -> None:
+        session.write(
+            _assistant(
+                "m2",
+                _text("Done."),
+                model="claude-haiku-4-5",
+                ts="2026-12-10T10:00:03.000Z",
+                usage={"input_tokens": 8, "output_tokens": 32},
+            )
+        )
+
+    def _tokens(self, client: MagicMock) -> dict[str, Any]:
+        return {n: v for n, _, v in _events(client) if n.startswith("$ld:ai:tokens:")}
+
+    async def test_the_final_turn_written_after_the_hook_returns_is_counted(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
+        # The hook has returned, and the run waits for the final response.
+        assert "$ld:ai:generation:success" not in _names(client)
+        self._write_final(session)
+        await _settle()
+
+        assert _names(client).count("$ld:ai:generation:success") == 1
+        # Both responses: 10 + 8 in and 132 + 32 out, not only the one before Stop.
+        tokens = self._tokens(client)
+        assert tokens["$ld:ai:tokens:input"] == 18
+        assert tokens["$ld:ai:tokens:output"] == 164
+        spans = exporter.get_finished_spans()
+        (root,) = _by_name(spans, "invoke_agent")
+        chats = [
+            s
+            for s in _by_name(spans, "chat ")
+            if s.parent is not None and s.parent.span_id == root.context.span_id
+        ]
+        assert len(chats) == 2
+
+    async def test_a_final_turn_that_never_arrives_ends_as_a_success(
+        self, tmp_path: Path
+    ) -> None:
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
+        await _settle()
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert "$ld:ai:generation:error" not in names
+        assert self._tokens(client)["$ld:ai:tokens:input"] == 10
+
+    async def test_shutdown_during_the_wait_ends_it_as_a_success(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        session = Session(await _resolve(run_timeout_seconds=600), tmp_path)
+        await self._run_to_stop(session)
+        asyncio.get_running_loop().call_later(0.03, self._write_final, session)
+        at_flush: list[str] = []
+        client.flush.side_effect = lambda: at_flush.extend(_names(client))
+        await shutdown()
+        assert "$ld:ai:generation:success" in at_flush
+        assert "$ld:ai:generation:error" not in at_flush
+        assert self._tokens(client)["$ld:ai:tokens:input"] == 18
+        (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        assert root.status.status_code == StatusCode.OK
+
+    async def test_process_exit_during_the_wait_ends_it_as_a_success(
+        self, tmp_path: Path
+    ) -> None:
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
+        core._at_exit()
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert "$ld:ai:generation:error" not in names
+        assert self._tokens(client)["$ld:ai:tokens:input"] == 10
+        await _settle()
+        assert _names(client).count("$ld:ai:generation:success") == 1
 
 
 class TestEndOfRunFallback:

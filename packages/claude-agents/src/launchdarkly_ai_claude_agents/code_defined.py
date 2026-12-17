@@ -12,11 +12,15 @@ the application's own for each event, that track each run:
   transcript (``transcript_path``): one ``chat`` span and one usage per Anthropic
   response, grouped by message id, skipping ``<synthetic>`` messages.
 
-Measured against the pinned Agent SDK (bundled Claude Code 2.1.316): when ``Stop`` fires,
-the transcript does not yet hold the run's final model turn, which the CLI writes after
-the hook returns. So the run is not ended inside the hook: a background task re-reads
-the transcript until the final turn (the ``last_assistant_message`` the hook reports) is
-there, for up to :data:`_TRANSCRIPT_SETTLE_S`, and then ends the run.
+Measured against the pinned Agent SDK (bundled Claude Code 2.1.316), and on Claude Code
+2.1.220 (Agent SDK 0.3.220): when ``Stop`` fires, the transcript may not yet hold the
+run's final model turn, which the CLI writes after the hook returns. So when the final
+turn is not there, the hook returns at once and a background task re-reads the
+transcript until it is (a response that calls no tool and holds the
+``last_assistant_message`` the hook reports), for up to :data:`_TRANSCRIPT_SETTLE_S`,
+and then ends the run as a success with the turns it has. ``shutdown()`` during that
+wait waits for it; a fallback that cannot wait ends the run as a success with the turns
+written so far.
 
 ``StopFailure`` is the failure signal: Claude Code fires it when a turn ends in an API
 error, with an ``error`` code and ``error_details``, and the run fails at once with that
@@ -94,7 +98,9 @@ from .spans import (
 logger = logging.getLogger("launchdarkly_ai_claude_agents.code_defined")
 
 #: How long after ``Stop`` the transcript is re-read for the run's final model turn.
-_TRANSCRIPT_SETTLE_S = 5.0
+#: Inside the core's 2-second wait at ``shutdown()``, so a ``shutdown()`` during it
+#: still ends the run as a success.
+_TRANSCRIPT_SETTLE_S = 1.5
 #: How often it is re-read in that window.
 _TRANSCRIPT_POLL_S = 0.05
 
@@ -875,17 +881,24 @@ class _ResolvedClaudeHooks:
             state = self._runs.pop(_hook_key(input_data), None)
             if state is None or state.run.ended:
                 return {}
-            state.run.signal()
+            run = state.run
+            run.signal()
             last = input_data.get("last_assistant_message")
-            # Not awaited: the final turn reaches the transcript only after this hook
-            # returns, and the hook must not delay Claude Code.
-            _spawn(
-                self._finish_from_transcript(
-                    state,
-                    input_data.get("transcript_path"),
-                    last if isinstance(last, str) else None,
-                )
+            last = last if isinstance(last, str) else None
+            path = input_data.get("transcript_path")
+            entries = _read_entries(path, state.offset)
+            consumed = self._consumed.setdefault(state.session_id, set())
+            if _has_final_turn(entries, last, consumed):
+                self._succeed(state, entries, last)
+                return {}
+            # Not awaited: the final turn may reach the transcript only after this
+            # hook returns, and the hook must not delay Claude Code. A fallback in
+            # the meantime ends the run as a success with the turns written so far.
+            run.before_end = lambda: self._succeed(
+                state, _read_entries(path, state.offset), last
             )
+            run.ending()
+            _spawn(self._finish_from_transcript(state, path, last))
         except Exception:
             logger.warning("Code-defined tracking failed in Stop", exc_info=True)
         return {}
@@ -961,18 +974,30 @@ class _ResolvedClaudeHooks:
     async def _finish_from_transcript(
         self, state: _RunState, path: Any, last_message: str | None
     ) -> None:
-        run = state.run
+        entries: list[dict[str, Any]] = []
         try:
             consumed = self._consumed.setdefault(state.session_id, set())
             entries = await _settled_entries(path, state.offset, last_message, consumed)
-            if run.ended:
-                return
-            self._emit_turns(state, entries, consumed)
-            output = last_message if last_message is not None else _final_text(entries)
-            run.succeed(output, judge_output=output is not None)
         except Exception:
             logger.warning("Could not read the run's transcript", exc_info=True)
-            run.succeed(last_message, judge_output=last_message is not None)
+        if not state.run.ended:
+            self._succeed(state, entries, last_message)
+
+    def _succeed(
+        self, state: _RunState, entries: list[dict[str, Any]], last_message: str | None
+    ) -> None:
+        """Ends the run as a success, with the turns in *entries* counted."""
+        run = state.run
+        run.before_end = None
+        output = last_message
+        try:
+            consumed = self._consumed.setdefault(state.session_id, set())
+            self._emit_turns(state, entries, consumed)
+            if output is None:
+                output = _final_text(entries)
+        except Exception:
+            logger.warning("Could not read the run's transcript", exc_info=True)
+        run.succeed(output, judge_output=output is not None)
 
     def _emit_turns(
         self, state: _RunState, entries: list[dict[str, Any]], consumed: set[str]
@@ -1126,13 +1151,22 @@ def _assistants(
 def _has_final_turn(
     entries: list[dict[str, Any]], last_message: str | None, consumed: set[str]
 ) -> bool:
+    """Whether the run's final response is in the transcript: its last response calls
+    no tool and, when ``Stop`` gave the final message, holds all of its text, ignoring
+    whitespace."""
     assistants = _assistants(entries, consumed)
     if not assistants:
         return False
+    final_id = assistants[-1]["message"].get("id")
+    final = [e for e in assistants if e["message"].get("id") == final_id]
+    for entry in final:
+        for block in entry["message"].get("content") or []:
+            if isinstance(block, Mapping) and block.get("type") == "tool_use":
+                return False
     if last_message is None:
         return True
-    wanted = last_message.strip()
-    return any(_entry_text(e).strip() == wanted for e in assistants)
+    text = "".join(_entry_text(e) for e in final)
+    return "".join(text.split()) == "".join(last_message.split())
 
 
 def _final_text(entries: list[dict[str, Any]]) -> str | None:

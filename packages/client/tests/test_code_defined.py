@@ -257,6 +257,61 @@ class TestDrift:
             )
 
 
+def _stamped(key: str, **kwargs: Any) -> dict[str, Any]:
+    """A variation pinned to a model config, whose ``_ldMeta`` stamps its events."""
+    value = _variation(key, **kwargs)
+    value["_ldMeta"].update(modelKey="gpt-4o-key", modelVersion=2)
+    return value
+
+
+class TestRunModel:
+    async def test_a_linked_run_names_the_codes_model_not_the_variations(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        # The variation says gpt-4o. The code runs gpt-4o-mini on Anthropic.
+        client = _client(_stamped("code"))
+        resolved = await _resolve(model="gpt-4o-mini", provider="Anthropic")
+        assert resolved.source == "linked"
+        await resolved.track(_chat_completion, input="hi")
+        await _settle()
+        events = _events(client)
+        assert {d["modelName"] for _, d, _ in events} == {"gpt-4o-mini"}
+        assert {d["providerName"] for _, d, _ in events} == {"Anthropic"}
+        # The variation's model-config stamps name a model that did not run.
+        for _, data, _ in events:
+            assert "modelKey" not in data and "modelVersion" not in data
+        (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        assert root.attributes["gen_ai.request.model"] == "gpt-4o-mini"
+        assert root.attributes["gen_ai.response.model"] == "gpt-4o-mini"
+
+    async def test_a_linked_run_of_the_variations_model_keeps_its_stamps(
+        self,
+    ) -> None:
+        client = _client(_stamped("code"))
+        resolved = await _resolve(model="gpt-4o")
+        await resolved.track(_chat_completion)
+        await _settle()
+        for _, data, _ in _events(client):
+            assert data["modelName"] == "gpt-4o"
+            assert data["modelKey"] == "gpt-4o-key"
+            assert data["modelVersion"] == 2
+
+    async def test_another_variation_names_its_own_model(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_stamped("other"))
+        resolved = await _resolve(model="gpt-4o-mini", provider="Anthropic")
+        assert resolved.source == "variation"
+        await resolved.track(_chat_completion)
+        await _settle()
+        events = _events(client)
+        assert {d["modelName"] for _, d, _ in events} == {"gpt-4o"}
+        assert {d["providerName"] for _, d, _ in events} == {"OpenAI"}
+        assert {d["modelKey"] for _, d, _ in events} == {"gpt-4o-key"}
+        (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        assert root.attributes["gen_ai.request.model"] == "gpt-4o"
+
+
 class TestTrack:
     @pytest.mark.parametrize(
         ("response", "text", "usage"),

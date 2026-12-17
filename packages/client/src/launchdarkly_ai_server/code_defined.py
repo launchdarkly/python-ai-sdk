@@ -62,7 +62,7 @@ from .lifecycle import (
 from .sdk_usage import report_usage
 from .shadows import _check_timeout, _Evaluation, _prepare_tasks
 from .shadows import _start as _start_shadows
-from .shutdown_hooks import register_shutdown_hook
+from .shutdown_hooks import register_shutdown_hook, register_shutdown_wait
 from .tracking import make_track_data
 from .trajectory import (
     MAX_RECORDED_TOOL_CALLS,
@@ -194,6 +194,11 @@ _sdk_loop: asyncio.AbstractEventLoop | None = None
 _sdk_loop_lock = threading.Lock()
 #: Work submitted to the SDK's loop, for ``shutdown()``.
 _sdk_futures: set[Any] = set()
+#: How long ``shutdown()`` waits for runs a package is still ending (see
+#: :meth:`_Run.ending`) before it ends them as a fallback.
+_ENDING_WAIT_S = 2.0
+#: How often it checks in that wait.
+_ENDING_POLL_S = 0.05
 #: How many times ``shutdown()`` has run: a run started before the latest one
 #: never starts its judges and shadows, whichever loop would run them.
 _shutdowns = 0
@@ -267,6 +272,18 @@ def _spawn_on_sdk_loop(coro: Coroutine[Any, Any, Any]) -> Any:
     return future
 
 
+async def _wait_for_endings() -> None:
+    """Waits, for up to :data:`_ENDING_WAIT_S`, for the runs a package is ending, so
+    ``shutdown()`` reports them as they end and not as unfinished. Polls, so a run
+    ending on another thread's loop is waited for too."""
+    deadline = time.monotonic() + _ENDING_WAIT_S
+    while any(run.is_ending for run in list(_open_runs)):
+        if time.monotonic() >= deadline:
+            return
+        await asyncio.sleep(_ENDING_POLL_S)
+
+
+register_shutdown_wait("Code-defined runs", _wait_for_endings)
 register_shutdown_hook("Code-defined runs", _on_shutdown)
 
 _exit_hook_registered = False
@@ -444,6 +461,10 @@ class _Resolution:
     value: Any = None
     evaluation: _Evaluation | None = None
     drift: bool = False
+    #: The model and provider the code runs, which a linked run reports in place of
+    #: the variation's. Set by :func:`_check_drift`; ``None`` when the code gave none.
+    code_model: str | None = None
+    code_provider: str | None = None
 
     @property
     def variation_key(self) -> str | None:
@@ -754,6 +775,27 @@ def _served_provider(resolution: _Resolution) -> str | None:
     return name if isinstance(name, str) and name.strip() else None
 
 
+def _run_model(resolution: _Resolution) -> str | None:
+    """The code's model, on a linked run, which runs it in place of the variation's."""
+    return resolution.code_model if resolution.source == "linked" else None
+
+
+def _run_config(resolution: _Resolution) -> AiConfigRep:
+    """The config a run's events name. A linked run names the code's model and, when
+    the code gave one, its provider."""
+    config = resolution.config or {}
+    model = _run_model(resolution)
+    provider = resolution.code_provider if resolution.source == "linked" else None
+    if model is None and provider is None:
+        return config
+    run_config: AiConfigRep = dict(config)
+    if model is not None:
+        run_config["model"] = {**(config.get("model") or {}), "name": model}
+    if provider is not None:
+        run_config["provider"] = {**(config.get("provider") or {}), "name": provider}
+    return run_config
+
+
 def _comparable(prompt: Any) -> Any:
     """A prompt in the form drift compares: text with trailing whitespace trimmed, or
     a message list of ``(role, trimmed text)``."""
@@ -772,13 +814,26 @@ def _comparable(prompt: Any) -> Any:
 
 
 def _check_drift(
-    resolution: _Resolution, code_prompt: Any, code_model: str | None
+    resolution: _Resolution,
+    code_prompt: Any,
+    code_model: str | None,
+    code_provider: str | None = None,
 ) -> _Resolution:
-    """Compares the code's prompt and model with the linked variation's.
+    """Compares the code's prompt and model with the linked variation's, and records
+    the code's model and provider, which a linked run reports.
 
     A drift signal only, never used to choose content. A dynamic prompt (a callable)
     is not compared. Logged at info once per variation version."""
-    if resolution.source != "linked" or callable(code_prompt):
+    if resolution.source != "linked":
+        return resolution
+    resolution = dataclasses.replace(
+        resolution,
+        code_model=code_model if code_model and code_model.strip() else None,
+        code_provider=code_provider
+        if code_provider and code_provider.strip()
+        else None,
+    )
+    if callable(code_prompt):
         return resolution
     drift = False
     if isinstance(code_prompt, str):
@@ -881,12 +936,19 @@ class _Run:
         assert resolution.config is not None and resolution.meta is not None
         self.tracker = tracker
         self.run_id = str(uuid.uuid4())
+        served_model = _served_model(resolution) or ""
+        #: The model the run reports on its events and root span.
+        self.model_name = _run_model(resolution) or served_model
         self.track_data: TrackData = make_track_data(
             config_key=resolution.config_key,
-            config=resolution.config,
+            config=_run_config(resolution),
             meta=resolution.meta,
             run_id=self.run_id,
         )
+        if self.model_name.strip() != served_model.strip():
+            # The variation's model-config stamps name a model that did not run.
+            self.track_data.pop("modelKey", None)
+            self.track_data.pop("modelVersion", None)
         client = get_client()
         self._client = client
         self._ld_context = to_ld_context(client, resolution.context)
@@ -908,6 +970,8 @@ class _Run:
         #: turns the run completed here, so their usage and spans are reported. It
         #: must return promptly (the Claude form reads its transcript file once).
         self.before_end: Callable[[], None] | None = None
+        #: Set by :meth:`ending`: the package is reading the run's last signals.
+        self._ending = False
         #: Set by :meth:`hold_after_success`: judges and shadows wait for it.
         self._run_returned: asyncio.Event | None = None
         #: What the judges and shadows run with, once the run succeeded.
@@ -948,7 +1012,7 @@ class _Run:
         set_model_identity_attributes(
             span,
             self.tracker.provider,
-            _served_model(resolution) or "",
+            self.model_name,
             legacy_system=self.tracker.legacy_system,
         )
         variables: dict[str, Any] = {
@@ -1095,9 +1159,7 @@ class _Run:
     def _write_root_usage(self) -> None:
         if self.root is None:
             return
-        self.root.set_attribute(
-            "gen_ai.response.model", _served_model(self.tracker.resolution) or ""
-        )
+        self.root.set_attribute("gen_ai.response.model", self.model_name)
         if self.usage.reported:
             set_usage_span_attributes(self.root, self.usage.total)
 
@@ -1209,6 +1271,19 @@ class _Run:
             self._track_tokens()
         except Exception:
             logger.warning("Could not end a code-defined run", exc_info=True)
+
+    def ending(self) -> None:
+        """Says the package has seen the run end and is reading its last signals,
+        such as a response Claude Code writes after its ``Stop`` hook. ``shutdown()``
+        then waits for the run to end, for at most :data:`_ENDING_WAIT_S`, before
+        it ends the run as a fallback. A fallback that cannot wait (a timeout, a
+        release, process exit) still ends it through :attr:`before_end`."""
+        if not self.ended:
+            self._ending = True
+
+    @property
+    def is_ending(self) -> bool:
+        return self._ending and not self.ended
 
     def _run_before_end(self) -> None:
         hook, self.before_end = self.before_end, None
@@ -1760,7 +1835,7 @@ async def resolve_prompt(
     if not resolution.tracked:
         return fallback
     try:
-        resolution = _check_drift(resolution, prompt, model)
+        resolution = _check_drift(resolution, prompt, model, provider)
         if resolution.source == "linked":
             result = ResolvedPrompt(
                 prompt=prompt,

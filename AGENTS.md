@@ -272,9 +272,9 @@ Payload attached to every LaunchDarkly tracking event.
 | `configKey` | `str` | The flag key that produced the config. |
 | `variationKey` | `str` | The specific variation key. |
 | `version` | `int` | Variation version number. |
-| `modelName` | `str` | Model name from the config. |
-| `providerName` | `str` | Provider name from the config. |
-| `modelKey` | `str?` | Stable key of the pinned model config, read from `_ldMeta.modelKey`. Omitted when the variation has no pinned model config. |
+| `modelName` | `str` | Model name from the config. On a code-defined run of the linked variation, the code's model. |
+| `providerName` | `str` | Provider name from the config. On a code-defined run of the linked variation, the code's provider when it gave one. |
+| `modelKey` | `str?` | Stable key of the pinned model config, read from `_ldMeta.modelKey`. Omitted when the variation has no pinned model config, or when a code-defined linked run runs another model. |
 | `modelVersion` | `int?` | Pinned model config version, read from `_ldMeta.modelVersion`. Omitted when absent. |
 | `graphKey` | `str?` | Present when the event was produced inside an agent graph. |
 | `toolKey` | `str?` | Present when the event is for a tool call. |
