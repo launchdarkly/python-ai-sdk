@@ -1356,6 +1356,16 @@ class TestShadows:
         await _settle()
         assert calls == []
 
+    async def test_skip_shadows_needs_no_handlers_beside_the_packages_own(
+        self,
+    ) -> None:
+        _client(_shadowed_variation())
+        tasks: list[Any] = []
+        agent = await _resolve(skip_shadows=True, on_shadow_task=tasks.append)
+        await Runner.run(agent, "q", run_config=_run_config(ScriptedProvider()))
+        await _settle()
+        assert len(tasks) == 1
+
     async def test_skip_shadows_hands_back_one_task(self) -> None:
         _client(_shadowed_variation())
         calls: list[Any] = []

@@ -179,6 +179,8 @@ async def resolve_claude_agent_options(
         shadow_timeout_seconds=shadow_timeout_seconds,
         capture_content=capture_content,
         run_timeout_seconds=run_timeout_seconds,
+        # This package's own handler always runs its deferred shadows.
+        own_handler=True,
     )
     resolution = await _resolve(key, context, linked_variation, opts)
     if not resolution.tracked:

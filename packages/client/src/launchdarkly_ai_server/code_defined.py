@@ -448,15 +448,28 @@ def _options(
     shadow_timeout_seconds: float = _DEFAULT_SHADOW_TIMEOUT_SECONDS,
     capture_content: bool | None = None,
     run_timeout_seconds: float = _DEFAULT_RUN_TIMEOUT_SECONDS,
+    own_handler: bool = False,
 ) -> _Options:
     """Validates the shared options. Raises ``ValueError`` only for a programming error:
-    an empty ``linked_variation``, a skip flag without its callback, or a bad timeout."""
+    an empty ``linked_variation``, a skip flag without its callback, deferred shadows
+    with no handler to run them, or a bad timeout. *own_handler* is for a form that
+    always has its own package's handler, so it never lacks one."""
     if not isinstance(linked_variation, str) or not linked_variation.strip():
         raise ValueError("linked_variation must be a non-empty variation key")
     if skip_judges and on_judge_task is None:
         raise ValueError("skip_judges=True needs on_judge_task to receive each task")
     if skip_shadows and on_shadow_task is None:
         raise ValueError("skip_shadows=True needs on_shadow_task to receive each task")
+    if (
+        (skip_shadows or on_shadow_task is not None)
+        and not handlers
+        and not own_handler
+    ):
+        # A deferred shadow runs on the app's handlers; without any it would never
+        # complete, so the setup mistake is raised here rather than found later.
+        raise ValueError(
+            "skip_shadows=True and on_shadow_task need handlers= to run each shadow"
+        )
     try:
         _check_timeout(shadow_timeout_seconds)
     except ValueError:
@@ -2060,7 +2073,8 @@ async def resolve_prompt(
     with ``skip_shadows=True`` each ``ShadowTask`` goes to *on_shadow_task*.
 
     Never raises for a LaunchDarkly condition. Raises ``ValueError`` only for an
-    empty *linked_variation*, a skip flag without its callback, or a bad timeout.
+    empty *linked_variation*, a skip flag without its callback, *skip_shadows* or
+    *on_shadow_task* without *handlers*, or a bad timeout.
     """
     report_usage("client.resolvePrompt")
     options = _options(

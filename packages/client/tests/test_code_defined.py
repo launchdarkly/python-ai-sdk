@@ -1328,13 +1328,22 @@ class TestDeferredWorkWithoutHandlers:
         await _settle()
         assert len(tasks) == 1
 
-    async def test_skip_shadows_hands_over_the_task_with_no_handlers(self) -> None:
+    @pytest.mark.parametrize(
+        "deferred",
+        [
+            {"skip_shadows": True, "on_shadow_task": print},
+            {"on_shadow_task": print},
+        ],
+    )
+    async def test_deferred_shadows_with_no_handlers_raise(
+        self, deferred: dict[str, Any]
+    ) -> None:
+        """A deferred shadow runs on the app's handlers, so asking for one with none
+        is a setup mistake, raised at the call rather than found as a shadow that
+        never completes."""
         _client(_shadowed())
-        tasks: list[Any] = []
-        resolved = await _resolve(skip_shadows=True, on_shadow_task=tasks.append)
-        await resolved.track(_chat_completion, input="q")
-        await _settle()
-        assert len(tasks) == 1 and tasks[0].user_input == "q"
+        with pytest.raises(ValueError, match="handlers"):
+            await _resolve(**deferred)
 
 
 class TestFallbacksShareOneWait:

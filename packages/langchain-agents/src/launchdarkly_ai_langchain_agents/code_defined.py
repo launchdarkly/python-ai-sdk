@@ -143,6 +143,8 @@ async def resolve_langchain_prompt(
         shadow_timeout_seconds=shadow_timeout_seconds,
         capture_content=capture_content,
         run_timeout_seconds=run_timeout_seconds,
+        # This package's own handler always runs its deferred shadows.
+        own_handler=True,
     )
     fallback = LangChainResolvedPrompt(prompt=prompt, model=model)
     resolution = await _resolve(key, context, linked_variation, options)
