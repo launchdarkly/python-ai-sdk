@@ -50,9 +50,12 @@ class _Call:
     """One wrapped ``Runner.run`` / ``run_sync`` / ``run_streamed`` call, and the
     tracked runs in it. Its runs' judges and shadows start when the call settles."""
 
-    def __init__(self) -> None:
+    def __init__(self, run_config: Any = None) -> None:
         self.runs: list[Any] = []
         self.settled = False
+        #: The call's ``RunConfig.model_provider``: a copy given no
+        #: ``model_provider`` resolves its model name through it, as the Runner would.
+        self.model_provider: Any = getattr(run_config, "model_provider", None)
 
     def settle(self, *, sync: bool = False) -> None:
         """*sync*: a ``Runner.run_sync`` call returned, and its loop stopped."""
@@ -70,6 +73,13 @@ class _Call:
 _CALL: contextvars.ContextVar[_Call | None] = contextvars.ContextVar(
     "launchdarkly_runner_call", default=None
 )
+
+
+def current_model_provider() -> Any:
+    """The ``RunConfig.model_provider`` of the wrapped Runner call in flight, or
+    ``None`` outside one or when it gave no ``RunConfig``."""
+    call = _CALL.get()
+    return call.model_provider if call is not None else None
 
 
 def join_call(run: Any) -> bool:
@@ -109,7 +119,7 @@ def _wrap_runner() -> None:
     streamed_fn = methods["run_streamed"].__func__  # type: ignore[union-attr]
 
     async def run(cls: Any, *args: Any, **kwargs: Any) -> Any:
-        call = _Call()
+        call = _Call(kwargs.get("run_config"))
         token = _CALL.set(call)
         try:
             return await run_fn(cls, *args, **kwargs)
@@ -120,7 +130,7 @@ def _wrap_runner() -> None:
     def run_sync(cls: Any, *args: Any, **kwargs: Any) -> Any:
         # The default runner schedules its run as a task on the thread's default
         # loop, which copies this context, so the run's hooks see the call.
-        call = _Call()
+        call = _Call(kwargs.get("run_config"))
         token = _CALL.set(call)
         try:
             return sync_fn(cls, *args, **kwargs)
@@ -129,7 +139,7 @@ def _wrap_runner() -> None:
             call.settle(sync=True)
 
     def run_streamed(cls: Any, *args: Any, **kwargs: Any) -> Any:
-        call = _Call()
+        call = _Call(kwargs.get("run_config"))
         token = _CALL.set(call)
         try:
             result = streamed_fn(cls, *args, **kwargs)

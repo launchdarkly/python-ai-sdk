@@ -121,7 +121,7 @@ def _variation_changes(
     )
     if _defines_prompt(config, as_text=True):
         # A code callable is replaced by the variation's string. A variation that
-        # defines no prompt keeps the code's (§10.5).
+        # defines no prompt keeps the code's.
         changes["instructions"] = instructions or ""
 
     model = config.get("model") or {}

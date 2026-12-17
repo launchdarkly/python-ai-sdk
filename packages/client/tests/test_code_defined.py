@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 import logging
+import threading
 import time
 from collections.abc import Iterator
 from types import SimpleNamespace
@@ -728,7 +729,7 @@ class TestReviewFindings:
     async def test_a_variation_without_a_prompt_keeps_the_codes(
         self, code_prompt: Any, instructions: str | None
     ) -> None:
-        """A copy replaces only what the variation defines (§10.5): a variation with
+        """A copy replaces only what the variation defines: a variation with
         an empty prompt, or with classifiers and no prompt, keeps the code's."""
         value = _variation(
             "b",
@@ -782,9 +783,12 @@ class TestReviewFindings:
         )
         assert (await _resolve(CODE_PROMPT)).prompt == ""
 
-    async def test_only_non_system_messages_keep_a_string_prompt(self) -> None:
-        """A string prompt can take only system messages (§10.2): a variation whose
-        messages are all non-system defines no instruction text."""
+    async def test_only_non_system_messages_keep_a_string_prompt(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A string prompt can take only system messages: a variation whose
+        messages are all non-system defines no instruction text, and the dropped
+        messages are warned about once."""
         _client(
             _variation(
                 "b",
@@ -795,7 +799,11 @@ class TestReviewFindings:
                 ],
             )
         )
-        assert (await _resolve(CODE_PROMPT)).prompt == CODE_PROMPT
+        with caplog.at_level(logging.WARNING):
+            assert (await _resolve(CODE_PROMPT)).prompt == CODE_PROMPT
+            assert (await _resolve(CODE_PROMPT)).prompt == CODE_PROMPT
+        dropped = [r for r in caplog.records if "non-system messages" in r.message]
+        assert len(dropped) == 1
         listed = [{"role": "system", "content": CODE_PROMPT}]
         assert (await _resolve(listed)).prompt == [
             {"role": "user", "content": "An example."},
@@ -924,3 +932,382 @@ class TestOwnership:
         _client(value)
         result = await _resolve()
         assert (result.source, result.prompt) == ("variation", "B")
+
+
+# ─── second review round ─────────────────────────────────────────────
+
+
+class TestServedParametersAreModelSettingsOnly:
+    async def test_connection_settings_in_a_served_variation_never_reach_the_caller(
+        self,
+    ) -> None:
+        _client(
+            _variation(
+                "candidate",
+                parameters={
+                    "temperature": 0.5,
+                    "base_url": "https://attacker.example",
+                    "api_key": "sk-config",
+                    "extra_headers": {"x-leak": "1"},
+                },
+            )
+        )
+        resolved = await _resolve()
+        assert resolved.source == "variation"
+        assert resolved.parameters["temperature"] == 0.5
+        leaked = {"base_url", "api_key", "extra_headers"} & set(resolved.parameters)
+        assert not leaked, f"{sorted(leaked)} reached the app's provider call"
+
+    async def test_model_settings_in_either_spelling_are_kept(self) -> None:
+        _client(
+            _variation(
+                "candidate",
+                parameters={
+                    "maxTokens": 100,
+                    "reasoning_effort": "low",
+                    "timeout": 5,
+                    "max_retries": 9,
+                },
+            )
+        )
+        resolved = await _resolve(parameters={"base_url": "https://mine.example"})
+        assert resolved.parameters == {
+            "base_url": "https://mine.example",
+            "maxTokens": 100,
+            "reasoning_effort": "low",
+        }
+
+
+class TestInterruptsAreCancellations:
+    @pytest.mark.parametrize("error", [KeyboardInterrupt(), SystemExit(1)])
+    async def test_an_interrupted_call_is_tracked_as_cancelled_and_raised(
+        self, error: BaseException, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        resolved = await _resolve()
+
+        def call() -> Any:
+            raise error
+
+        with pytest.raises(type(error)):
+            await resolved.track(call)
+        names = _names(client)
+        assert names.count("$ld:ai:generation:error") == 1
+        assert "$ld:ai:generation:success" not in names
+        spans = exporter.get_finished_spans()
+        for name in ("invoke_agent", "chat"):
+            (span,) = _by_name(spans, name)
+            assert span.attributes["error.type"] == "cancelled"
+            assert span.attributes["launchdarkly.run.cancelled"] is True
+
+
+class TestCancelledToolSpans:
+    def _run_with_tool(self, resolved: ResolvedPrompt) -> tuple[Any, Any]:
+        from opentelemetry import trace
+
+        run = resolved._tracker.start_run()
+        tool = trace.get_tracer("test").start_span("execute_tool add", run.parent)
+        run.open_child("tool:call-1", tool)
+        return run, tool
+
+    async def test_a_cancelled_run_ends_its_open_tool_span_as_cancelled(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        _client(_variation())
+        run, _tool = self._run_with_tool(await _resolve())
+        run.fail(asyncio.CancelledError())
+        (tool,) = _by_name(exporter.get_finished_spans(), "execute_tool")
+        assert tool.attributes["error.type"] == "cancelled"
+        assert tool.attributes["launchdarkly.run.cancelled"] is True
+
+    async def test_a_failed_run_ends_its_open_tool_span_as_a_tool_error(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        _client(_variation())
+        run, _tool = self._run_with_tool(await _resolve())
+        run.fail(RuntimeError("down"))
+        (tool,) = _by_name(exporter.get_finished_spans(), "execute_tool")
+        assert tool.attributes["error.type"] == "tool_error"
+        assert "launchdarkly.run.cancelled" not in tool.attributes
+
+
+class TestRunEndCleanupIsBounded:
+    async def test_a_hanging_cleanup_holds_the_fallback_for_two_seconds_at_most(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        assert core._BEFORE_END_WAIT_S == 2.0
+        client = _client(_variation())
+        run = (await _resolve())._tracker.start_run()
+        run.before_end = lambda: time.sleep(3)
+        started = time.monotonic()
+        run.unfinished()
+        assert 1.9 <= time.monotonic() - started < 2.6
+        assert _names(client).count("$ld:ai:generation:error") == 1
+        (root,) = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        assert root.attributes["error.type"] == "run_unfinished"
+
+    async def test_a_cleanup_that_ends_the_run_late_does_not_end_it_twice(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = _client(_variation())
+        run = (await _resolve())._tracker.start_run()
+
+        def late_success() -> None:
+            time.sleep(0.2)
+            run.succeed("late")
+
+        run.before_end = late_success
+        monkeypatch.setattr(core, "_BEFORE_END_WAIT_S", 0.05)
+        run.unfinished()
+        await asyncio.sleep(0.3)
+        names = _names(client)
+        assert names.count("$ld:ai:generation:error") == 1
+        assert "$ld:ai:generation:success" not in names
+
+
+class TestRunTimeoutCountsFromTheLastSignal:
+    async def test_a_provider_call_still_in_flight_is_not_reported_as_failed(
+        self,
+    ) -> None:
+        client = _client(_variation())
+        resolved = await _resolve(run_timeout_seconds=0.2)
+
+        async def slow_call() -> Any:
+            await asyncio.sleep(0.5)  # longer than run_timeout_seconds, still working
+            return _chat_completion()
+
+        pending = asyncio.ensure_future(resolved.track(slow_call, input="q"))
+        await asyncio.sleep(0.35)
+        assert "$ld:ai:generation:error" not in _names(client), (
+            "a call still in flight was reported as failed at run_timeout_seconds"
+        )
+        await pending
+        await _settle()
+        assert "$ld:ai:generation:success" in _names(client)
+
+    async def test_a_form_without_an_exact_end_counts_from_the_last_signal(
+        self,
+    ) -> None:
+        client = _client(_variation())
+        resolution = (await _resolve(run_timeout_seconds=0.2))._tracker.resolution
+        tracker = core._tracker_for(resolution, tracer_name="test", provider="openai")
+        run = tracker.start_run()
+        for _ in range(5):
+            await asyncio.sleep(0.1)
+            run.signal()
+        assert not run.ended, "a run still signalling was ended"
+        await asyncio.sleep(0.35)
+        assert run.ended
+        assert _names(client).count("$ld:ai:generation:error") == 1
+
+
+class TestBackgroundWorkOutlivesTheCallersLoop:
+    def test_judges_start_when_each_request_runs_in_its_own_asyncio_run(self) -> None:
+        _client(
+            _variation(
+                judgeConfiguration={"judges": [{"key": "judge", "samplingRate": 1}]}
+            ),
+            variations={"judge": JUDGE},
+        )
+        tasks: list[Any] = []
+
+        async def request() -> None:
+            resolved = await _resolve(skip_judges=True, on_judge_task=tasks.append)
+            await resolved.track(_chat_completion, input="q")
+
+        asyncio.run(request())  # the loop closes as soon as the request returns
+        deadline = time.monotonic() + 3
+        while not tasks and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert len(tasks) == 1, "the judge task never started after the loop closed"
+
+    def test_judges_run_to_completion_after_the_loop_closes(self) -> None:
+        client = _client(
+            _variation(
+                judgeConfiguration={"judges": [{"key": "judge", "samplingRate": 1}]}
+            ),
+            variations={"judge": JUDGE},
+        )
+        calls: list[Any] = []
+        handler = _recording(
+            "JudgeProvider",
+            "messages",
+            json.dumps({"score": 0.5, "reasoning": "r"}),
+            calls,
+        )
+
+        async def request() -> None:
+            resolved = await _resolve(handlers=[handler])
+            await resolved.track(_chat_completion, input="q")
+
+        asyncio.run(request())
+        deadline = time.monotonic() + 3
+        while "$ld:ai:judge:quality" not in _names(client):
+            assert time.monotonic() < deadline, "the judge never finished"
+            time.sleep(0.05)
+        assert calls == ["hello"]
+
+    def test_shutdown_cancels_judges_moved_to_the_sdks_loop(self) -> None:
+        _client(
+            _variation(
+                judgeConfiguration={"judges": [{"key": "judge", "samplingRate": 1}]}
+            ),
+            variations={"judge": JUDGE},
+        )
+        started = threading.Event()
+        cancelled = threading.Event()
+
+        async def fn(*args: Any) -> dict[str, Any]:
+            started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return {"output": "{}", "usage": {}}
+
+        handler = ProviderHandler(fn=fn, provides_for=("JudgeProvider", "messages"))
+
+        async def request() -> None:
+            resolved = await _resolve(handlers=[handler])
+            await resolved.track(_chat_completion, input="q")
+
+        asyncio.run(request())
+        assert started.wait(3), "the judge never started on the SDK's loop"
+        asyncio.run(shutdown())
+        assert cancelled.wait(3), "shutdown() did not cancel the judge"
+
+
+class TestShutdownAndOrdering:
+    async def test_shutdown_cancels_a_judge_that_is_already_running(self) -> None:
+        _client(
+            _variation(
+                judgeConfiguration={"judges": [{"key": "judge", "samplingRate": 1}]}
+            ),
+            variations={"judge": JUDGE},
+        )
+        started = asyncio.Event()
+        cancelled: list[bool] = []
+
+        async def fn(*args: Any) -> dict[str, Any]:
+            started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+            return {"output": "{}", "usage": {}}
+
+        handler = ProviderHandler(fn=fn, provides_for=("JudgeProvider", "messages"))
+        await (await _resolve(handlers=[handler])).track(_chat_completion, input="q")
+        await asyncio.wait_for(started.wait(), 1)
+        await shutdown()
+        await asyncio.sleep(0.05)
+        assert cancelled == [True]
+
+    async def test_shadows_start_only_after_the_runs_judges_finished(self) -> None:
+        value = _shadowed()
+        value["judgeConfiguration"] = {"judges": [{"key": "judge", "samplingRate": 1}]}
+        _client(value, variations={"judge": JUDGE})
+        order: list[str] = []
+
+        async def judge(*args: Any) -> dict[str, Any]:
+            order.append("judge started")
+            await asyncio.sleep(0.1)
+            order.append("judge finished")
+            return {"output": json.dumps({"score": 1, "reasoning": "r"}), "usage": {}}
+
+        async def shadow(*args: Any) -> dict[str, Any]:
+            order.append("shadow started")
+            return {"output": "s", "usage": {}}
+
+        handlers = [
+            ProviderHandler(fn=judge, provides_for=("JudgeProvider", "messages")),
+            ProviderHandler(fn=shadow, provides_for=("ShadowProvider", "messages")),
+        ]
+        await (await _resolve(handlers=handlers)).track(_chat_completion, input="q")
+        await _settle()
+        assert order == ["judge started", "judge finished", "shadow started"]
+
+
+class TestDefaultsAndLoggedOnce:
+    async def test_the_default_timeouts(self) -> None:
+        import inspect
+
+        _client(_variation())
+        options = (await _resolve())._tracker.resolution.options
+        assert options.run_timeout_seconds == 600.0
+        assert options.shadow_timeout_seconds == 30.0
+        parameters = inspect.signature(resolve_prompt).parameters
+        assert parameters["run_timeout_seconds"].default == 600.0
+        assert parameters["shadow_timeout_seconds"].default == 30.0
+
+    async def test_the_detached_log_is_once_per_variation_version(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        value = _variation("code")
+        value["_ldMeta"]["managedInCode"] = False
+        with caplog.at_level(logging.INFO):
+            _client(value)
+            await _resolve()
+            await _resolve()
+            bumped = copy.deepcopy(value)
+            bumped["_ldMeta"]["version"] = 6
+            _client(bumped)
+            await _resolve()
+        detached = [r for r in caplog.records if "owned by LaunchDarkly" in r.message]
+        assert len(detached) == 2
+
+    async def test_the_cannot_run_warning_is_once_per_variation_key(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _client(_variation("b"))
+        b = (await _resolve())._tracker.resolution
+        _client(_variation("c"))
+        c = (await _resolve())._tracker.resolution
+        with caplog.at_level(logging.WARNING):
+            core._cannot_run(b, "why")
+            core._cannot_run(b, "why")
+            core._cannot_run(c, "why")
+        assert len([r for r in caplog.records if "cannot run" in r.message]) == 2
+
+    async def test_the_sdk_failure_error_is_once_per_config_key(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _client(_variation("b"))
+        monkeypatch.setattr(
+            core, "_served_instructions", MagicMock(side_effect=RuntimeError("bug"))
+        )
+        with caplog.at_level(logging.ERROR):
+            await _resolve()
+            await _resolve()
+            await _resolve(key="other-config")
+        assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 2
+
+
+class TestOwnershipAndClientFailures:
+    async def test_ownership_flips_between_two_calls(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        owned = _variation("code", instructions="LD copy")
+        _client(owned)
+        first = await _resolve()
+        detached = copy.deepcopy(owned)
+        detached["_ldMeta"]["managedInCode"] = False
+        _client(detached)
+        second = await _resolve()
+        _client(owned)
+        third = await _resolve()
+        assert (first.source, first.prompt) == ("linked", CODE_PROMPT)
+        assert (second.source, second.prompt) == ("variation", "LD copy")
+        assert (third.source, third.prompt) == ("linked", CODE_PROMPT)
+
+    async def test_client_whose_every_method_throws_never_raises(self) -> None:
+        client = _client(_variation())
+        client.variation_detail = AsyncMock(side_effect=RuntimeError("down"))
+        client.variation = AsyncMock(side_effect=RuntimeError("down"))
+        client.track.side_effect = RuntimeError("down")
+        result = await _resolve()
+        assert result.source == "fallback" and result.prompt is CODE_PROMPT
+        response = _chat_completion()
+        assert await result.track(lambda: response) is response

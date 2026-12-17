@@ -224,6 +224,7 @@ LaunchDarkly metadata attached to a flag variation.
 | `mode` | `"agent" \| "completion" \| "judge"` | Execution mode, used alongside `provider.name` to select a handler. |
 | `modelKey` | `str?` | Stable key of the pinned model config, from `_ldMeta.modelKey`. Absent when the variation has no linked model config. Copied onto `TrackData`. |
 | `modelVersion` | `int?` | Pinned model config version, from `_ldMeta.modelVersion`. Copied onto `TrackData`. |
+| `managedInCode` | `bool?` | Whether a repository owns the variation, from `_ldMeta.managedInCode`, copied only when it is a bool. Only an explicit `false` hands a linked variation to LaunchDarkly; see the code-defined ownership rules. |
 
 #### `ProviderResponse`
 

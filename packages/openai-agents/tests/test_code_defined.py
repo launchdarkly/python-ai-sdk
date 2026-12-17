@@ -392,7 +392,7 @@ class TestRows:
         result = await _resolve(agent)
         assert result is not agent
         assert result.instructions is agent.instructions
-        # The copy's model and tools are observers of the code's own (§10.6).
+        # The copy's model and tools wrap the code's own, to observe their errors.
         assert isinstance(result.model, TrackedModel)
         assert result.model.model == agent.model
         assert _tool_names(result) == _tool_names(agent)
@@ -685,7 +685,9 @@ class TestMapping:
         )
         assert (await _resolve()).instructions == ""
 
-    async def test_only_non_system_messages_keep_the_codes(self) -> None:
+    async def test_only_non_system_messages_keep_the_codes(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
         _client(
             _variation(
                 "b",
@@ -696,7 +698,11 @@ class TestMapping:
                 ],
             )
         )
-        assert (await _resolve()).instructions == CODE_PROMPT
+        with caplog.at_level(logging.WARNING):
+            assert (await _resolve()).instructions == CODE_PROMPT
+            assert (await _resolve()).instructions == CODE_PROMPT
+        dropped = [r for r in caplog.records if "non-system messages" in r.message]
+        assert len(dropped) == 1
 
     async def test_empty_instructions_and_no_messages_keeps_the_codes(self) -> None:
         _client(
@@ -1436,6 +1442,81 @@ class TestGraph:
             to_openai_agents(pending, {"agents": {"root": _code_agent()}})
         pending.close()
 
+    @pytest.mark.parametrize("linked", ["", "  "])
+    def test_an_empty_linked_variation_raises(self, linked: str) -> None:
+        pending = _ready(None)
+        with pytest.raises(ValueError, match="linked_variations"):
+            to_openai_agents(
+                pending,
+                {
+                    "agents": {"root": _code_agent()},
+                    "linked_variations": {"root": linked},
+                },
+            )
+        pending.close()
+
+    async def test_a_custom_handoff_object_warns_once(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from agents import handoff
+
+        captured: list[Any] = []
+
+        async def fake_run(agent: Any, prompt: Any, **kwargs: Any) -> Any:
+            captured.append(agent)
+            return SimpleNamespace(final_output="ok", raw_responses=[])
+
+        monkeypatch.setattr(Runner, "run", fake_run)
+        code = _code_agent(handoffs=[handoff(Agent(name="custom"))])
+        runner = to_openai_agents(
+            _ready(_graph("code")),
+            {"agents": {"root": code}, "linked_variations": {"root": "code"}},
+        )
+        with caplog.at_level(logging.WARNING):
+            await runner.invoke("hi")
+            await to_openai_agents(
+                _ready(_graph("code")),
+                {"agents": {"root": code}, "linked_variations": {"root": "code"}},
+            ).invoke("hi")
+        warnings = [r for r in caplog.records if "custom handoffs" in r.message]
+        assert len(warnings) == 1
+        assert [h.agent_name for h in captured[0].handoffs] == ["leaf"]
+
+    async def test_a_disabled_graph_with_code_agents_raises(self) -> None:
+        definition = _graph("code")
+        definition.enabled = False
+        with pytest.raises(ValueError, match="disabled"):
+            await to_openai_agents(
+                _ready(definition),
+                {
+                    "agents": {"root": _code_agent()},
+                    "linked_variations": {"root": "code"},
+                },
+            ).invoke("hi")
+
+    async def test_a_node_variation_the_code_agent_cannot_run_runs_the_codes(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        definition = _graph("other")
+        definition.root.config["provider"] = {"name": "Anthropic"}
+        captured: dict[str, Any] = {}
+
+        async def fake_run(agent: Any, prompt: Any, **kwargs: Any) -> Any:
+            captured["agent"] = agent
+            return SimpleNamespace(final_output="ok", raw_responses=[])
+
+        monkeypatch.setattr(Runner, "run", fake_run)
+        code = _code_agent()
+        with caplog.at_level(logging.WARNING):
+            await to_openai_agents(
+                _ready(definition),
+                {"agents": {"root": code}, "linked_variations": {"root": "code"}},
+            ).invoke("hi")
+        assert any("cannot run on the code agent" in r.message for r in caplog.records)
+        assert captured["agent"].instructions == CODE_PROMPT
+        assert captured["agent"].model == code.model
+        assert [h.agent_name for h in captured["agent"].handoffs] == ["leaf"]
+
 
 # ─── usage ────────────────────────────────────────────────────────────
 
@@ -1601,7 +1682,7 @@ class TestParser:
         assert "managedInCode" not in _parse_variation(KEY, _variation())["meta"]
 
 
-# ─── errors reported exactly (§10.6) ──────────────────────────────────
+# ─── errors reported exactly ─────────────────────────────────────────
 
 
 def _http_error(cls_name: str, status: int) -> Any:
@@ -2193,6 +2274,9 @@ class TestCancellationBetweenTurns:
             await task
         del task
         _assert_failed(client, exporter, "cancelled")
+        (tool,) = _by_name(exporter.get_finished_spans(), "execute_tool")
+        assert tool.attributes["error.type"] == "cancelled"
+        assert tool.attributes["launchdarkly.run.cancelled"] is True
 
 
 class TestRunnerEnd:
@@ -2580,3 +2664,107 @@ class TestReviewFindings:
         # The bound runs from the copy's success, at the handoff.
         assert len(calls) == 1 and calls[0][0] - self.handed_off_at >= 0.99
         assert calls[0][0] > returned
+
+
+# ─── the Runner's own provider ───────────────────────────────────────
+
+
+class TestRunnerProviderRouting:
+    async def test_a_string_model_still_goes_through_the_runners_provider(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The app's Runner has its own provider and resolve_openai_agent is not told about it."""
+        from agents.models.multi_provider import MultiProvider
+
+        _client(_variation("code"))
+        used_by_app: list[str] = []
+
+        class AppProvider(ScriptedProvider):
+            def get_model(self, model_name: str | None) -> Model:
+                used_by_app.append(model_name or "")
+                return super().get_model(model_name)
+
+        def default_provider(self: Any, model_name: str | None) -> Model:
+            raise AssertionError(
+                "the code-owned linked run went through the SDK's default provider "
+                "instead of the Runner's"
+            )
+
+        monkeypatch.setattr(MultiProvider, "get_model", default_provider)
+        agent = await resolve_openai_agent(
+            _code_agent(tools=[]),  # a string model, as most apps write it
+            key=KEY,
+            context=CONTEXT,
+            linked_variation="code",
+        )
+        app = AppProvider()
+        _CURRENT[0] = app
+        await Runner.run(
+            agent, "hi", run_config=RunConfig(model_provider=app, tracing_disabled=True)
+        )
+        assert used_by_app == ["fake-code"]
+
+    async def test_each_run_uses_its_own_runners_provider(self) -> None:
+        client = _client(_variation("code"))
+        agent = await resolve_openai_agent(
+            _code_agent(tools=[]), key=KEY, context=CONTEXT, linked_variation="code"
+        )
+        first, second = ScriptedProvider(), ScriptedProvider()
+        for provider in (first, second):
+            await Runner.run(
+                agent,
+                "hi",
+                run_config=RunConfig(model_provider=provider, tracing_disabled=True),
+            )
+        await _settle()
+        assert len(first.calls) == 1 and len(second.calls) == 1
+        assert _names(client).count("$ld:ai:generation:success") == 2
+
+    async def test_a_wrapped_runner_provider_reports_a_failed_call_once(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        from launchdarkly_ai_openai_agents import wrap_model_provider
+
+        client = _client(_variation("code"))
+        agent = await resolve_openai_agent(
+            _code_agent(tools=[]), key=KEY, context=CONTEXT, linked_variation="code"
+        )
+        provider = ScriptedProvider()
+        provider.failures = [_http_error("InternalServerError", 500)]
+        import openai
+
+        with pytest.raises(openai.InternalServerError):
+            await Runner.run(
+                agent,
+                "hi",
+                run_config=RunConfig(
+                    model_provider=wrap_model_provider(provider), tracing_disabled=True
+                ),
+            )
+        await _settle()
+        assert len(_by_name(exporter.get_finished_spans(), "chat")) == 1
+        _assert_failed(client, exporter, "InternalServerError")
+
+    async def test_an_explicit_model_provider_still_wins(self) -> None:
+        _client(_variation("code"))
+        mine, runners = ScriptedProvider(), ScriptedProvider()
+        agent = await resolve_openai_agent(
+            _code_agent(tools=[]),
+            key=KEY,
+            context=CONTEXT,
+            linked_variation="code",
+            model_provider=mine,
+        )
+        await Runner.run(
+            agent,
+            "hi",
+            run_config=RunConfig(model_provider=runners, tracing_disabled=True),
+        )
+        assert len(mine.calls) == 1 and runners.calls == []
+
+    def test_the_default_timeouts(self) -> None:
+        import inspect
+
+        parameters = inspect.signature(resolve_openai_agent).parameters
+        assert parameters["run_timeout_seconds"].default == 600.0
+        assert parameters["shadow_timeout_seconds"].default == 30.0

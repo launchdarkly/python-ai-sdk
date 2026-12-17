@@ -47,6 +47,7 @@ class FakeModel(BaseChatModel):
 
     model_name: str = "fake-code-model"
     fail: bool = False
+    delay: float = 0.0
 
     def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
         return self
@@ -59,7 +60,7 @@ class FakeModel(BaseChatModel):
     ) -> Any:
         from langchain_core.outputs import ChatGeneration, ChatResult
 
-        await asyncio.sleep(0)
+        await asyncio.sleep(self.delay)
         if self.fail:
             raise RuntimeError("model down")
         last = messages[-1]
@@ -214,7 +215,9 @@ class TestRows:
         result = await _resolve(model=FakeModel())
         assert result.prompt == ""
 
-    async def test_only_non_system_messages_keep_the_codes_prompt(self) -> None:
+    async def test_only_non_system_messages_keep_the_codes_prompt(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
         _client(
             _variation(
                 "b",
@@ -226,8 +229,12 @@ class TestRows:
                 ],
             )
         )
-        result = await _resolve(model=FakeModel())
+        with caplog.at_level(logging.WARNING):
+            result = await _resolve(model=FakeModel())
+            await _resolve(model=FakeModel())
         assert result.prompt is CODE_PROMPT
+        dropped = [r for r in caplog.records if "non-system messages" in r.message]
+        assert len(dropped) == 1
 
     async def test_empty_instructions_and_no_messages_keeps_the_codes_prompt(
         self,
@@ -587,3 +594,55 @@ class TestOwnership:
             and result.model is model
             and result.callbacks == []
         )
+
+
+class TestRunTimeout:
+    async def test_a_model_call_still_in_flight_is_not_reported_as_failed(
+        self,
+    ) -> None:
+        """LangChain reports every run's end, so ``run_timeout_seconds`` never ends
+        a run whose model call is still working."""
+        client = _client(_variation())
+        resolved = await _resolve(model=FakeModel(delay=0.5), run_timeout_seconds=0.2)
+        pending = asyncio.ensure_future(_run(resolved, "hi"))
+        await asyncio.sleep(0.35)
+        assert "$ld:ai:generation:error" not in _names(client)
+        result = await pending
+        await _settle()
+        assert result["messages"][-1].content == "the answer"
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert "$ld:ai:generation:error" not in names
+
+    def test_the_default_timeouts(self) -> None:
+        import inspect
+
+        parameters = inspect.signature(resolve_langchain_prompt).parameters
+        assert parameters["run_timeout_seconds"].default == 600.0
+        assert parameters["shadow_timeout_seconds"].default == 30.0
+
+
+class TestOwnershipFlipsAndClientFailures:
+    async def test_ownership_flips_between_two_calls(self) -> None:
+        owned = _variation("code", instructions="LD copy", model="gpt-4o-mini")
+        model = FakeModel()
+        _client(owned)
+        first = await _resolve(model=model)
+        detached = {**owned, "_ldMeta": {**owned["_ldMeta"], "managedInCode": False}}
+        _client(detached)
+        second = await _resolve(model=model)
+        _client(owned)
+        third = await _resolve(model=model)
+        assert (first.source, first.prompt) == ("linked", CODE_PROMPT)
+        assert (second.source, second.prompt) == ("variation", "LD copy")
+        assert (third.source, third.prompt) == ("linked", CODE_PROMPT)
+
+    async def test_client_whose_every_method_throws_never_raises(self) -> None:
+        client = _client(_variation())
+        client.variation_detail = AsyncMock(side_effect=RuntimeError("down"))
+        client.variation = AsyncMock(side_effect=RuntimeError("down"))
+        client.track.side_effect = RuntimeError("down")
+        model = FakeModel()
+        result = await _resolve(model=model)
+        assert result.source == "fallback" and result.model is model
+        assert (await _run(result, "hi"))["messages"][-1].content == "the answer"

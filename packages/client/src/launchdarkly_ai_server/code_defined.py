@@ -59,6 +59,7 @@ from .lifecycle import (
     init_client,
     note_ai_invocation,
 )
+from .parameter_forwarding import select_forwarded_parameters
 from .sdk_usage import report_usage
 from .shadows import _check_timeout, _Evaluation, _prepare_tasks
 from .shadows import _start as _start_shadows
@@ -124,17 +125,23 @@ RUN_UNFINISHED = "run_unfinished"
 #: ``config()`` and every handler write).
 CANCELLED = CANCELLED_ERROR_TYPE
 
-#: Set ``True`` on every span a cancellation ends (§1.8).
+#: Set ``True`` on every span a cancellation ends, the root and each open child.
 CANCELLED_ATTRIBUTE = "launchdarkly.run.cancelled"
 
-#: ``error.type`` on an ``execute_tool`` span that ended in error (§1.5).
+#: ``error.type`` on an ``execute_tool`` span whose tool failed, or that was still
+#: open when the run failed or was ended as unfinished.
 TOOL_ERROR = "tool_error"
 
 
 def _error_type(error: BaseException | None) -> str:
-    """The ``error.type`` of *error*, as ``config()`` derives it (``cancelled`` for a
-    cancellation, else the class name); ``run_unfinished`` when there is none."""
-    return RUN_UNFINISHED if error is None else error_type_of(error)
+    """The ``error.type`` of *error*: ``cancelled`` for a cancellation, including a
+    ``KeyboardInterrupt`` or ``SystemExit`` that stopped the run, else the class name;
+    ``run_unfinished`` when there is none."""
+    if error is None:
+        return RUN_UNFINISHED
+    if isinstance(error, (KeyboardInterrupt, SystemExit)):
+        return CANCELLED
+    return error_type_of(error)
 
 
 def _mark_error(
@@ -199,6 +206,9 @@ _sdk_futures: set[Any] = set()
 _ENDING_WAIT_S = 2.0
 #: How often it checks in that wait.
 _ENDING_POLL_S = 0.05
+#: How long the end-of-run fallback waits for a run's :attr:`_Run.before_end`
+#: cleanup before it ends the run with the totals read so far.
+_BEFORE_END_WAIT_S = 2.0
 #: How many times ``shutdown()`` has run: a run started before the latest one
 #: never starts its judges and shadows, whichever loop would run them.
 _shutdowns = 0
@@ -341,12 +351,17 @@ async def _awaited(awaitable: Any) -> Any:
 
 
 def _spawn(coro: Coroutine[Any, Any, Any]) -> None:
-    """Runs *coro* in the background on the running loop. ``shutdown()`` cancels it."""
+    """Runs *coro* in the background on the running loop, or on the SDK's own loop
+    when no loop is running (a fallback ending a run from a worker thread or at
+    exit). ``shutdown()`` cancels it."""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        coro.close()
-        logger.debug("No running event loop: judges and shadows skipped")
+        try:
+            _spawn_on_sdk_loop(coro)
+        except Exception:
+            coro.close()
+            logger.debug("Could not start the SDK's own loop", exc_info=True)
         return
     task: asyncio.Task[Any] = loop.create_task(coro)
     _background.add(task)
@@ -735,7 +750,7 @@ def _defines_prompt(config: Mapping[str, Any], *, as_text: bool = False) -> bool
 
     *as_text* is for a form whose prompt is one instruction string (an agent's
     instructions, a Claude system prompt, a string prompt): there only ``system``
-    messages can become instructions (§10.2), so a variation whose messages are all
+    messages can become instructions, so a variation whose messages are all
     non-system defines no instruction text, and the code's stays."""
     instructions = config.get("instructions")
     if isinstance(instructions, str) and instructions:
@@ -753,14 +768,67 @@ def _served_prompt(
 ) -> str | list[dict[str, Any]]:
     """The served variation's prompt in the shape of *code_prompt*, or *code_prompt*
     itself when the variation defines none (:func:`_defines_prompt`): a copy
-    replaces only what the variation defines (§10.5)."""
-    if not _defines_prompt(
-        resolution.config or {}, as_text=isinstance(code_prompt, str)
-    ):
-        return code_prompt
+    replaces only what the variation defines, and keeps the code's value for the
+    rest."""
+    config = resolution.config or {}
     if isinstance(code_prompt, str):
-        return _served_instructions(resolution) or ""
+        # Built first, so non-system messages it cannot hold are warned about even
+        # when the code's prompt stays.
+        text = _served_instructions(resolution)
+        if not _defines_prompt(config, as_text=True):
+            return code_prompt
+        return text or ""
+    if not _defines_prompt(config):
+        return code_prompt
     return _served_messages(resolution)
+
+
+#: The ``model.parameters`` keys :func:`resolve_prompt` hands back, for the app to
+#: spread into its own provider call: model and run settings only, in the snake_case
+#: and camelCase spellings the providers use. Credentials, endpoints, headers,
+#: timeouts, retries and other connection or host settings are never on it, so a
+#: variation cannot set them on the app's request. The TypeScript SDK's list.
+_RESOLVED_PARAMETER_KEYS = frozenset(
+    {
+        "temperature",
+        "top_p",
+        "topP",
+        "top_k",
+        "topK",
+        "max_tokens",
+        "maxTokens",
+        "max_output_tokens",
+        "maxOutputTokens",
+        "max_completion_tokens",
+        "stop",
+        "stop_sequences",
+        "stopSequences",
+        "seed",
+        "presence_penalty",
+        "presencePenalty",
+        "frequency_penalty",
+        "frequencyPenalty",
+        "reasoning_effort",
+        "reasoningEffort",
+        "reasoning",
+        "thinking",
+        "verbosity",
+        "n",
+        "logprobs",
+        "top_logprobs",
+        "response_format",
+        "parallel_tool_calls",
+        "tool_choice",
+    }
+)
+
+
+def _served_parameters(config: AiConfigRep) -> dict[str, Any]:
+    """The variation's model settings on :data:`_RESOLVED_PARAMETER_KEYS`; every other
+    key is dropped."""
+    return select_forwarded_parameters(
+        model_parameters(config), _RESOLVED_PARAMETER_KEYS
+    )
 
 
 def _served_model(resolution: _Resolution) -> str | None:
@@ -893,9 +961,14 @@ class _Tracker:
         tools_available: Sequence[str] = (),
         system_prompt: str | None = None,
         after_success_delay_s: float = _AFTER_RUN_DELAY_S,
+        exact_end: bool = False,
     ) -> None:
         self.resolution = resolution
         self.after_success_delay_s = after_success_delay_s
+        #: The form reports every run's end exactly (the prompt form's ``track``,
+        #: LangChain's root chain callbacks), so no ``run_timeout_seconds`` timer is
+        #: armed: one would only misreport a call still in flight.
+        self.exact_end = exact_end
         self.tracer_name = tracer_name
         self.provider = provider
         self.legacy_system = legacy_system
@@ -968,7 +1041,8 @@ class _Run:
         self.pending_error: BaseException | None = None
         #: Run once by the fallback before it ends the run: a package reads the
         #: turns the run completed here, so their usage and spans are reported. It
-        #: must return promptly (the Claude form reads its transcript file once).
+        #: runs on a worker thread and is waited for at most
+        #: :data:`_BEFORE_END_WAIT_S` (the Claude form reads its transcript file once).
         self.before_end: Callable[[], None] | None = None
         #: Set by :meth:`ending`: the package is reading the run's last signals.
         self._ending = False
@@ -979,6 +1053,7 @@ class _Run:
         #: Judges and shadows start once: on the run's loop, or on the SDK's.
         self._started_after_success = False
         self._start_lock = threading.Lock()
+        self._end_lock = threading.Lock()
         self._shutdowns = _shutdowns
         #: The SDK-loop start of a synchronous run, cancelled once its loop ran.
         self._sync_fallback: Any = None
@@ -990,13 +1065,15 @@ class _Run:
         self.root = self._start_root()
         self.parent = trace.set_span_in_context(self.root) if self.root else None
         self._timer: asyncio.TimerHandle | None = None
-        try:
-            loop = asyncio.get_running_loop()
-            self._timer = loop.call_later(
-                resolution.options.run_timeout_seconds, self.unfinished
-            )
-        except RuntimeError:
-            self._timer = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        if not tracker.exact_end:
+            try:
+                self._loop = asyncio.get_running_loop()
+                self._timer = self._loop.call_later(
+                    resolution.options.run_timeout_seconds, self._timed_out
+                )
+            except RuntimeError:
+                self._timer = None
         tracker.runs.add(self)
         _open_runs.add(self)
         _register_exit_hook()
@@ -1040,8 +1117,22 @@ class _Run:
     # ── run state ──
 
     def signal(self) -> None:
-        """Notes a framework signal, for the fallback's duration."""
+        """Notes a framework signal, for the fallback's duration and its timer."""
         self._last_signal = time.monotonic()
+
+    def _timed_out(self) -> None:
+        """The ``run_timeout_seconds`` timer: it counts from the run's last framework
+        signal, so a run that is still reporting is never ended. Re-armed for the
+        rest of the time when a signal came since it was armed."""
+        self._timer = None
+        if self.ended or self._loop is None:
+            return
+        timeout = self.tracker.resolution.options.run_timeout_seconds
+        remaining = self._last_signal + timeout - time.monotonic()
+        if remaining > 0:
+            self._timer = self._loop.call_later(remaining, self._timed_out)
+            return
+        self.unfinished()
 
     def set_input(
         self,
@@ -1128,10 +1219,12 @@ class _Run:
     # ── ends ──
 
     def _finish(self) -> bool:
-        """Marks the run ended. ``False`` when it already was: a run ends once."""
-        if self.ended:
-            return False
-        self.ended = True
+        """Marks the run ended. ``False`` when it already was: a run ends once, even
+        when a :attr:`before_end` still running on its worker thread ends it too."""
+        with self._end_lock:
+            if self.ended:
+                return False
+            self.ended = True
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
@@ -1205,7 +1298,8 @@ class _Run:
 
         The root and every open child end ERROR with ``error.type``: *error_type*, or
         ``cancelled`` for a cancellation, or the error's class name. An open
-        ``execute_tool`` child carries ``tool_error`` (§1.5). *message* is the status
+        ``execute_tool`` child carries ``tool_error``, unless the run was cancelled,
+        when it is ``cancelled`` like every other span. *message* is the status
         description when there is no exception object, as for a hook that reports
         only an error code."""
         try:
@@ -1214,14 +1308,14 @@ class _Run:
             elapsed_ms = int((time.monotonic() - self._started) * 1000)
             kind = error_type or _error_type(error)
             for key, span in list(self._children.items()):
-                if kind == CANCELLED and span is not None:
-                    span.set_attribute(CANCELLED_ATTRIBUTE, True)
-                _mark_error(
-                    span,
-                    error,
-                    error_type=TOOL_ERROR if key.startswith("tool:") else kind,
-                    message=message,
+                # A cancellation ends every open span as ``cancelled``; only a tool
+                # that failed on its own is a ``tool_error``.
+                child_kind = (
+                    TOOL_ERROR
+                    if kind != CANCELLED and key.startswith("tool:")
+                    else kind
                 )
+                _mark_error(span, error, error_type=child_kind, message=message)
             self._children.clear()
             if self.root is not None:
                 self._write_root_usage()
@@ -1238,7 +1332,7 @@ class _Run:
         package reads the turns the run completed (Claude reads its transcript), so the
         root carries the run's usage. Then ends the root and every open child with
         ERROR and ``error.type`` ``run_unfinished`` (``tool_error`` on an open
-        ``execute_tool`` span, §1.5), and tracks the error, the duration up to the last
+        ``execute_tool`` span), and tracks the error, the duration up to the last
         framework signal and the tokens spent, once. A noted :attr:`pending_error` is
         reported instead, with its own ``error.type``."""
         if self.ended:
@@ -1286,13 +1380,30 @@ class _Run:
         return self._ending and not self.ended
 
     def _run_before_end(self) -> None:
+        """Runs :attr:`before_end` once, on a worker thread, for at most
+        :data:`_BEFORE_END_WAIT_S`: a cleanup that hangs must not hold up the timer,
+        ``shutdown()`` or the exit hook. Past that, the run ends with what it has."""
         hook, self.before_end = self.before_end, None
         if hook is None:
             return
-        try:
-            hook()
-        except Exception:
-            logger.warning("Could not read a run's completed turns", exc_info=True)
+
+        def read() -> None:
+            try:
+                hook()
+            except Exception:
+                logger.warning("Could not read a run's completed turns", exc_info=True)
+
+        worker = threading.Thread(
+            target=read, name="launchdarkly-ai-run-end", daemon=True
+        )
+        worker.start()
+        worker.join(_BEFORE_END_WAIT_S)
+        if worker.is_alive():
+            logger.warning(
+                "Reading a run's completed turns took longer than %ss; ending the run "
+                "with what it has",
+                _BEFORE_END_WAIT_S,
+            )
 
     # ── after success ──
 
@@ -1358,7 +1469,32 @@ class _Run:
             logger.debug("A run's end signal never came; starting its judges")
 
     async def _after_success(self, output: Any, judge_output: bool) -> None:
-        await self._wait_for_runner()
+        try:
+            await self._wait_for_runner()
+        except asyncio.CancelledError:
+            self._move_to_sdk_loop(output, judge_output)
+            raise
+        if self._claim_after_success():
+            if self._sync_fallback is not None:
+                self._sync_fallback.cancel()
+            await self._run_after_success(output, judge_output)
+
+    def _move_to_sdk_loop(self, output: Any, judge_output: bool) -> None:
+        """The wait before judges and shadows was cancelled, but not by
+        ``shutdown()``: the run's loop is closing, as ``asyncio.run()`` cancels what
+        is left when each request has its own loop. They start on the SDK's own loop
+        instead, without waiting for the runner, whose loop is gone, and
+        ``shutdown()`` cancels them there."""
+        if self._shutdowns != _shutdowns or self._started_after_success:
+            return
+        try:
+            if asyncio.get_running_loop() is _sdk_loop:
+                return
+            _spawn_on_sdk_loop(self._after_loop_closed(output, judge_output))
+        except Exception:
+            logger.debug("Could not start the SDK's own loop", exc_info=True)
+
+    async def _after_loop_closed(self, output: Any, judge_output: bool) -> None:
         if self._claim_after_success():
             if self._sync_fallback is not None:
                 self._sync_fallback.cancel()
@@ -1515,7 +1651,8 @@ class ResolvedPrompt:
         *call* takes no arguments and returns the provider's response, or an awaitable
         of it. The response is returned unchanged, and an error *call* raises is raised
         unchanged, after the run is tracked as ``$ld:ai:generation:error`` with
-        ``error.type`` set to the error's class (``cancelled`` for a cancellation).
+        ``error.type`` set to the error's class (``cancelled`` for a cancellation,
+        a ``KeyboardInterrupt`` or a ``SystemExit``).
         Usage and output text are read from the OpenAI Chat Completions and
         Responses, Anthropic Messages, Bedrock Converse and LangChain ``AIMessage``
         shapes.
@@ -1541,8 +1678,9 @@ class ResolvedPrompt:
             if inspect.isawaitable(response):
                 response = await response
         except BaseException as err:
-            # BaseException, so a cancelled call is reported as ``cancelled`` at once
-            # rather than left for the end-of-run fallback.
+            # BaseException, so a cancelled or interrupted call (``CancelledError``,
+            # ``KeyboardInterrupt``, ``SystemExit``) is reported as ``cancelled`` at
+            # once, with what it spent, rather than left for the end-of-run fallback.
             if run is not None:
                 if chat is not None:
                     run.close_child("chat")
@@ -1753,8 +1891,10 @@ def _tracker_for(
     tools_available: Sequence[str] = (),
     system_prompt: str | None = None,
     after_success_delay_s: float = _AFTER_RUN_DELAY_S,
+    exact_end: bool = False,
 ) -> _Tracker:
-    """The tracking for a tracked row, for a package's object form."""
+    """The tracking for a tracked row, for a package's object form. *exact_end*
+    is for a form that reports every run's end itself: no run timer is armed."""
     return _Tracker(
         resolution,
         tracer_name=tracer_name,
@@ -1764,6 +1904,7 @@ def _tracker_for(
         tools_available=tools_available,
         system_prompt=system_prompt,
         after_success_delay_s=after_success_delay_s,
+        exact_end=exact_end,
     )
 
 
@@ -1801,7 +1942,13 @@ async def resolve_prompt(
     * When the config is off, missing, unreachable or invalid, the code's values are
       returned with ``source="fallback"`` and nothing is tracked.
 
-    Run the provider call through ``await resolved.track(call, input=...)``. The
+    Only model settings from the variation's ``model.parameters`` are returned
+    (``temperature``, ``max_tokens``, ``reasoning_effort`` and the like), never
+    connection settings such as ``base_url``, ``api_key`` or ``extra_headers``.
+
+    Run the provider call through ``await resolved.track(call, input=...)``. Its
+    return or raise ends the run, so *run_timeout_seconds* is accepted for parity
+    with the other forms and never ends a call still in flight. The
     variation's judges then run in the background, through *handlers*; with
     ``skip_judges=True`` each ``JudgeTask`` goes to *on_judge_task* instead. Sampled
     shadows run after them through *handlers* when ``track`` was given ``input``;
@@ -1852,7 +1999,7 @@ async def resolve_prompt(
                 provider=_served_provider(resolution) or provider,
                 parameters={
                     **code_parameters,
-                    **model_parameters(resolution.config or {}),
+                    **_served_parameters(resolution.config or {}),
                 },
                 source="variation",
                 variation_key=resolution.variation_key,
@@ -1861,6 +2008,7 @@ async def resolve_prompt(
             resolution,
             tracer_name=TRACER_NAME,
             provider=_span_provider(result.provider),
+            exact_end=True,
         )
         object.__setattr__(result, "_tracker", tracker)
         return result

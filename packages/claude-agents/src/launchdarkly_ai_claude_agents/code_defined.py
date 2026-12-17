@@ -153,9 +153,10 @@ async def resolve_claude_agent_options(
     with ``error_max_turns`` once the last allowed response's tools have settled. A
     new prompt on the session ends a run still open, as ``cancelled`` after Claude
     Code's interrupt marker and otherwise as ``run_unfinished``. Any other run that
-    ends neither by ``Stop`` nor by ``StopFailure`` is ended as an error (``error.type`` ``run_unfinished``) after
-    *run_timeout_seconds*, when the options copy is released, at ``shutdown()``, or at
-    process exit.
+    ends neither by ``Stop`` nor by ``StopFailure`` is ended as an error
+    (``error.type`` ``run_unfinished``) once *run_timeout_seconds* pass with no hook
+    from it, when the options copy is released, at ``shutdown()``, or at process
+    exit.
 
     The options passed in are never mutated. Never raises for a LaunchDarkly
     condition; raises ``ValueError`` for an empty *linked_variation* or a skip flag
@@ -268,7 +269,7 @@ def _variation_changes(
         config, variables, config_key=config_key, variation_key=variation_key
     )
     if _defines_prompt(config, as_text=True):
-        # A variation that defines no prompt keeps the code's (§10.5).
+        # A variation that defines no prompt keeps the code's.
         text = text or ""
         code = options.system_prompt
         if isinstance(code, Mapping) and code.get("type") == "preset":
@@ -840,7 +841,7 @@ class _ResolvedClaudeHooks:
         if span is None:
             return
         if error is not None:
-            # ERROR with ``tool_error`` and no result (§1.5).
+            # The tool failed: ERROR with ``tool_error`` and no result.
             _mark_error(span, RuntimeError(error), error_type=TOOL_ERROR)
             return
         try:

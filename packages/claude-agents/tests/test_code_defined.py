@@ -560,7 +560,9 @@ class TestRows:
         )
         assert (await _resolve()).system_prompt == ""
 
-    async def test_only_non_system_messages_keep_the_codes(self) -> None:
+    async def test_only_non_system_messages_keep_the_codes(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
         _client(
             _variation(
                 "b",
@@ -571,7 +573,11 @@ class TestRows:
                 ],
             )
         )
-        assert (await _resolve()).system_prompt == CODE_PROMPT
+        with caplog.at_level(logging.WARNING):
+            assert (await _resolve()).system_prompt == CODE_PROMPT
+            assert (await _resolve()).system_prompt == CODE_PROMPT
+        dropped = [r for r in caplog.records if "non-system messages" in r.message]
+        assert len(dropped) == 1
 
     async def test_empty_instructions_and_no_messages_keeps_the_codes(self) -> None:
         _client(
@@ -871,6 +877,31 @@ class TestFinalResponseAfterStop:
         assert "$ld:ai:generation:error" not in names
         assert self._tokens(client)["$ld:ai:tokens:input"] == 10
 
+    async def test_the_wait_for_the_final_turn_is_one_and_a_half_seconds(
+        self, tmp_path: Path
+    ) -> None:
+        """A final response written 1 s after ``Stop`` is still counted, and one that
+        never arrives ends the run as a success once the 1.5 s wait is over."""
+        assert module._TRANSCRIPT_SETTLE_S == 1.5
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await self._run_to_stop(session)
+        asyncio.get_running_loop().call_later(1.0, self._write_final, session)
+        await asyncio.sleep(0.9)
+        assert "$ld:ai:generation:success" not in _names(client)
+        await _settle()
+        assert self._tokens(client)["$ld:ai:tokens:input"] == 18
+
+        client = _client(_variation())
+        other = Session(await _resolve(), tmp_path, "s2")
+        await self._run_to_stop(other)
+        stopped = time.monotonic()
+        await asyncio.sleep(1.3)
+        assert "$ld:ai:generation:success" not in _names(client)
+        await _settle()
+        assert 1.5 <= time.monotonic() - stopped < 2.0
+        assert _names(client).count("$ld:ai:generation:success") == 1
+
     async def test_shutdown_during_the_wait_ends_it_as_a_success(
         self, tmp_path: Path, exporter: InMemorySpanExporter
     ) -> None:
@@ -1144,6 +1175,37 @@ class TestOwnership:
         options = _code_options()
         assert (await _resolve(options)).system_prompt is options.system_prompt
 
+    async def test_ownership_flips_between_two_calls(self) -> None:
+        owned = _variation("code", instructions="LD content.")
+        _client(owned)
+        options = _code_options()
+        first = await _resolve(options)
+        detached = {**owned, "_ldMeta": {**owned["_ldMeta"], "managedInCode": False}}
+        _client(detached)
+        second = await _resolve(options)
+        _client(owned)
+        third = await _resolve(options)
+        assert first.system_prompt is options.system_prompt
+        assert second.system_prompt == "LD content."
+        assert third.system_prompt is options.system_prompt
+
+    async def test_client_whose_every_method_throws_never_raises(
+        self, tmp_path: Path
+    ) -> None:
+        client = _client(_variation())
+        client.variation_detail = AsyncMock(side_effect=RuntimeError("down"))
+        client.variation = AsyncMock(side_effect=RuntimeError("down"))
+        client.track.side_effect = RuntimeError("down")
+        options = _code_options()
+        assert await _resolve(options) is options
+
+    def test_the_default_timeouts(self) -> None:
+        import inspect
+
+        parameters = inspect.signature(resolve_claude_agent_options).parameters
+        assert parameters["run_timeout_seconds"].default == 600.0
+        assert parameters["shadow_timeout_seconds"].default == 30.0
+
     async def test_detached_with_an_unreachable_provider_falls_back(self) -> None:
         value = _variation("code", provider="OpenAI")
         value["_ldMeta"]["managedInCode"] = False
@@ -1153,7 +1215,7 @@ class TestOwnership:
         assert _names(client) == []
 
 
-# ─── StopFailure (§10.6) ──────────────────────────────────────────
+# ─── StopFailure ─────────────────────────────────────────────────
 
 
 class TestStopFailure:
@@ -1242,7 +1304,7 @@ async def test_live_cli_fires_stop_failure_for_an_auth_error(
     assert root.attributes["error.type"] == "authentication_failed"
 
 
-# ─── max turns and interrupts (§10.6) ─────────────────────────────
+# ─── max turns and interrupts ────────────────────────────────────
 
 
 async def _tool_turn(session: Session, message_id: str, use_id: str) -> None:
@@ -1360,7 +1422,7 @@ class TestInterrupt:
         assert root.attributes["launchdarkly.run.cancelled"] is True
         (tool,) = _by_name(exporter.get_finished_spans(), "execute_tool")
         assert tool.attributes["launchdarkly.run.cancelled"] is True
-        assert tool.attributes["error.type"] == "tool_error"
+        assert tool.attributes["error.type"] == "cancelled"
 
     async def test_a_new_prompt_with_no_interrupt_ends_it_unfinished(
         self, tmp_path: Path, exporter: InMemorySpanExporter
@@ -1497,7 +1559,7 @@ async def test_live_an_unselected_sdk_mcp_tool_is_denied(tmp_path: Path) -> None
     assert denials
 
 
-# ─── tool keys and MCP servers (§10.5) ────────────────────────────
+# ─── tool keys and MCP servers ───────────────────────────────────
 
 
 def _server(name: str, *tools: str) -> Any:

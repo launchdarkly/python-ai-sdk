@@ -156,14 +156,15 @@ async def resolve_openai_agent(
     (``MaxTurnsExceeded``), an error in the app's hooks, a ``RunConfig`` guardrail
     tripwire and a cancellation are reported with the error the Runner raises. A run
     that pauses for a tool approval and is never resumed ends as ``run_unfinished``
-    after *run_timeout_seconds*, when the agent is released, at ``shutdown()``, or at
-    process exit.
+    once *run_timeout_seconds* pass with no signal from the run, when the agent is
+    released, at ``shutdown()``, or at process exit.
 
-    *model_provider* resolves the agent's model name, as ``RunConfig(model_provider=...)``
-    would: the copy carries a ``Model`` object, and the Runner does not pass a model
-    object through its own provider. It defaults to the Agents SDK's ``MultiProvider``,
-    so pass the provider your ``RunConfig`` uses when it is another. An agent with no
-    model gets the provider's default model. The implicit GPT-5 model settings the
+    *model_provider* resolves the agent's model name: the copy carries a ``Model``
+    object, and the Runner does not pass a model object through its own provider.
+    Without it, the name resolves through the ``RunConfig.model_provider`` of the
+    ``Runner`` call the copy runs in, as the Runner would resolve it, and through the
+    Agents SDK's ``MultiProvider`` when that call has no ``RunConfig``. An agent with
+    no model gets the provider's default model. The implicit GPT-5 model settings the
     Runner applies for a model name are applied the same way. A ``RunConfig(model=...)``
     override bypasses the agent's model; wrap it with ``wrap_model_provider()`` or
     ``wrap_model()`` to keep its errors exact.
@@ -880,7 +881,7 @@ class _ResolvedAgentHooks(_AgentHooksBase):
             error = state.tool_errors.pop(call_id, None)
             if error is not None:
                 # The failure function answered the model, so the run goes on, but
-                # the call failed: ERROR with ``tool_error`` and no result (§1.5).
+                # the call failed: ERROR with ``tool_error`` and no result.
                 run.tool_finished(call_id, error=str(error) or type(error).__name__)
                 _mark_error(
                     run.close_child(f"tool:{call_id}"), error, error_type=TOOL_ERROR

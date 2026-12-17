@@ -125,7 +125,8 @@ async def resolve_langchain_prompt(
     The variation's tools are not applied: the application binds its own. Each run that
     receives ``callbacks`` is tracked as one AI run, and the variation's judges, then its
     sampled shadows, run in the background after it succeeds. *run_timeout_seconds* is
-    accepted for parity with the other forms; LangChain reports failures exactly.
+    accepted for parity with the other forms and not used: LangChain reports every
+    run's end exactly, so a model call still in flight is never ended early.
 
     Never raises for a LaunchDarkly condition; raises ``ValueError`` for an empty
     *linked_variation* or a skip flag without its callback.
@@ -181,6 +182,7 @@ async def resolve_langchain_prompt(
                 capture_content=capture_content
             ),
             system_prompt=served_prompt if isinstance(served_prompt, str) else None,
+            exact_end=True,
         )
         callbacks = [_ResolvedCallbackHandler(tracker, _model_name(served_model))]
         return LangChainResolvedPrompt(

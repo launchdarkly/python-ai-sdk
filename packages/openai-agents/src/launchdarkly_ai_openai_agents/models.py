@@ -262,7 +262,10 @@ class TrackedModel(Model):
     """A model that reports each failed call of a code-defined run to LaunchDarkly.
 
     Delegates every call to the model it wraps. Pass a ``Model``, or a model name and
-    the ``ModelProvider`` to resolve it with; a name is resolved on first use. When
+    the ``ModelProvider`` to resolve it with; a name is resolved on first use. With
+    no provider, a name is resolved through the ``RunConfig.model_provider`` of the
+    ``Runner`` call it runs in, as the Runner resolves a name, and through the Agents
+    SDK's ``MultiProvider`` outside one. When
     *default_settings* is set, it is the implicit model settings the Runner would have
     applied for a model name (the GPT-5 defaults), and is applied under the Runner's
     settings on each call."""
@@ -279,18 +282,49 @@ class TrackedModel(Model):
         self._ld_name = name
         self._ld_provider = provider
         self._ld_default_settings = default_settings
+        self._ld_default_provider: ModelProvider | None = None
+        #: The model the name last resolved to, and the Runner's provider that
+        #: resolved it, when no provider was given.
+        self._ld_resolved: tuple[ModelProvider, Model] | None = None
 
     # ── delegation ──
 
     def _inner(self) -> Model:
-        if self._ld_model is None:
-            provider = self._ld_provider
-            if provider is None:
-                from agents.models.multi_provider import MultiProvider
+        if self._ld_model is not None:
+            return self._ld_model
+        provider = self._ld_provider
+        if provider is None:
+            # No provider given: the name goes through the Runner's own
+            # ``RunConfig.model_provider``, as the Runner resolves a model name, and
+            # through the Agents SDK's default outside a Runner call.
+            from .runner_spans import current_model_provider
 
-                provider = self._ld_provider = MultiProvider()
-            self._ld_model = provider.get_model(self._ld_name)
+            provider = current_model_provider()
+            if isinstance(provider, TrackedModelProvider):
+                # This model already reports its calls.
+                provider = provider.wrapped
+            if provider is None:
+                provider = self._default_provider()
+            return self._model_from(provider)
+        self._ld_model = provider.get_model(self._ld_name)
         return self._ld_model
+
+    def _default_provider(self) -> ModelProvider:
+        if self._ld_default_provider is None:
+            from agents.models.multi_provider import MultiProvider
+
+            self._ld_default_provider = MultiProvider()
+        return self._ld_default_provider
+
+    def _model_from(self, provider: ModelProvider) -> Model:
+        """The model *provider* resolves the name to, kept while runs use the same
+        provider (a ``RunConfig()`` per run builds a new one each time)."""
+        last = self._ld_resolved
+        if last is not None and last[0] is provider:
+            return last[1]
+        model = provider.get_model(self._ld_name)
+        self._ld_resolved = (provider, model)
+        return model
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_ld_"):
@@ -326,6 +360,8 @@ class TrackedModel(Model):
     async def close(self) -> None:
         if self._ld_model is not None:
             await self._ld_model.close()
+        if self._ld_resolved is not None:
+            await self._ld_resolved[1].close()
 
     def get_retry_advice(self, request: Any) -> Any:
         return self._inner().get_retry_advice(request)
