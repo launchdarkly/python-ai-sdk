@@ -36,6 +36,7 @@ from launchdarkly_ai_server import (
     set_input_content_attributes,
     set_output_content_attributes,
     set_tool_call_content_attributes,
+    set_usage_span_attributes,
     text_message,
 )
 from launchdarkly_ai_server.lifecycle import effective_capture_content
@@ -178,7 +179,7 @@ class LaunchDarklyTelemetryPlugin(BasePlugin):  # type: ignore[misc]
         if error_code or error_message:
             # Keep usage / finish reason on a failed chat span (blocked prompt, empty stop).
             span.set_attribute("gen_ai.response.model", spanlib.model_name(self.config))
-            spanlib.set_usage_span_attributes(span, usage)
+            set_usage_span_attributes(span, usage)
             if finish_reason:
                 span.set_attribute("gen_ai.response.finish_reasons", [finish_reason])
             detail = str(error_message or error_code or "unknown error")
