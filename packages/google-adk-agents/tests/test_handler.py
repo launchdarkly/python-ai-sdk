@@ -1455,16 +1455,20 @@ class TestChatSpanFailsOnErrorResponse:
             callback_context=SimpleNamespace(),
             llm_response=SimpleNamespace(
                 content=SimpleNamespace(parts=[SimpleNamespace(text="blocked")]),
-                usage_metadata=None,
+                usage_metadata=_usage(prompt=3, candidates=1),
                 partial=False,
                 error_code="SAFETY",
                 error_message="Content was blocked",
+                finish_reason="SAFETY",
             ),
         )
         spans_mod.fail_span.assert_called_once()
         assert spans_mod.fail_span.call_args.args[0] is model_span
         assert isinstance(spans_mod.fail_span.call_args.args[1], AdkErrorEvent)
         spans_mod.finish_model_span.assert_not_called()
+        # Failed chat spans still record usage / finish reason (Bugbot).
+        model_span.set_attribute.assert_any_call("gen_ai.usage.input_tokens", 3)
+        model_span.set_attribute.assert_any_call("gen_ai.usage.output_tokens", 1)
 
     async def test_no_error_fields_still_finishes_ok(self) -> None:
         await create_google_adk_agents_handler()(BASE_CONFIG, "hello")

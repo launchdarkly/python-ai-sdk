@@ -171,21 +171,23 @@ class LaunchDarklyTelemetryPlugin(BasePlugin):  # type: ignore[misc]
         prompt, candidates, _total = spanlib.usage_counts(
             getattr(llm_response, "usage_metadata", None)
         )
+        usage = spanlib.span_usage_from_counts(prompt, candidates)
+        finish_reason = spanlib.finish_reason_of(llm_response)
         error_code = getattr(llm_response, "error_code", None)
         error_message = getattr(llm_response, "error_message", None)
         if error_code or error_message:
+            # Keep usage / finish reason on a failed chat span (blocked prompt, empty stop).
+            span.set_attribute("gen_ai.response.model", spanlib.model_name(self.config))
+            spanlib.set_usage_span_attributes(span, usage)
+            if finish_reason:
+                span.set_attribute("gen_ai.response.finish_reasons", [finish_reason])
             detail = str(error_message or error_code or "unknown error")
             spanlib.fail_span(
                 span,
                 AdkErrorEvent(f"ADK model error ({error_code or 'unknown'}): {detail}"),
             )
             return
-        spanlib.finish_model_span(
-            span,
-            self.config,
-            spanlib.span_usage_from_counts(prompt, candidates),
-            spanlib.finish_reason_of(llm_response),
-        )
+        spanlib.finish_model_span(span, self.config, usage, finish_reason)
 
     async def on_model_error_callback(
         self, *, callback_context: Any, llm_request: Any, error: Exception
