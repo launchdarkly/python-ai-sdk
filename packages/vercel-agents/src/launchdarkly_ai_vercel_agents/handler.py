@@ -5,7 +5,6 @@ import base64
 import inspect
 import json
 from collections.abc import AsyncGenerator, Callable, Mapping
-from types import SimpleNamespace
 from typing import Any
 
 import ai
@@ -30,7 +29,7 @@ from launchdarkly_ai_server import (
 )
 from launchdarkly_ai_server.lifecycle import effective_capture_content
 from launchdarkly_ai_server.parameter_forwarding import select_forwarded_parameters
-from launchdarkly_ai_server.utils import model_parameters
+from launchdarkly_ai_server.utils import model_parameters, to_handler_usage
 
 from ._version import PACKAGE_NAME, __version__
 from .model_id import gateway_inference_region, gateway_model_id
@@ -360,19 +359,24 @@ def build_agent_tools(
     return result
 
 
-def _usage_values(usage: Any) -> tuple[int, int]:
+def _span_usage(usage: Any) -> SpanUsage:
     if usage is None:
-        return 0, 0
+        return SpanUsage()
     input_tokens = getattr(usage, "input_tokens", None)
     output_tokens = getattr(usage, "output_tokens", None)
     if input_tokens is None:
         input_tokens = getattr(usage, "input", 0)
     if output_tokens is None:
         output_tokens = getattr(usage, "output", 0)
-    return int(input_tokens or 0), int(output_tokens or 0)
+    return SpanUsage(
+        input=int(input_tokens or 0),
+        output=int(output_tokens or 0),
+        cache_read=int(getattr(usage, "cache_read_tokens", 0) or 0),
+        cache_creation=int(getattr(usage, "cache_write_tokens", 0) or 0),
+    )
 
 
-def usage_of(stream: Any) -> dict[str, int]:
+def span_usage_of(stream: Any) -> SpanUsage:
     """Total token usage for an agent run.
 
     ``AgentStream`` carries no aggregate usage — each message in the run holds its
@@ -380,16 +384,17 @@ def usage_of(stream: Any) -> dict[str, int]:
     summed rather than read off the stream.
     """
     messages = getattr(stream, "messages", None)
-    if messages:
-        totals = [
-            _usage_values(getattr(message, "usage", None)) for message in messages
-        ]
-        return {
-            "input_tokens": sum(total[0] for total in totals),
-            "output_tokens": sum(total[1] for total in totals),
-        }
-    input_tokens, output_tokens = _usage_values(getattr(stream, "usage", None))
-    return {"input_tokens": input_tokens, "output_tokens": output_tokens}
+    if not messages:
+        return _span_usage(getattr(stream, "usage", None))
+    total = create_run_usage()
+    for message in messages:
+        total.add(_span_usage(getattr(message, "usage", None)))
+    return total.total
+
+
+def usage_of(stream: Any) -> dict[str, int]:
+    usage = span_usage_of(stream)
+    return {"input_tokens": usage.input, "output_tokens": usage.output}
 
 
 def output_of(stream: Any) -> str:
@@ -465,25 +470,18 @@ class _ChatTurns:
         if kind == "stream_end":
             if self._open is None:
                 self._open = start_model_span(self._cfg, self._parent)
-            self._close(getattr(event, "usage", None))
+            raw = getattr(event, "usage", None)
+            self._close(None if raw is None else _span_usage(raw))
             self._closed_a_turn = True
         elif kind == "stream_start" and self._open is None:
             self._open = start_model_span(self._cfg, self._parent)
         return text_delta(event)
 
-    def finish(self, usage: dict[str, int]) -> None:
+    def finish(self, usage: SpanUsage) -> None:
         """Close a turn that never emitted ``stream_end``."""
         if self._open is None:
             return
-        if self._closed_a_turn:
-            self._close(None)
-            return
-        self._close(
-            SimpleNamespace(
-                input_tokens=usage["input_tokens"],
-                output_tokens=usage["output_tokens"],
-            )
-        )
+        self._close(None if self._closed_a_turn else usage)
 
     def cancel(self) -> None:
         if self._open is None:
@@ -513,14 +511,13 @@ class _ChatTurns:
         finish_root_span(root, model_name(cfg), self.spent.total)
         _report_spent_usage(variables, self.spent.total)
 
-    def _close(self, usage: Any) -> None:
-        incoming, outgoing = _usage_values(usage)
+    def _close(self, usage: SpanUsage | None) -> None:
         if usage is not None:
-            self.spent.add(SpanUsage(input=incoming, output=outgoing))
+            self.spent.add(usage)
         finish_model_span(
             self._open,
             model_name(self._cfg),
-            SpanUsage(input=incoming, output=outgoing),
+            usage or SpanUsage(),
         )
         mark_ok(self._open)
         self._open.end()
@@ -583,15 +580,12 @@ def _create_vercel_agents_handler(
             async with agent.run(**run_kwargs) as provider_stream:
                 async for event in provider_stream:
                     turns.observe(event)
-            usage = usage_of(provider_stream)
+            usage = span_usage_of(provider_stream)
             output = output_of(provider_stream)
             turns.finish(usage)
-            span_usage = SpanUsage(
-                input=usage["input_tokens"], output=usage["output_tokens"]
-            )
-            finish_root_span(span, model_name(cfg), span_usage)
+            finish_root_span(span, model_name(cfg), usage)
             mark_ok(span)
-            return {"output": output, "usage": usage}
+            return {"output": output, "usage": to_handler_usage(usage)}
         except asyncio.CancelledError:
             # Not an Exception: a timeout or task.cancel() must still fail the run as
             # cancelled, matching the other handlers and the native graph path.
@@ -643,17 +637,14 @@ def _create_vercel_agents_handler(
                     if text is not None:
                         yield {"type": "chunk", "text": text}
             completed = True
-            usage = usage_of(provider_stream)
+            usage = span_usage_of(provider_stream)
             turns.finish(usage)
-            span_usage = SpanUsage(
-                input=usage["input_tokens"], output=usage["output_tokens"]
-            )
-            finish_root_span(span, model_name(cfg), span_usage)
+            finish_root_span(span, model_name(cfg), usage)
             mark_ok(span)
             yield {
                 "type": "done",
                 "output": output_of(provider_stream),
-                "usage": usage,
+                "usage": to_handler_usage(usage),
             }
         except asyncio.CancelledError:
             cancelled = True

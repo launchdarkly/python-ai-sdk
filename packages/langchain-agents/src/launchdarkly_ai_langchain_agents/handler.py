@@ -39,7 +39,11 @@ from launchdarkly_ai_server import (
 from launchdarkly_ai_server.agui import TurnEmitter
 from launchdarkly_ai_server.lifecycle import effective_capture_content
 from launchdarkly_ai_server.parameter_forwarding import select_forwarded_parameters
-from launchdarkly_ai_server.utils import bedrock_model_id, model_parameters
+from launchdarkly_ai_server.utils import (
+    bedrock_model_id,
+    model_parameters,
+    to_handler_usage,
+)
 
 from ._version import PACKAGE_NAME, __version__
 from .messages import to_lang_chain_messages
@@ -972,10 +976,7 @@ def _create_langchain_agents_handler(
 
             return {
                 "output": output,
-                "usage": {
-                    "input_tokens": run_usage.total.input,
-                    "output_tokens": run_usage.total.output,
-                },
+                "usage": to_handler_usage(run_usage.total),
             }
 
         except Exception as exc:
@@ -1170,10 +1171,7 @@ async def _stream_gen(
         yield {
             "type": "done",
             "output": full_output,
-            "usage": {
-                "input_tokens": run_usage.total.input,
-                "output_tokens": run_usage.total.output,
-            },
+            "usage": to_handler_usage(run_usage.total),
         }
 
     except asyncio.CancelledError:

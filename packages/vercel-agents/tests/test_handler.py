@@ -331,6 +331,23 @@ class TestNativeAgent:
         assert result["usage"] == {"input_tokens": 63, "output_tokens": 15}
 
     @pytest.mark.asyncio
+    async def test_sums_cache_tokens_across_turns_beside_the_inclusive_input(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        stream = AgentStream(text="done", input_tokens=500, output_tokens=5, turns=2)
+        for message in stream.messages:
+            message.usage.cache_read_tokens = 400
+            message.usage.cache_write_tokens = 50
+        ai_runtime.Agent.return_value.run.return_value = stream
+        result = await create_vercel_agents_handler()(CONFIG, "hello")
+        assert result["usage"] == {
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "cache_read_input_tokens": 800,
+            "cache_creation_input_tokens": 100,
+        }
+
+    @pytest.mark.asyncio
     async def test_opens_one_chat_span_per_model_turn(
         self, ai_runtime: MagicMock
     ) -> None:

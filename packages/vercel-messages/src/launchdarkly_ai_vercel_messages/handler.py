@@ -31,7 +31,11 @@ from launchdarkly_ai_server import (
 )
 from launchdarkly_ai_server.lifecycle import effective_capture_content
 from launchdarkly_ai_server.parameter_forwarding import select_forwarded_parameters
-from launchdarkly_ai_server.utils import model_parameters
+from launchdarkly_ai_server.utils import (
+    add_cached_tokens_to_input,
+    model_parameters,
+    to_handler_usage,
+)
 
 from ._version import PACKAGE_NAME, __version__
 from .model_id import gateway_inference_region, gateway_model_id
@@ -415,13 +419,14 @@ def _output_type(
     return create_model(name, __config__=ConfigDict(extra="forbid"), **fields)
 
 
-def _usage(stream: Any) -> dict[str, int]:
+def _usage(stream: Any) -> SpanUsage:
     usage = getattr(stream, "usage", None)
-    input_tokens = int(getattr(usage, "input_tokens", getattr(usage, "input", 0)) or 0)
-    output_tokens = int(
-        getattr(usage, "output_tokens", getattr(usage, "output", 0)) or 0
+    return SpanUsage(
+        input=int(getattr(usage, "input_tokens", getattr(usage, "input", 0)) or 0),
+        output=int(getattr(usage, "output_tokens", getattr(usage, "output", 0)) or 0),
+        cache_read=int(getattr(usage, "cache_read_tokens", 0) or 0),
+        cache_creation=int(getattr(usage, "cache_write_tokens", 0) or 0),
     )
-    return {"input_tokens": input_tokens, "output_tokens": output_tokens}
 
 
 def _text_delta(event: Any) -> str | None:
@@ -466,8 +471,7 @@ async def _run_conversation(
         else None
     )
 
-    input_tokens = 0
-    output_tokens = 0
+    total = SpanUsage()
     # A schema on a turn that can still call tools stops the model from emitting
     # those calls, or fails validation before a final answer exists. Tool turns
     # stay unconstrained; the schema is applied only once the model has stopped
@@ -497,21 +501,17 @@ async def _run_conversation(
                         if text is not None:
                             yield {"type": "chunk", "text": text}
                 usage = _usage(provider_stream)
-                input_tokens += usage["input_tokens"]
-                output_tokens += usage["output_tokens"]
+                total.input += usage.input
+                total.output += usage.output
+                total.cache_read += usage.cache_read
+                total.cache_creation += usage.cache_creation
                 if spent is not None:
-                    spent.add(
-                        SpanUsage(
-                            input=usage["input_tokens"], output=usage["output_tokens"]
-                        )
-                    )
+                    spent.add(usage)
                 # This turn's counts, not the run total. The root span carries the sum.
                 finish_model_span(
                     model_span,
                     model_name(cfg),
-                    SpanUsage(
-                        input=usage["input_tokens"], output=usage["output_tokens"]
-                    ),
+                    usage,
                 )
                 mark_ok(model_span)
                 model_span.end()
@@ -533,10 +533,7 @@ async def _run_conversation(
                 yield {
                     "type": "done",
                     "output": _final_output(provider_stream),
-                    "usage": {
-                        "input_tokens": input_tokens,
-                        "output_tokens": output_tokens,
-                    },
+                    "usage": to_handler_usage(total),
                 }
                 return
             results = [await _tool_result(call, executors, parent) for call in calls]
@@ -616,9 +613,7 @@ def _create_vercel_messages_handler(
                     if event["type"] == "done":
                         text = event["output"]
                         usage = event["usage"]
-            span_usage = SpanUsage(
-                input=usage["input_tokens"], output=usage["output_tokens"]
-            )
+            span_usage = add_cached_tokens_to_input(usage)
             finish_root_span(span, model_name(cfg), span_usage)
             mark_ok(span)
             return {"output": text, "usage": usage}
@@ -681,9 +676,7 @@ def _create_vercel_messages_handler(
                     completed = True
                     output = event["output"]
                     usage = event["usage"]
-            span_usage = SpanUsage(
-                input=usage["input_tokens"], output=usage["output_tokens"]
-            )
+            span_usage = add_cached_tokens_to_input(usage)
             finish_root_span(span, model_name(cfg), span_usage)
             mark_ok(span)
             yield {"type": "done", "output": output, "usage": usage}

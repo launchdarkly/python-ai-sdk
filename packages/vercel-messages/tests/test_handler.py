@@ -625,6 +625,22 @@ class TestUsageAndStreaming:
         assert result["usage"] == {"input_tokens": 12, "output_tokens": 7}
 
     @pytest.mark.asyncio
+    async def test_returns_cache_tokens_beside_the_inclusive_input(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        stream = FakeStream(input_tokens=1000, output_tokens=7)
+        stream.usage.cache_read_tokens = 900
+        stream.usage.cache_write_tokens = 88
+        ai_runtime.stream.return_value = stream
+        result = await create_vercel_messages_handler()(CONFIG, "hello")
+        assert result["usage"] == {
+            "input_tokens": 12,
+            "output_tokens": 7,
+            "cache_read_input_tokens": 900,
+            "cache_creation_input_tokens": 88,
+        }
+
+    @pytest.mark.asyncio
     async def test_stream_forwards_deltas_and_emits_one_done(
         self, ai_runtime: MagicMock
     ) -> None:

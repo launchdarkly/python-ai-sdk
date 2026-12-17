@@ -437,6 +437,31 @@ class TestToolsAndUsage:
         assert a.await_args_list[1].args == ({"x": 3},)
         assert result["usage"] == {"input_tokens": 10, "output_tokens": 4}
 
+    async def test_returns_cache_tokens_summed_across_turns_beside_the_inclusive_input(
+        self,
+    ) -> None:
+        first = _response(
+            None,
+            tool_calls=[_tool_call("a", "c1", "{}")],
+            prompt_tokens=100,
+            completion_tokens=1,
+        )
+        first.usage.prompt_tokens_details = SimpleNamespace(cached_tokens=60)
+        first.usage.cache_creation_input_tokens = 30
+        second = _response("done", prompt_tokens=200, completion_tokens=2)
+        second.usage.prompt_tokens_details = SimpleNamespace(cached_tokens=150)
+        completion = AsyncMock(side_effect=[first, second])
+        config = {**CONFIG, "tools": {"a": {"description": "a", "parameters": {}}}}
+        result = await create_litellm_messages_handler(completion=completion)(
+            config, "q", {"a": AsyncMock(return_value="A")}
+        )
+        assert result["usage"] == {
+            "input_tokens": 60,
+            "output_tokens": 3,
+            "cache_read_input_tokens": 210,
+            "cache_creation_input_tokens": 30,
+        }
+
 
 class TestStructuredOutput:
     async def test_response_format_is_handler_owned_and_json_is_best_effort(
