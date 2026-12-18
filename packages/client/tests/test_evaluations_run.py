@@ -4896,6 +4896,40 @@ async def test_events_queued_never_exceed_the_flush_bound_while_rows_finish_toge
 
 
 @pytest.mark.asyncio
+async def test_a_failed_bound_flush_fails_the_run_after_the_final_flush(
+    stub_sdk_client: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "launchdarkly_ai_server.evaluations.module._EVENT_FLUSH_BOUND", 2
+    )
+    flushes: list[str] = []
+
+    async def fail_first_flush_after_a_criterion() -> None:
+        tracked = [c.args[0] for c in stub_sdk_client.track.call_args_list]
+        if "$ld:ai:offline-evals:criterion" in tracked and "failed" not in flushes:
+            flushes.append("failed")
+            raise RuntimeError("bound flush failed")
+        flushes.append("ok")
+
+    stub_sdk_client.flush = AsyncMock(side_effect=fail_first_flush_after_a_criterion)
+    transport = SequencedTransport(
+        [*INLINE_ENSURE, INLINE_RUN, response(200, {}), inline_summary(3)]
+    )
+    with pytest.raises(RuntimeError, match="bound flush failed"):
+        await init_evaluations(
+            project_key="proj", api_key="token", transport=transport
+        ).run(
+            key="inline-eval",
+            dataset=INLINE_ROWS,
+            handler=tagged(echo_handler),
+            generation=INLINE_GENERATION,
+            criteria=[Scorer(name="always", fn=lambda row, output: 1.0)],
+        )
+
+    assert flushes[flushes.index("failed") + 1 :] != []
+
+
+@pytest.mark.asyncio
 async def test_a_failing_row_lets_the_other_rows_finish_before_the_run_raises(
     stub_sdk_client: MagicMock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
