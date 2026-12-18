@@ -1452,6 +1452,75 @@ class TestGraph:
         assert agent.model == "gpt-served"
         assert agent.tools is code.tools
 
+    @pytest.mark.parametrize(
+        ("served", "managed_in_code"),
+        [("other", True), ("code", False)],
+        ids=["different-served", "launchdarkly-owned"],
+    )
+    async def test_a_serving_node_offers_its_skill_tools_to_the_code_agent(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        served: str,
+        managed_in_code: bool,
+    ) -> None:
+        """A variation applied to a code agent — a served variation that differs
+        from the linked one, or a linked one LaunchDarkly owns — selects tools by
+        name from the merged config, so a tool only an attached skill pins is
+        built from its handler and offered beside the code's own."""
+        import hashlib
+
+        from launchdarkly_ai_server import InMemorySkillStore, set_skill_store
+        from launchdarkly_ai_server.skills_core import clear_state
+
+        body = "---\nname: W\n---\nWeather.\n"
+        set_skill_store(
+            InMemorySkillStore(
+                {
+                    "weather:1": {
+                        "key": "weather",
+                        "version": 1,
+                        "content": body,
+                        "contentHash": hashlib.sha256(body.encode()).hexdigest(),
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "get-weather",
+                                "description": "Gets the weather.",
+                                "parameters": {"type": "object", "properties": {}},
+                            }
+                        ],
+                    }
+                }
+            )
+        )
+        definition = _graph(served)
+        definition.root.meta["managedInCode"] = managed_in_code
+        definition.root.config["skills"] = [{"key": "weather", "version": 1}]
+        captured: dict[str, Any] = {}
+
+        async def fake_run(agent: Any, prompt: Any, **kwargs: Any) -> Any:
+            captured["agent"] = agent
+            return SimpleNamespace(final_output="ok", raw_responses=[])
+
+        monkeypatch.setattr(Runner, "run", fake_run)
+
+        async def weather(args: dict[str, Any]) -> str:
+            return "sunny"
+
+        try:
+            await to_openai_agents(
+                _ready(definition),
+                {
+                    "agents": {"root": _code_agent()},
+                    "linked_variations": {"root": "code"},
+                    "tool_handlers": {"get-weather": weather},
+                },
+            ).invoke("hi")
+        finally:
+            clear_state()
+        names = [t.name for t in captured["agent"].tools]
+        assert "get-weather" in names
+
     async def test_code_agents_with_one_name_are_tracked_as_their_own_nodes(
         self,
     ) -> None:

@@ -187,7 +187,9 @@ def _code_node_agent(
         try:
             changes = _variation_changes(
                 code_agent,
-                node.config,
+                # The skill-merged config, so a tool only an attached skill pins
+                # is selected like a variation tool and built from its handler.
+                _config_with_skill_tools(node.key, node.config),
                 variables,
                 tool_handlers,
                 config_key=node.key,
