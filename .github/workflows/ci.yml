@@ -40,6 +40,18 @@ jobs:
       # Audits the committed uv.lock as-is (no `uv lock` first), so a vulnerable pin fails here.
       - run: make audit
 
+  # ─── Lockfile freshness ─────────────────────────────────────────────────────
+  lock-check:
+    name: Lockfile is current
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      # No `uv lock` first: the other jobs re-lock before syncing, which hides a stale committed lock.
+      - run: uv lock --check
+
   # ─── Setup ──────────────────────────────────────────────────────────────────
   setup:
     name: Install & sync
