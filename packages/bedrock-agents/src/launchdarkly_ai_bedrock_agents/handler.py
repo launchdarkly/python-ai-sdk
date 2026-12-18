@@ -23,6 +23,7 @@ from launchdarkly_ai_server import (
     SpanUsage,
     _config,
     _create_handler,
+    _report_spent_usage,
     end_span_once,
     end_unfinished_spans,
     is_function_tool,
@@ -475,7 +476,7 @@ class _RunSpans:
         call_id = str(event.tool_use.get("toolUseId", ""))
         span = self.open_tool_spans.get(call_id)
         if event.exception is not None:
-            fail_span(span, event.exception)
+            fail_span(span, event.exception, error_type="tool_error")
             self.open_tool_spans.pop(call_id, None)
             return
         try:
@@ -485,14 +486,14 @@ class _RunSpans:
             succeed_span(span)
             self.open_tool_spans.pop(call_id, None)
         except Exception as exc:
-            fail_span(span, exc)
+            fail_span(span, exc, error_type="tool_error")
             self.open_tool_spans.pop(call_id, None)
             raise
 
     def close_open_spans(self, error: BaseException) -> None:
         """Fail child spans still open when Strands raises."""
         for span in self.open_tool_spans.values():
-            fail_span(span, error)
+            fail_span(span, error, error_type="tool_error")
         self.open_tool_spans.clear()
         if self.open_model_span is not None:
             fail_span(self.open_model_span, error)
@@ -736,6 +737,9 @@ def _create_bedrock_agents_handler(
             raise
         finally:
             if run_spans is not None:
+                if run_spans.reported:
+                    # config() tracks these tokens only when the run failed or was cancelled.
+                    _report_spent_usage(values, run_spans.span_usage)
                 run_spans.cancel_open_spans()
             end_unfinished_spans(open_root)
 
@@ -814,6 +818,8 @@ def _create_bedrock_agents_handler(
             fail_span(root, exc, ended)
             raise
         finally:
+            if run_spans is not None and run_spans.reported:
+                _report_spent_usage(values, run_spans.span_usage)
             if run_spans is not None and root is not None and id(root) not in ended:
                 if run_spans.reported:
                     finish_root_span(root, cfg, run_spans.span_usage)

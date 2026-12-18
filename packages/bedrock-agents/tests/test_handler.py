@@ -220,7 +220,7 @@ class TestToolConversion:
         result = await agent_cls.call_args.kwargs["tools"][0](id=42)
 
         lookup.assert_awaited_once_with({"id": 42})
-        assert result == '{"value": "found"}'
+        assert result == '{"value":"found"}'
 
     async def test_a_non_identifier_parameter_name_fails_conversion(self) -> None:
         config = {
@@ -337,7 +337,7 @@ class TestModelDrivenToolCall:
         assert spec["inputSchema"]["json"]["required"] == ["id"]
         tool_result = client.requests[1]["messages"][-1]["content"][0]["toolResult"]
         assert tool_result["status"] == "success"
-        assert tool_result["content"] == [{"text": '{"value": 42}'}]
+        assert tool_result["content"] == [{"text": '{"value":42}'}]
 
     async def test_an_omitted_optional_parameter_is_not_passed_to_the_handler(
         self,
@@ -420,7 +420,7 @@ class TestToolResultSerialization:
 
     async def test_non_ascii_dict_result_is_text_json(self) -> None:
         assert await self._tool_result({"temp": 72, "city": "Zürich"}) == (
-            '{"temp": 72, "city": "Zürich"}'
+            '{"temp":72,"city":"Zürich"}'
         )
 
     async def test_null_result_is_empty_text(self) -> None:
@@ -1126,3 +1126,25 @@ def _new_span(spans: list[_RecordingSpan], name: str) -> _RecordingSpan:
     span = _RecordingSpan(name)
     spans.append(span)
     return span
+
+
+class TestFailedToolSpans:
+    """A tool the model called that ends in error is marked tool_error."""
+
+    def test_after_hook_marks_a_failed_tool_call_tool_error(self) -> None:
+        import launchdarkly_ai_bedrock_agents.spans as spans_mod
+
+        recorder = SpanRecorder()
+        with patch.object(spans_mod, "trace", recorder):
+            run_spans = handler_module._RunSpans(None, False)
+            tool_use = {"toolUseId": "t1", "name": "lookup", "input": {}}
+            run_spans.before(SimpleNamespace(tool_use=tool_use))
+            run_spans.after(
+                SimpleNamespace(
+                    tool_use=tool_use, exception=RuntimeError("boom"), result=None
+                )
+            )
+
+        span = recorder.named("execute_tool ")[0]
+        assert span.attributes["error.type"] == "tool_error"
+        assert not span.is_recording()

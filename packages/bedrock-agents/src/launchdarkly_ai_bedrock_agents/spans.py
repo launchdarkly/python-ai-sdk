@@ -9,6 +9,7 @@ from launchdarkly_ai_server import (
     SpanMessage,
     SpanMessagePart,
     SpanUsage,
+    _set_error_attributes,
     number_or_zero,
     set_ld_span_attributes,
     set_model_identity_attributes,
@@ -152,10 +153,17 @@ def mark_ok(span: Any) -> None:
         span.set_status(StatusCode.OK)
 
 
-def fail_span(span: Any, error: BaseException, ended: set[int] | None = None) -> None:
+def fail_span(
+    span: Any,
+    error: BaseException,
+    ended: set[int] | None = None,
+    *,
+    error_type: str | None = None,
+) -> None:
     if span is None:
         return
     span.record_exception(error)
+    _set_error_attributes(span, error, error_type=error_type)
     span.set_status(StatusCode.ERROR, str(error))
     if ended is None:
         span.end()

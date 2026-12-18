@@ -23,6 +23,7 @@ from launchdarkly_ai_server import (
     SpanMessagePart,
     _config,
     _create_handler,
+    _report_spent_usage,
     end_span_once,
     end_unfinished_spans,
     is_function_tool,
@@ -286,7 +287,7 @@ async def _execute_tool(
         end_span_once(span, set(), abandoned=True, cancelled=True)
         raise
     except Exception as exc:
-        fail_span(span, exc)
+        fail_span(span, exc, error_type="tool_error")
         if open_tool_spans is not None:
             open_tool_spans.pop(call_id, None)
         raise
@@ -491,6 +492,9 @@ async def _call(
         open_root = None
         raise
     finally:
+        if usage.reported:
+            # config() tracks these tokens only when the run failed or was cancelled.
+            _report_spent_usage(variables, usage.span)
         end_unfinished_spans(
             *open_tool_spans.values(),
             open_model,
@@ -674,6 +678,8 @@ async def _stream(
         fail_span(root, exc, ended)
         raise
     finally:
+        if usage.reported:
+            _report_spent_usage(variables, usage.span)
         for open_tool_span in open_tool_spans.values():
             end_span_once(
                 open_tool_span,

@@ -536,7 +536,7 @@ class TestToolResultSerialization:
 
     async def test_non_ascii_dict_result_is_text_json(self) -> None:
         content = await self._tool_result_content({"temp": 72, "city": "Zürich"})
-        assert content == [{"text": '{"temp": 72, "city": "Zürich"}'}]
+        assert content == [{"text": '{"temp":72,"city":"Zürich"}'}]
 
     async def test_null_result_is_empty_text(self) -> None:
         assert await self._tool_result_content(None) == [{"text": ""}]
@@ -951,3 +951,49 @@ def _new_span(spans: list[_RecordingSpan], name: str) -> _RecordingSpan:
     span = _RecordingSpan(name)
     spans.append(span)
     return span
+
+
+class TestFailedToolRunReportsWhatItSpent:
+    """A failing tool marks its span tool_error and tells config() the tokens already spent."""
+
+    async def test_tool_failure_sets_tool_error_and_reports_usage(self) -> None:
+        from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY
+
+        turn = {
+            "output": {
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"toolUse": {"toolUseId": "t1", "name": "lookup", "input": {}}}
+                    ],
+                }
+            },
+            "stopReason": "tool_use",
+            "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+        }
+        client = MagicMock()
+        client.converse = AsyncMock(side_effect=[turn, response()])
+        config = {
+            **BASE_CONFIG,
+            "tools": {
+                "lookup": {
+                    "name": "lookup",
+                    "description": "x",
+                    "parameters": {"type": "object"},
+                }
+            },
+        }
+        sink: dict[str, Any] = {}
+        ctx, rec = _recording()
+
+        def boom(_args: Any) -> Any:
+            raise RuntimeError("tool broke")
+
+        with ctx, pytest.raises(RuntimeError, match="tool broke"):
+            await create_bedrock_messages_handler(client=client)(
+                config, "q", {"lookup": boom}, {_SPENT_USAGE_KEY: sink}
+            )
+
+        assert rec.named("execute_tool ")[0].attributes["error.type"] == "tool_error"
+        assert sink["usage"]["input"] == 10
+        assert sink["usage"]["output"] == 5
