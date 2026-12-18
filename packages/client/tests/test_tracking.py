@@ -91,6 +91,13 @@ class TestWrapToolHandlers:
         result = wrap_tool_handlers(None, CONTEXT, TRACK_DATA)
         assert result == {}
 
+    def test_builtin_without_signature_still_wraps(self) -> None:
+        # Builtins raise ValueError from inspect.signature; wrapping must not.
+        mock_client = _make_mock_client()
+        with patch("launchdarkly_ai_server.lifecycle._client", mock_client):
+            wrapped = wrap_tool_handlers({"len": len}, CONTEXT, TRACK_DATA)
+        assert callable(wrapped["len"])
+
 
 class TestHandlerVariables:
     @pytest.mark.parametrize(
