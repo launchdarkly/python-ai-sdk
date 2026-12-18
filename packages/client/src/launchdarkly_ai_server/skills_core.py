@@ -856,7 +856,8 @@ def _config_with_skill_tools(config_key: str, config: AiConfigRep) -> AiConfigRe
     refs = config["skills"]
     rejection = skills_field_rejection_reason(refs)
     if rejection is not None:
-        logger.warning(
+        _warn_once(
+            ("skills", config_key),
             "AI Config '%s' has an invalid skills field (%s), so no skill tools "
             "are offered.",
             config_key,

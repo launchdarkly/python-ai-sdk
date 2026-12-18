@@ -693,6 +693,25 @@ class TestOfferingSkillTools:
         cfg["skills"] = skills
         assert _config_with_skill_tools("k", cfg) == cfg
 
+    @pytest.mark.parametrize(
+        "skills", ["a", [{"key": "a"}]], ids=["string", "no-version"]
+    )
+    def test_a_malformed_skills_field_warns_once_per_process(
+        self, skills: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Like the drop, conflict and unavailable warnings: the first run of an
+        AI Config warns, and later runs of the same key stay quiet. Each call
+        gets a fresh unmerged config, so only the identity key can dedupe it.
+        (A null ``skills`` never warns: it is falsy, so it is treated as no
+        skills at all.)"""
+        set_skill_store(_store(_envelope("a", tools=[_tool("a1")])))
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            for _ in range(2):
+                cfg = _cfg()
+                cfg["skills"] = skills
+                _config_with_skill_tools("k", cfg)
+        assert len(_warnings(caplog)) == 1
+
     async def test_inspect_config_returns_only_the_variations_own_tools(
         self, mock_ld_client: Any
     ) -> None:
