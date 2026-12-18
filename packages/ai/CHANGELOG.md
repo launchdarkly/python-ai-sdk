@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.2.0](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-python-1.1.0...launchdarkly-ai-python-1.2.0) (2026-12-17)
+
+
+### Features
+
+* **shadow-requests:** promote shadow requests to core config() ([#346](https://github.com/launchdarkly/python-ai-sdk/issues/346)) ([e6aa573](https://github.com/launchdarkly/python-ai-sdk/commit/e6aa573f2da86c3967c3e4369f7152cbad16edd3))
+
+
+### Bug Fixes
+
+* **ai:** raise the ai-server floor, document opencode timeout and failure tracking ([#353](https://github.com/launchdarkly/python-ai-sdk/issues/353)) ([e1ca18e](https://github.com/launchdarkly/python-ai-sdk/commit/e1ca18efe061b7f1ed199d383ff1833c5c994769))
+
 ## [1.1.0](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-python-1.0.0...launchdarkly-ai-python-1.1.0) (2026-11-12)
 
 

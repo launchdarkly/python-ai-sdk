@@ -123,6 +123,8 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 @pytest.fixture
 def mock_ld_client() -> Any:
     client = MagicMock()
+    # no variation_detail: config() reads variation() and runs no shadows
+    client.variation_detail = None
     client.track = MagicMock()
     client.flush = AsyncMock()
     client.close = AsyncMock()
@@ -730,9 +732,7 @@ class TestOfferingSkillTools:
     def test_shadow_variations_get_no_skill_tools(self) -> None:
         """A shadow runs with no tools (README) and no tool handlers, so the
         skill tools are not merged in and the store is not read."""
-        from launchdarkly_ai_server.experimental.shadow_requests import (
-            _shadow_variation,
-        )
+        from launchdarkly_ai_server.shadows import _shadow_variation
 
         store = _store(_envelope("s", tools=[_tool("t")]))
         store.get_object = MagicMock(wraps=store.get_object)  # type: ignore[method-assign]

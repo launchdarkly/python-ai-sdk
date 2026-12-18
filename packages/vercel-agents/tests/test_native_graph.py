@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -140,6 +141,54 @@ class RunStream:
 
     async def __anext__(self) -> Any:
         raise StopAsyncIteration
+
+
+def _assert_each_node_has_its_own_run_id(
+    track_calls: list[tuple[str, Any]],
+    graph_run_id: Any,
+    graph_key: str,
+    node_keys: set[str],
+) -> set[str]:
+    """Each node's events carry that node's own ``runId`` and the graph key, and every
+    graph-level event carries the graph's ``runId``. Returns the node run ids."""
+    assert graph_run_id
+    graph_events = [d for e, d in track_calls if e.startswith("$ld:ai:graph:")]
+    assert graph_events
+    assert {d["runId"] for d in graph_events} == {graph_run_id}
+
+    run_ids_by_node: dict[str, set[str]] = {}
+    for event, data in track_calls:
+        if event.startswith("$ld:ai:graph:"):
+            continue
+        assert data["graphKey"] == graph_key
+        run_ids_by_node.setdefault(data["configKey"], set()).add(data["runId"])
+    assert set(run_ids_by_node) == node_keys
+    for run_ids in run_ids_by_node.values():
+        assert len(run_ids) == 1
+    node_run_ids = set().union(*run_ids_by_node.values())
+    assert len(node_run_ids) == len(node_keys)
+    assert graph_run_id not in node_run_ids
+    return node_run_ids
+
+
+def _assert_two_runs_use_their_own_run_ids(
+    runs: list[tuple[list[tuple[str, Any]], Any]],
+    graph_key: str,
+    node_keys: set[str],
+) -> None:
+    """Two invocations of the same runner: each run tracks every node under its own
+    ``runId``, and across both runs the node and graph run ids are all distinct."""
+    assert len(runs) == 2
+    node_run_ids: set[str] = set()
+    graph_run_ids: set[str] = set()
+    for track_calls, graph_run_id in runs:
+        node_run_ids |= _assert_each_node_has_its_own_run_id(
+            track_calls, graph_run_id, graph_key, node_keys
+        )
+        graph_run_ids.add(graph_run_id)
+    assert len(node_run_ids) == 2 * len(node_keys)
+    assert len(graph_run_ids) == 2
+    assert not node_run_ids & graph_run_ids
 
 
 @pytest.fixture
@@ -413,6 +462,49 @@ class TestTelemetryAndCleanup:
         assert graph_level == ["vercel-graph"] * 3
 
     @pytest.mark.asyncio
+    async def test_each_node_is_tracked_under_its_own_run_id(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        """Root and leaf each get their own run id; graph events keep the graph's.
+        Invoking the same runner twice uses four node run ids and two graph run ids."""
+        ai_runtime._follow_handoff = True
+        client = MagicMock()
+        span = MagicMock()
+        tracer = MagicMock()
+        tracer.start_span.return_value = span
+        calls_per_run: list[int] = []
+        with (
+            patch.object(native_graph_mod, "get_client", return_value=client),
+            patch.object(native_graph_mod.trace, "get_tracer", return_value=tracer),
+        ):
+            # A task, unlike a bare coroutine, can be awaited on each call.
+            runner = to_vercel_agents(
+                asyncio.ensure_future(_definition(_graph())),
+                {"context": {"kind": "user", "key": "u"}},
+            )
+            for _ in range(2):
+                # The fixture's first agent of each run is the one that hands off.
+                ai_runtime._created.clear()
+                await runner.invoke("hello")
+                calls_per_run.append(client.track.call_count)
+
+        graph_run_ids = [
+            c.args[1]
+            for c in span.set_attribute.call_args_list
+            if c.args[0] == "launchdarkly.run.id"
+        ]
+        track_calls = [(c.args[0], c.args[2]) for c in client.track.call_args_list]
+        bounds = [0, *calls_per_run]
+        runs = [track_calls[a:b] for a, b in itertools.pairwise(bounds)]
+        for run_calls in runs:
+            assert "$ld:ai:graph:handoff_success" in [e for e, _ in run_calls]
+        _assert_two_runs_use_their_own_run_ids(
+            list(zip(runs, graph_run_ids, strict=True)),
+            "vercel-graph",
+            {"root", "leaf"},
+        )
+
+    @pytest.mark.asyncio
     async def test_no_context_emits_no_launchdarkly_tracking(
         self, ai_runtime: MagicMock
     ) -> None:
@@ -452,7 +544,11 @@ class TestTelemetryAndCleanup:
                 _definition(_graph()), {"context": {"kind": "user", "key": "u"}}
             ).invoke("hello")
         tracked = [call.args[0] for call in client.track.call_args_list]
-        assert tracked == ["$ld:ai:graph:invocation_failure"]
+        # No node had started, so only the graph fails.
+        assert tracked == [
+            "$ld:ai:graph:duration:total",
+            "$ld:ai:graph:invocation_failure",
+        ]
         span.record_exception.assert_called_once()
         span.end.assert_called_once()
 
@@ -593,3 +689,152 @@ async def test_native_graph_adapters_offer_a_nodes_skill_tools(
     ]
     # The leaf does not attach the skill, so it is offered only its own tool.
     assert [tool.name for tool in leaf_tools] == ["leaf-tool"]
+
+
+class FailingStream(RunStream):
+    """A node run that completed one message, then raised *error*."""
+
+    def __init__(
+        self, error: BaseException, *, input_tokens: int, output_tokens: int
+    ) -> None:
+        super().__init__("", input_tokens=input_tokens, output_tokens=output_tokens)
+        self.error = error
+
+    async def __anext__(self) -> Any:
+        raise self.error
+
+
+class TestFailedAndCancelledNodes:
+    """A failed or cancelled native graph run ends the node entry still open with
+    ``$ld:ai:generation:error`` under that entry's run id, plus the tokens it had
+    spent, and fails the graph span and graph events, the same as ``config()``."""
+
+    @staticmethod
+    def _fail_leaf(ai_runtime: MagicMock, stream: Any) -> None:
+        """Root hands off to the leaf, and the leaf's run is *stream*."""
+        ai_runtime._follow_handoff = True
+        build = ai_runtime.Agent.side_effect
+
+        def _agent(**kwargs: Any) -> Any:
+            agent = build(**kwargs)
+            if len(ai_runtime._created) == 2:
+                agent.run.return_value = stream
+            return agent
+
+        ai_runtime.Agent.side_effect = _agent
+
+    @staticmethod
+    async def _invoke(*, expect: type[BaseException]) -> tuple[MagicMock, MagicMock]:
+        client = MagicMock()
+        span = MagicMock()
+        tracer = MagicMock()
+        tracer.start_span.return_value = span
+        with (
+            patch.object(native_graph_mod, "get_client", return_value=client),
+            patch.object(native_graph_mod, "to_ld_context", lambda _c, ctx: ctx),
+            patch.object(native_graph_mod.trace, "get_tracer", return_value=tracer),
+            pytest.raises(expect),
+        ):
+            await to_vercel_agents(
+                _definition(_graph()), {"context": {"kind": "user", "key": "u"}}
+            ).invoke("hello")
+        span.end.assert_called_once()
+        return client, span
+
+    @staticmethod
+    def _node(client: MagicMock, key: str) -> list[tuple[str, Any]]:
+        return [
+            (c.args[0], c.args[3])
+            for c in client.track.call_args_list
+            if not c.args[0].startswith("$ld:ai:graph:")
+            and c.args[2]["configKey"] == key
+        ]
+
+    @staticmethod
+    def _graph_events(client: MagicMock) -> list[str]:
+        return [
+            c.args[0]
+            for c in client.track.call_args_list
+            if c.args[0].startswith("$ld:ai:graph:")
+        ]
+
+    @staticmethod
+    def _attrs(span: MagicMock) -> dict[str, Any]:
+        return {c.args[0]: c.args[1] for c in span.set_attribute.call_args_list}
+
+    @pytest.mark.asyncio
+    async def test_a_later_node_failure_fails_only_that_node(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        from opentelemetry.trace import StatusCode
+
+        class RateLimitError(Exception):
+            status_code = 429
+
+        self._fail_leaf(
+            ai_runtime,
+            FailingStream(RateLimitError("slow down"), input_tokens=7, output_tokens=3),
+        )
+        client, span = await self._invoke(expect=RateLimitError)
+        assert self._node(client, "root") == [("$ld:ai:generation:success", 1)]
+        assert self._node(client, "leaf") == [
+            ("$ld:ai:generation:error", 1),
+            ("$ld:ai:tokens:total", 10),
+            ("$ld:ai:tokens:input", 7),
+            ("$ld:ai:tokens:output", 3),
+        ]
+        leaf_ids = {
+            c.args[2]["runId"]
+            for c in client.track.call_args_list
+            if c.args[2]["configKey"] == "leaf"
+            and not c.args[0].startswith("$ld:ai:graph:")
+        }
+        assert len(leaf_ids) == 1
+        assert self._graph_events(client)[-2:] == [
+            "$ld:ai:graph:duration:total",
+            "$ld:ai:graph:invocation_failure",
+        ]
+        attrs = self._attrs(span)
+        assert attrs["error.type"] == "RateLimitError"
+        assert attrs["http.response.status_code"] == 429
+        assert span.set_status.call_args.args[0] is StatusCode.ERROR
+        span.record_exception.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_a_failure_before_any_usage_sends_no_tokens(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        self._fail_leaf(
+            ai_runtime,
+            FailingStream(RuntimeError("no turn"), input_tokens=0, output_tokens=0),
+        )
+        client, span = await self._invoke(expect=RuntimeError)
+        assert self._node(client, "leaf") == [("$ld:ai:generation:error", 1)]
+        assert self._attrs(span)["error.type"] == "RuntimeError"
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_run_is_a_failure_and_still_raises(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        from opentelemetry.trace import StatusCode
+
+        self._fail_leaf(
+            ai_runtime,
+            FailingStream(asyncio.CancelledError(), input_tokens=2, output_tokens=2),
+        )
+        client, span = await self._invoke(expect=asyncio.CancelledError)
+        assert self._node(client, "leaf") == [
+            ("$ld:ai:generation:error", 1),
+            ("$ld:ai:tokens:total", 4),
+            ("$ld:ai:tokens:input", 2),
+            ("$ld:ai:tokens:output", 2),
+        ]
+        graph = self._graph_events(client)
+        assert graph.count("$ld:ai:graph:invocation_failure") == 1
+        assert graph.count("$ld:ai:graph:duration:total") == 1
+        assert "$ld:ai:graph:invocation_success" not in graph
+        attrs = self._attrs(span)
+        assert attrs["error.type"] == "cancelled"
+        assert attrs["launchdarkly.run.cancelled"] is True
+        assert span.set_status.call_args.args[0] is StatusCode.ERROR
+        span.record_exception.assert_not_called()

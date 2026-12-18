@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.3.0](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-server-1.2.1...launchdarkly-ai-server-1.3.0) (2026-12-17)
+
+
+### Features
+
+* add launchdarkly.environment.id to every root span, shadows included ([#331](https://github.com/launchdarkly/python-ai-sdk/issues/331)) ([01d6d24](https://github.com/launchdarkly/python-ai-sdk/commit/01d6d242e47d24d772bb85455e85fa57de86e8e7))
+* **client:** report cancelled calls and the tokens a failed call spent ([#352](https://github.com/launchdarkly/python-ai-sdk/issues/352)) ([0289a92](https://github.com/launchdarkly/python-ai-sdk/commit/0289a9214425f5e287bd39ebd8cec7b29a1e5a1f))
+* **langchain:** route Gemini configs to ChatGoogleGenerativeAI ([#320](https://github.com/launchdarkly/python-ai-sdk/issues/320)) ([6a10959](https://github.com/launchdarkly/python-ai-sdk/commit/6a109593b91a7f806f31382605d5352de96808da))
+* report cache tokens in offline eval generation event usage ([#355](https://github.com/launchdarkly/python-ai-sdk/issues/355)) ([5f65f22](https://github.com/launchdarkly/python-ai-sdk/commit/5f65f2222a42563bb036f78b56bbc55c2ef05813))
+* **shadow-requests:** promote shadow requests to core config() ([#346](https://github.com/launchdarkly/python-ai-sdk/issues/346)) ([e6aa573](https://github.com/launchdarkly/python-ai-sdk/commit/e6aa573f2da86c3967c3e4369f7152cbad16edd3))
+
+
+### Bug Fixes
+
+* **client:** write tool span payloads as compact UTF-8 JSON ([#317](https://github.com/launchdarkly/python-ai-sdk/issues/317)) ([d9a40a4](https://github.com/launchdarkly/python-ai-sdk/commit/d9a40a4fa8f916adb5f6bdc1bf49ec955de20a3c))
+* mark failed tool spans with error.type tool_error ([#319](https://github.com/launchdarkly/python-ai-sdk/issues/319)) ([ae10821](https://github.com/launchdarkly/python-ai-sdk/commit/ae108218d2ec7c1fa68b23e08a38173735076f09))
+
+## [1.2.1](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-server-1.2.0...launchdarkly-ai-server-1.2.1) (2026-12-07)
+
+
+### Experimental
+
+* **shadow-requests:** send shadow events under $ld:ai-shadow:* keys ([a48604f](https://github.com/launchdarkly/python-ai-sdk/commit/a48604f55fb3855a4198d43c593c28ed7dd44add))
+
+
+### Documentation
+
+* fix the reconcile version and document dropped model parameters ([#332](https://github.com/launchdarkly/python-ai-sdk/issues/332)) ([2873c85](https://github.com/launchdarkly/python-ai-sdk/commit/2873c8542bbf4cadedecf91fcd3a31d91b6ccdce))
+
 ## [1.2.0](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-server-1.1.0...launchdarkly-ai-server-1.2.0) (2026-11-24)
 
 

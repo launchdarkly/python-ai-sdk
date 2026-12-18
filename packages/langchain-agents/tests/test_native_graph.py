@@ -6,10 +6,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
 import json
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -322,6 +323,54 @@ def _assert_two_runs_two_run_ids(
         for data in graph_events:
             assert data["runId"] == span_run_id
     assert span_run_ids[0] != span_run_ids[1]
+
+
+def _assert_each_node_has_its_own_run_id(
+    track_calls: list[tuple[str, Any]],
+    graph_run_id: Any,
+    graph_key: str,
+    node_keys: set[str],
+) -> set[str]:
+    """Each node's events carry that node's own ``runId`` and the graph key, and every
+    graph-level event carries the graph's ``runId``. Returns the node run ids."""
+    assert graph_run_id
+    graph_events = [d for e, d in track_calls if e.startswith("$ld:ai:graph:")]
+    assert graph_events
+    assert {d["runId"] for d in graph_events} == {graph_run_id}
+
+    run_ids_by_node: dict[str, set[str]] = {}
+    for event, data in track_calls:
+        if event.startswith("$ld:ai:graph:"):
+            continue
+        assert data["graphKey"] == graph_key
+        run_ids_by_node.setdefault(data["configKey"], set()).add(data["runId"])
+    assert set(run_ids_by_node) == node_keys
+    for run_ids in run_ids_by_node.values():
+        assert len(run_ids) == 1
+    node_run_ids = set().union(*run_ids_by_node.values())
+    assert len(node_run_ids) == len(node_keys)
+    assert graph_run_id not in node_run_ids
+    return node_run_ids
+
+
+def _assert_two_runs_use_their_own_run_ids(
+    runs: list[tuple[list[tuple[str, Any]], Any]],
+    graph_key: str,
+    node_keys: set[str],
+) -> None:
+    """Two invocations of the same runner: each run tracks every node under its own
+    ``runId``, and across both runs the node and graph run ids are all distinct."""
+    assert len(runs) == 2
+    node_run_ids: set[str] = set()
+    graph_run_ids: set[str] = set()
+    for track_calls, graph_run_id in runs:
+        node_run_ids |= _assert_each_node_has_its_own_run_id(
+            track_calls, graph_run_id, graph_key, node_keys
+        )
+        graph_run_ids.add(graph_run_id)
+    assert len(node_run_ids) == 2 * len(node_keys)
+    assert len(graph_run_ids) == 2
+    assert not node_run_ids & graph_run_ids
 
 
 class TestToLangGraphTopology:
@@ -1369,7 +1418,7 @@ class TestNativeGraphForwardsExactlyTheCrossSdkList:
 
 
 # ---------------------------------------------------------------------------
-# Hand-offs through a real StateGraph (AIC-3592)
+# Hand-offs through a real StateGraph
 # ---------------------------------------------------------------------------
 
 
@@ -1631,6 +1680,191 @@ class TestNativeHandoffRealStateGraph:
         ]
         _assert_neutral(models["butler"])
 
+    @staticmethod
+    async def _tracked_runs(
+        graph_def: GraphDefinition, factory: Any, invocations: int
+    ) -> tuple[list[list[tuple[str, Any]]], list[Any]]:
+        """Invokes one runner ``invocations`` times with a ``lookup`` tool. Returns
+        each invocation's tracked events and graph span run id."""
+        import launchdarkly_ai_langchain_agents.native_graph as ng_mod
+
+        fake_trace, exporter, _ = _recording_trace()
+        track_calls: list[tuple[str, Any]] = []
+        client = MagicMock()
+        client.track = MagicMock(
+            side_effect=lambda evt, ctx, data, val: track_calls.append((evt, data))
+        )
+        calls_per_run: list[int] = []
+        with (
+            patch.object(ng_mod, "trace", fake_trace),
+            patch.object(ng_mod, "_HAS_OTEL", True),
+            patch.object(ng_mod, "get_client", return_value=client),
+        ):
+            # A task, unlike a bare coroutine, can be awaited on each call.
+            runner = to_lang_graph(
+                asyncio.ensure_future(_make_def_promise(graph_def)),
+                {
+                    "model_factory": factory,
+                    "tool_handlers": {"lookup": lambda args: "clue"},
+                    "context": {"kind": "user", "key": "u"},
+                },
+            )
+            for _ in range(invocations):
+                result = await runner.invoke("hi")
+                assert result["response"] == "done"
+                calls_per_run.append(len(track_calls))
+
+        spans = [
+            s for s in exporter.get_finished_spans() if s.name == "launchdarkly.graph"
+        ]
+        bounds = [0, *calls_per_run]
+        return [track_calls[a:b] for a, b in itertools.pairwise(bounds)], [
+            (s.attributes or {}).get("launchdarkly.run.id") for s in spans
+        ]
+
+    @pytest.mark.asyncio
+    async def test_each_node_is_tracked_under_its_own_run_id(self) -> None:
+        """Each node entry gets its own run id, shared by every model call of its own
+        tool loop; graph events keep the graph's. Invoking the same runner twice uses
+        four node run ids and two graph run ids."""
+        from langchain_core.messages import AIMessage
+
+        usage = {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+
+        def router_replies() -> list[Any]:
+            return [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "lookup", "args": {}, "id": "c1", "type": "tool_call"}
+                    ],
+                    usage_metadata=usage,
+                ),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "transfer_to_leaf",
+                            "args": {},
+                            "id": "c2",
+                            "type": "tool_call",
+                        }
+                    ],
+                    usage_metadata=usage,
+                ),
+            ]
+
+        factory, models = _scripted_models(
+            {
+                "router": router_replies() * 2,
+                "leaf": [AIMessage(content="done", usage_metadata=usage)] * 2,
+            }
+        )
+        graph_def = _handoff_graph_def(
+            ["leaf"],
+            root_tools={
+                "lookup": {
+                    "description": "look up",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            },
+        )
+
+        runs, graph_run_ids = await self._tracked_runs(graph_def, factory, 2)
+
+        assert models["router"].ainvoke.call_count == 4
+        for track_calls in runs:
+            assert "$ld:ai:graph:handoff_success" in [e for e, _ in track_calls]
+            assert [e for e, _ in track_calls].count("$ld:ai:generation:success") == 3
+        _assert_two_runs_use_their_own_run_ids(
+            list(zip(runs, graph_run_ids, strict=True)),
+            "test-graph",
+            {"router", "leaf"},
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_node_reentered_after_a_handoff_cycle_gets_a_new_run_id(
+        self,
+    ) -> None:
+        """router -> leaf -> router: the router's tool loop keeps its entry's run id,
+        and entering the router again after the cycle mints a new one, so the three
+        entries carry three run ids."""
+        usage = {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+
+        def _reply(*calls: tuple[str, str], content: str = "") -> Any:
+            msg = _tool_call_msg(*calls, content=content)
+            msg.usage_metadata = usage
+            return msg
+
+        factory, _ = _scripted_models(
+            {
+                "router": [
+                    _reply(("lookup", "c1")),
+                    _reply(("transfer_to_leaf", "c2")),
+                    _reply(content="done"),
+                ],
+                "leaf": [_reply(("transfer_to_router", "c3"))],
+                "other": [],
+            }
+        )
+        node_config = {"model": {"name": "m"}, "instructions": "help"}
+        graph_def = _make_graph_def(
+            nodes={
+                # Two children, so the router ends the run when it answers.
+                "router": {
+                    "key": "router",
+                    "config": {
+                        **node_config,
+                        "tools": {
+                            "lookup": {
+                                "description": "look up",
+                                "parameters": {"type": "object", "properties": {}},
+                            }
+                        },
+                    },
+                    "meta": {"variationKey": "v1", "version": 1},
+                    "edges": [],
+                    "is_terminal": False,
+                },
+                "leaf": {
+                    "key": "leaf",
+                    "config": node_config,
+                    "meta": {"variationKey": "v1", "version": 1},
+                    "edges": [],
+                    "is_terminal": False,
+                },
+                "other": {
+                    "key": "other",
+                    "config": node_config,
+                    "meta": {"variationKey": "v1", "version": 1},
+                    "edges": [],
+                    "is_terminal": True,
+                },
+            },
+            edges=[
+                {"source_key": "router", "target_key": "leaf"},
+                {"source_key": "router", "target_key": "other"},
+                {"source_key": "leaf", "target_key": "router"},
+            ],
+            root_key="router",
+        )
+
+        (track_calls,), (graph_run_id,) = await self._tracked_runs(
+            graph_def, factory, 1
+        )
+
+        generations = [d for e, d in track_calls if e == "$ld:ai:generation:success"]
+        assert [d["configKey"] for d in generations] == [
+            "router",
+            "router",
+            "leaf",
+            "router",
+        ]
+        first, loop, leaf, reentry = (d["runId"] for d in generations)
+        assert loop == first
+        assert len({first, leaf, reentry}) == 3
+        assert graph_run_id not in {first, leaf, reentry}
+
     @pytest.mark.asyncio
     async def test_own_tool_loop_stays_native(self) -> None:
         """Only the history from before a node was entered is rewritten: a node's
@@ -1668,8 +1902,8 @@ class TestNativeHandoffRealStateGraph:
 
 
 class TestToNeutralHistory:
-    """The rewrite rules in spec §2.x.3, on one input that hits each of them.
-    The TypeScript test uses the same input and expects the same output."""
+    """Each rule for rewriting the history a node is entered with, on one input that hits
+    every rule. The TypeScript test uses the same input and expects the same output."""
 
     def test_rewrites_every_case(self) -> None:
         from langchain_core.messages import (
@@ -1891,3 +2125,688 @@ async def test_native_graph_adapters_offer_a_nodes_skill_tools(
     assert _bound("router") == ["lookup", "get-weather", "transfer_to_child"]
     # The child does not attach the skill, so it is offered only its own tool.
     assert _bound("child") == ["leaf-tool"]
+
+
+# ---------------------------------------------------------------------------
+# Default model per node follows the node config's provider
+# ---------------------------------------------------------------------------
+
+
+def _provider_node(
+    key: str,
+    provider: str | None,
+    model: dict[str, Any],
+    edges: list[str] | None = None,
+) -> dict[str, Any]:
+    config: dict[str, Any] = {"model": model, "instructions": f"you are {key}"}
+    if provider is not None:
+        config["provider"] = {"name": provider}
+    return {
+        "key": key,
+        "config": config,
+        "meta": {"variationKey": "v1", "version": 1},
+        "edges": [{"source_key": key, "target_key": c} for c in edges or []],
+        "is_terminal": not edges,
+    }
+
+
+def _single_node_graph(provider: str | None, model: dict[str, Any]) -> GraphDefinition:
+    return _make_graph_def(nodes={"root": _provider_node("root", provider, model)})
+
+
+def _provider_mocks(mocks: dict[str, Any]) -> tuple[MagicMock, MagicMock]:
+    """Adds mocked ``langchain_anthropic`` and ``langchain_aws`` modules whose constructors
+    return the same mock chat model the ``ChatOpenAI`` mock does."""
+    anthropic_ctor = MagicMock(return_value=mocks["_chat_model"])
+    bedrock_ctor = MagicMock(return_value=mocks["_chat_model"])
+    mocks["langchain_anthropic"] = MagicMock(ChatAnthropic=anthropic_ctor)
+    mocks["langchain_aws"] = MagicMock(ChatBedrockConverse=bedrock_ctor)
+    return anthropic_ctor, bedrock_ctor
+
+
+class TestNativeGraphDefaultModelFollowsProvider:
+    """Without a ``model_factory``, each node's model comes from the handler's
+    ``_make_default_chat_model``, so a graph node gets the class, forwarded parameters and
+    install hint a single-agent call on the same config would get."""
+
+    @pytest.mark.asyncio
+    async def test_anthropic_node_builds_chat_anthropic(self) -> None:
+        mocks = _make_langgraph_mocks(_make_ai_msg("final"))
+        anthropic_ctor, bedrock_ctor = _provider_mocks(mocks)
+        graph_def = _single_node_graph(
+            "Anthropic",
+            {
+                "name": "claude-sonnet-4-5",
+                "parameters": {
+                    "temperature": 0.2,
+                    "max_tokens_to_sample": 512,
+                    "stop": ["END"],
+                    "frequency_penalty": 0.5,
+                },
+            },
+        )
+
+        with _patch_imports(mocks):
+            await to_lang_graph(_make_def_promise(graph_def)).invoke("hi")
+
+        anthropic_ctor.assert_called_once()
+        assert anthropic_ctor.call_args.kwargs == {
+            "temperature": 0.2,
+            "max_tokens": 512,
+            "stop_sequences": ["END"],
+            "model": "claude-sonnet-4-5",
+        }
+        mocks["langchain_openai"].ChatOpenAI.assert_not_called()
+        bedrock_ctor.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_bedrock_node_builds_chat_bedrock_converse(self) -> None:
+        mocks = _make_langgraph_mocks(_make_ai_msg("final"))
+        anthropic_ctor, bedrock_ctor = _provider_mocks(mocks)
+        graph_def = _single_node_graph(
+            "Bedrock",
+            {
+                "name": "anthropic.claude-sonnet-4-5",
+                "region": "us",
+                "parameters": {"temperature": 0.1, "stop": ["END"], "top_k": 5},
+            },
+        )
+
+        with _patch_imports(mocks):
+            await to_lang_graph(_make_def_promise(graph_def)).invoke("hi")
+
+        bedrock_ctor.assert_called_once()
+        assert bedrock_ctor.call_args.kwargs == {
+            "temperature": 0.1,
+            "stop_sequences": ["END"],
+            "model": "us.anthropic.claude-sonnet-4-5",
+        }
+        mocks["langchain_openai"].ChatOpenAI.assert_not_called()
+        anthropic_ctor.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_gemini_node_builds_chat_google_generative_ai(self) -> None:
+        mocks = _make_langgraph_mocks(_make_ai_msg("final"))
+        anthropic_ctor, bedrock_ctor = _provider_mocks(mocks)
+        gemini_ctor = MagicMock(return_value=mocks["_chat_model"])
+        mocks["langchain_google_genai"] = MagicMock(ChatGoogleGenerativeAI=gemini_ctor)
+        graph_def = _single_node_graph(
+            "Gemini",
+            {
+                "name": "gemini-3.1-pro-preview",
+                "parameters": {
+                    "temperature": 0.2,
+                    "max_tokens": 256,
+                    "top_k": 5,
+                    "logit_bias": {"50256": -100},
+                },
+            },
+        )
+
+        with _patch_imports(mocks):
+            await to_lang_graph(_make_def_promise(graph_def)).invoke("hi")
+
+        gemini_ctor.assert_called_once()
+        assert "logit_bias" not in gemini_ctor.call_args.kwargs
+        assert gemini_ctor.call_args.kwargs == {
+            "temperature": 0.2,
+            "max_output_tokens": 256,
+            "top_k": 5,
+            "model": "gemini-3.1-pro-preview",
+        }
+        mocks["langchain_openai"].ChatOpenAI.assert_not_called()
+        anthropic_ctor.assert_not_called()
+        bedrock_ctor.assert_not_called()
+
+    @pytest.mark.parametrize("provider", ["OpenAI", "", None, "Azure"])
+    @pytest.mark.asyncio
+    async def test_openai_empty_or_unrecognised_provider_node_builds_chat_openai(
+        self, provider: str | None
+    ) -> None:
+        """OpenAI, no provider, and a provider name the SDK does not recognise all build
+        ``ChatOpenAI``, and a parameter off its forwarded list is dropped."""
+        mocks = _make_langgraph_mocks(_make_ai_msg("final"))
+        anthropic_ctor, bedrock_ctor = _provider_mocks(mocks)
+        graph_def = _single_node_graph(
+            provider,
+            {"name": "gpt-4o", "parameters": {"temperature": 0.3, "top_k": 5}},
+        )
+
+        with _patch_imports(mocks):
+            await to_lang_graph(_make_def_promise(graph_def)).invoke("hi")
+
+        assert mocks["langchain_openai"].ChatOpenAI.call_args.kwargs == {
+            "temperature": 0.3,
+            "model": "gpt-4o",
+        }
+        anthropic_ctor.assert_not_called()
+        bedrock_ctor.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("provider", "fallback"),
+        [
+            ("OpenAI", "gpt-4o"),
+            ("Azure", "gpt-4o"),
+            ("Anthropic", "claude-3-5-sonnet-20241022"),
+            ("Gemini", "gemini-2.5-flash"),
+            ("Bedrock", ""),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_empty_model_name_uses_the_class_fallback(
+        self, provider: str, fallback: str
+    ) -> None:
+        """Each class gets its own fallback model. Bedrock has none, so the empty name is
+        passed through and the Bedrock client reports it."""
+        mocks = _make_langgraph_mocks(_make_ai_msg("final"))
+        anthropic_ctor, bedrock_ctor = _provider_mocks(mocks)
+        gemini_ctor = MagicMock(return_value=mocks["_chat_model"])
+        mocks["langchain_google_genai"] = MagicMock(ChatGoogleGenerativeAI=gemini_ctor)
+        graph_def = _single_node_graph(provider, {"name": ""})
+
+        with _patch_imports(mocks):
+            await to_lang_graph(_make_def_promise(graph_def)).invoke("hi")
+
+        ctor = {
+            "Anthropic": anthropic_ctor,
+            "Bedrock": bedrock_ctor,
+            "Gemini": gemini_ctor,
+        }.get(provider, mocks["langchain_openai"].ChatOpenAI)
+        assert ctor.call_args.kwargs["model"] == fallback
+
+    @pytest.mark.asyncio
+    async def test_each_node_follows_its_own_provider(self) -> None:
+        mocks = _make_langgraph_mocks(_make_ai_msg("final"))
+        anthropic_ctor, bedrock_ctor = _provider_mocks(mocks)
+        nodes = {
+            "router": _provider_node(
+                "router",
+                "Anthropic",
+                {"name": "claude-sonnet-4-5"},
+                edges=["billing", "support"],
+            ),
+            "billing": _provider_node(
+                "billing", "Bedrock", {"name": "anthropic.claude-haiku-4-5"}
+            ),
+            "support": _provider_node("support", "OpenAI", {"name": "gpt-4o-mini"}),
+        }
+        graph_def = _make_graph_def(
+            nodes=nodes,
+            edges=[
+                {"source_key": "router", "target_key": "billing"},
+                {"source_key": "router", "target_key": "support"},
+            ],
+            root_key="router",
+        )
+
+        with _patch_imports(mocks):
+            await to_lang_graph(_make_def_promise(graph_def)).invoke("hi")
+
+        assert [c.kwargs["model"] for c in anthropic_ctor.call_args_list] == [
+            "claude-sonnet-4-5"
+        ]
+        assert [c.kwargs["model"] for c in bedrock_ctor.call_args_list] == [
+            "anthropic.claude-haiku-4-5"
+        ]
+        assert [
+            c.kwargs["model"]
+            for c in mocks["langchain_openai"].ChatOpenAI.call_args_list
+        ] == ["gpt-4o-mini"]
+
+    @pytest.mark.parametrize("provider", ["Anthropic", "Bedrock", "Gemini", "OpenAI"])
+    @pytest.mark.asyncio
+    async def test_model_factory_wins_over_the_provider_default(
+        self, provider: str
+    ) -> None:
+        mocks = _make_langgraph_mocks(_make_ai_msg("from-factory"))
+        anthropic_ctor, bedrock_ctor = _provider_mocks(mocks)
+        gemini_ctor = MagicMock(return_value=mocks["_chat_model"])
+        mocks["langchain_google_genai"] = MagicMock(ChatGoogleGenerativeAI=gemini_ctor)
+        seen: list[str] = []
+        custom = MagicMock()
+        custom.ainvoke = AsyncMock(return_value=_make_ai_msg("from-factory"))
+        custom.bind_tools = MagicMock(return_value=custom)
+
+        def factory(node: GraphNode) -> Any:
+            seen.append(node.key)
+            return custom
+
+        graph_def = _single_node_graph(provider, {"name": "m"})
+
+        with _patch_imports(mocks):
+            result = await to_lang_graph(
+                _make_def_promise(graph_def), {"model_factory": factory}
+            ).invoke("hi")
+
+        assert result["response"] == "from-factory"
+        assert seen == ["root"]
+        anthropic_ctor.assert_not_called()
+        bedrock_ctor.assert_not_called()
+        gemini_ctor.assert_not_called()
+        mocks["langchain_openai"].ChatOpenAI.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("provider", "module", "extra"),
+        [
+            ("Anthropic", "langchain_anthropic", "anthropic"),
+            ("Bedrock", "langchain_aws", "aws"),
+            ("Gemini", "langchain_google_genai", "google"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_missing_extra_raises_the_install_hint(
+        self, provider: str, module: str, extra: str
+    ) -> None:
+        """A missing optional package fails the run, not the build: ``invoke()`` raises the
+        install hint with the import error as its cause, tracks the invocation failure, and ends
+        the ``launchdarkly.graph`` span with ERROR."""
+        import launchdarkly_ai_langchain_agents.native_graph as ng_mod
+
+        mocks = _make_langgraph_mocks(_make_ai_msg("final"))
+        # A None entry in sys.modules makes the import raise ModuleNotFoundError.
+        mocks[module] = None
+        fake_trace, exporter, end_spies = _recording_trace()
+        track_calls: list[tuple[str, Any]] = []
+        client = MagicMock()
+        client.track = MagicMock(
+            side_effect=lambda evt, _ctx, data, _val: track_calls.append((evt, data))
+        )
+        graph_def = _single_node_graph(provider, {"name": "m"})
+
+        with (
+            _patch_imports(mocks),
+            patch.object(ng_mod, "trace", fake_trace),
+            patch.object(ng_mod, "_HAS_OTEL", True),
+            patch.object(ng_mod, "get_client", return_value=client),
+        ):
+            # Built inside the patch, so an import at build time would raise here
+            # instead of passing against the real package.
+            runner = to_lang_graph(
+                _make_def_promise(graph_def), {"context": {"kind": "user", "key": "u"}}
+            )
+            with pytest.raises(
+                ImportError,
+                match=rf"pip install \"launchdarkly-ai-langchain-agents\[{extra}\]\"",
+            ) as raised:
+                await runner.invoke("hi")
+
+        assert isinstance(raised.value.__cause__, ImportError)
+        mocks["langchain_openai"].ChatOpenAI.assert_not_called()
+        _assert_one_failed_graph_span(
+            exporter, end_spies, str(raised.value), track_calls
+        )
+
+
+class TestNativeGraphRealProviderModels:
+    """The real ``ChatAnthropic`` and ``ChatBedrockConverse`` classes, built by the default
+    path, run a hand-off through a real ``StateGraph``. Only the provider call is replaced, so
+    tool binding (including the hand-off tool's injected call id) and, for Anthropic, request
+    formatting of the neutral history run as they would against the API."""
+
+    @staticmethod
+    def _script(cls: Any, replies: list[Any], payloads: list[Any] | None) -> Any:
+        from langchain_core.outputs import ChatGeneration, ChatResult
+
+        queue = list(replies)
+
+        async def _agenerate(
+            self: Any, messages: list[Any], stop: Any = None, **kwargs: Any
+        ) -> Any:
+            if payloads is not None:
+                payloads.append(
+                    self._get_request_payload(messages, stop=stop, **kwargs)
+                )
+            return ChatResult(generations=[ChatGeneration(message=queue.pop(0))])
+
+        return patch.object(cls, "_agenerate", _agenerate)
+
+    @staticmethod
+    def _graph(provider: str, model: str) -> GraphDefinition:
+        return _make_graph_def(
+            nodes={
+                "router": _provider_node(
+                    "router", provider, {"name": model}, edges=["butler", "cook"]
+                ),
+                "butler": _provider_node("butler", provider, {"name": model}),
+                "cook": _provider_node("cook", provider, {"name": model}),
+            },
+            edges=[
+                {"source_key": "router", "target_key": "butler"},
+                {"source_key": "router", "target_key": "cook"},
+            ],
+            root_key="router",
+        )
+
+    @pytest.mark.asyncio
+    async def test_anthropic_nodes_hand_off(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        lc_anthropic = pytest.importorskip("langchain_anthropic")
+        from langchain_core.messages import AIMessage
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+        payloads: list[Any] = []
+        replies = [
+            _tool_call_msg(("transfer_to_butler", "toolu_1")),
+            AIMessage(content="the butler did it"),
+        ]
+        with (
+            patch("launchdarkly_ai_langchain_agents.native_graph._HAS_OTEL", False),
+            self._script(lc_anthropic.ChatAnthropic, replies, payloads),
+        ):
+            result = await to_lang_graph(
+                _make_def_promise(self._graph("Anthropic", "claude-sonnet-4-5"))
+            ).invoke("who did it?")
+
+        assert result["response"] == "the butler did it"
+        router_payload, butler_payload = payloads
+        assert router_payload["model"] == "claude-sonnet-4-5"
+        assert router_payload["system"] == "you are router"
+        assert sorted(t["name"] for t in router_payload["tools"]) == [
+            "transfer_to_butler",
+            "transfer_to_cook",
+        ]
+        # The injected call id is not part of the schema the model sees.
+        for t in router_payload["tools"]:
+            assert "tool_call_id" not in t["input_schema"].get("properties", {})
+        assert butler_payload["system"] == "you are butler"
+        assert [m["role"] for m in butler_payload["messages"]] == [
+            "user",
+            "assistant",
+            "user",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_bedrock_nodes_hand_off(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        lc_aws = pytest.importorskip("langchain_aws")
+        from langchain_core.messages import AIMessage
+
+        monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+        built: list[Any] = []
+        real_init = lc_aws.ChatBedrockConverse.__init__
+
+        def _spy_init(self: Any, *a: Any, **kw: Any) -> None:
+            real_init(self, *a, **kw)
+            built.append(self)
+
+        replies = [
+            _tool_call_msg(("transfer_to_cook", "call_1")),
+            AIMessage(content="the cook did it"),
+        ]
+        with (
+            patch("launchdarkly_ai_langchain_agents.native_graph._HAS_OTEL", False),
+            patch.object(lc_aws.ChatBedrockConverse, "__init__", _spy_init),
+            self._script(lc_aws.ChatBedrockConverse, replies, None),
+        ):
+            result = await to_lang_graph(
+                _make_def_promise(
+                    self._graph("Bedrock", "anthropic.claude-sonnet-4-5-v1:0")
+                )
+            ).invoke("who did it?")
+
+        assert result["response"] == "the cook did it"
+        assert {type(m).__name__ for m in built} == {"ChatBedrockConverse"}
+        assert len(built) == 3
+
+
+class TestNativeGraphMixedProviders:
+    """One graph whose nodes name three providers builds one model of each class, one per
+    node, through a real ``StateGraph``, and the hand-off reaches the second provider with the
+    history rewritten to plain turns."""
+
+    @pytest.mark.asyncio
+    async def test_anthropic_hands_off_to_bedrock_beside_an_openai_node(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        lc_anthropic = pytest.importorskip("langchain_anthropic")
+        lc_aws = pytest.importorskip("langchain_aws")
+        import langchain_openai
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+        classes = {
+            "anthropic": lc_anthropic.ChatAnthropic,
+            "bedrock": lc_aws.ChatBedrockConverse,
+            "openai": langchain_openai.ChatOpenAI,
+        }
+        replies: dict[str, list[Any]] = {
+            "anthropic": [_tool_call_msg(("transfer_to_billing", "toolu_1"))],
+            "bedrock": [AIMessage(content="billing fixed it")],
+            "openai": [],
+        }
+        received: dict[str, list[list[Any]]] = {name: [] for name in classes}
+        built: list[str] = []
+
+        def scripted(name: str) -> Any:
+            async def _agenerate(
+                self: Any, messages: list[Any], stop: Any = None, **kwargs: Any
+            ) -> Any:
+                received[name].append(list(messages))
+                return ChatResult(
+                    generations=[ChatGeneration(message=replies[name].pop(0))]
+                )
+
+            return _agenerate
+
+        def spied(name: str, cls: Any) -> Any:
+            real_init = cls.__init__
+
+            def _init(self: Any, *args: Any, **kwargs: Any) -> None:
+                real_init(self, *args, **kwargs)
+                built.append(name)
+
+            return _init
+
+        graph_def = _make_graph_def(
+            nodes={
+                "router": _provider_node(
+                    "router",
+                    "Anthropic",
+                    {"name": "claude-sonnet-4-5"},
+                    edges=["billing", "support"],
+                ),
+                "billing": _provider_node(
+                    "billing", "Bedrock", {"name": "anthropic.claude-haiku-4-5"}
+                ),
+                "support": _provider_node("support", "OpenAI", {"name": "gpt-4o-mini"}),
+            },
+            edges=[
+                {"source_key": "router", "target_key": "billing"},
+                {"source_key": "router", "target_key": "support"},
+            ],
+            root_key="router",
+        )
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch("launchdarkly_ai_langchain_agents.native_graph._HAS_OTEL", False)
+            )
+            for name, cls in classes.items():
+                stack.enter_context(patch.object(cls, "_agenerate", scripted(name)))
+                stack.enter_context(patch.object(cls, "__init__", spied(name, cls)))
+            result = await to_lang_graph(_make_def_promise(graph_def)).invoke(
+                "my invoice is wrong"
+            )
+
+        assert result["response"] == "billing fixed it"
+        assert sorted(built) == ["anthropic", "bedrock", "openai"]
+        assert len(received["anthropic"]) == 1
+        assert received["openai"] == []
+        (billing_messages,) = received["bedrock"]
+        # The router's turns reach Bedrock as plain text, with no function calls to replay.
+        assert not any(getattr(m, "tool_calls", None) for m in billing_messages)
+        assert any(
+            type(m).__name__ == "HumanMessage"
+            and "my invoice is wrong" in str(m.content)
+            for m in billing_messages
+        )
+
+
+# ---------------------------------------------------------------------------
+# Failed and cancelled nodes
+# ---------------------------------------------------------------------------
+
+
+class _BilledThenBroken:
+    """A model reply whose usage reads fine and whose tool calls raise: the provider
+    billed the call, then the node failed."""
+
+    type = "ai"
+    content = ""
+    usage_metadata: ClassVar[dict[str, int]] = {"input_tokens": 7, "output_tokens": 3}
+
+    @property
+    def tool_calls(self) -> Any:
+        raise TypeError("malformed tool calls")
+
+
+class TestNativeGraphFailureTracking:
+    """A node entry whose model call ends by an exception or a cancellation tracks its
+    duration and ``$ld:ai:generation:error`` under its own run id, then the tokens it
+    had spent. The graph tracks ``invocation_failure`` once, and its span ends ERROR
+    with ``error.type``."""
+
+    TOKENS = ("$ld:ai:tokens:total", "$ld:ai:tokens:input", "$ld:ai:tokens:output")
+
+    async def _run(
+        self, graph_def: GraphDefinition, factory: Any
+    ) -> list[tuple[str, Any, Any]]:
+        calls: list[tuple[str, Any, Any]] = []
+        self.calls = calls
+        client = MagicMock()
+        client.track = MagicMock(
+            side_effect=lambda evt, ctx, data, val: calls.append((evt, data, val))
+        )
+        fake_trace, self.exporter, _ = _recording_trace()
+        with (
+            patch("launchdarkly_ai_langchain_agents.native_graph.trace", fake_trace),
+            patch(
+                "launchdarkly_ai_langchain_agents.native_graph.get_client",
+                return_value=client,
+            ),
+        ):
+            await to_lang_graph(
+                _make_def_promise(graph_def),
+                {"model_factory": factory, "context": {"kind": "user", "key": "u"}},
+            ).invoke("who did it?")
+        return calls
+
+    def _graph_span(self) -> Any:
+        [span] = [
+            s
+            for s in self.exporter.get_finished_spans()
+            if s.name == "launchdarkly.graph"
+        ]
+        return span
+
+    def _node(self, key: str) -> dict[str, Any]:
+        events: dict[str, Any] = {}
+        for evt, data, val in self.calls:
+            if data.get("configKey") == key and not evt.startswith("$ld:ai:graph:"):
+                assert evt not in events, f"{evt} tracked twice for {key}"
+                events[evt] = (data["runId"], val)
+        return events
+
+    def _graph_failures(self) -> list[Any]:
+        return [d for e, d, _ in self.calls if e == "$ld:ai:graph:invocation_failure"]
+
+    @pytest.mark.asyncio
+    async def test_a_node_that_fails_after_reporting_usage_sends_its_tokens(
+        self,
+    ) -> None:
+        from opentelemetry.trace import StatusCode
+
+        factory, _ = _scripted_models({"router": [_BilledThenBroken()]})
+        with pytest.raises(TypeError, match="malformed tool calls"):
+            await self._run(_handoff_graph_def([]), factory)
+
+        router = self._node("router")
+        assert router["$ld:ai:generation:error"][1] == 1
+        assert "$ld:ai:duration:total" in router
+        assert "$ld:ai:generation:success" not in router
+        assert router["$ld:ai:tokens:total"][1] == 10
+        assert router["$ld:ai:tokens:input"][1] == 7
+        assert router["$ld:ai:tokens:output"][1] == 3
+        node_run_ids = {run_id for run_id, _ in router.values()}
+        assert len(node_run_ids) == 1
+        [failure] = self._graph_failures()
+        assert failure["runId"] not in node_run_ids
+        span = self._graph_span()
+        assert span.status.status_code is StatusCode.ERROR
+        assert span.attributes["error.type"] == "TypeError"
+        assert "launchdarkly.run.cancelled" not in span.attributes
+
+    @pytest.mark.asyncio
+    async def test_a_node_that_fails_before_usage_sends_no_tokens(self) -> None:
+        factory, _ = _scripted_models({"router": [ValueError("bad request")]})
+        with pytest.raises(ValueError):
+            await self._run(_handoff_graph_def([]), factory)
+
+        router = self._node("router")
+        assert "$ld:ai:generation:error" in router
+        assert not set(self.TOKENS) & set(router)
+        assert len(self._graph_failures()) == 1
+        assert self._graph_span().attributes["error.type"] == "ValueError"
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_run_is_a_failed_node_and_graph(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        started = asyncio.Event()
+
+        async def _hang(*args: Any, **kwargs: Any) -> Any:
+            started.set()
+            await asyncio.Event().wait()
+
+        factory, models = _scripted_models({"router": []})
+        models["router"].ainvoke = _hang
+        task = asyncio.create_task(self._run(_handoff_graph_def([]), factory))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        router = self._node("router")
+        assert router["$ld:ai:generation:error"][1] == 1
+        assert not set(self.TOKENS) & set(router)
+        names = [e for e, _, _ in self.calls]
+        assert names.count("$ld:ai:graph:invocation_failure") == 1
+        assert "$ld:ai:graph:invocation_success" not in names
+        assert names.count("$ld:ai:graph:duration:total") == 1
+        span = self._graph_span()
+        assert span.status.status_code is StatusCode.ERROR
+        assert span.attributes["error.type"] == "cancelled"
+        assert span.attributes["launchdarkly.run.cancelled"] is True
+        assert [e.name for e in span.events].count("exception") == 0
+
+    @pytest.mark.asyncio
+    async def test_only_the_open_node_fails_when_an_earlier_one_succeeded(
+        self,
+    ) -> None:
+        factory, _ = _scripted_models(
+            {
+                "router": [_tool_call_msg(("transfer_to_cook", "call_1"))],
+                "cook": [RuntimeError("cook failed")],
+            }
+        )
+        with pytest.raises(RuntimeError, match="cook failed"):
+            await self._run(_handoff_graph_def(["cook"]), factory)
+
+        router = self._node("router")
+        assert "$ld:ai:generation:success" in router
+        assert "$ld:ai:generation:error" not in router
+        cook = self._node("cook")
+        assert "$ld:ai:generation:error" in cook
+        assert "$ld:ai:generation:success" not in cook
+        assert (
+            cook["$ld:ai:generation:error"][0] != router["$ld:ai:generation:success"][0]
+        )
+        assert len(self._graph_failures()) == 1

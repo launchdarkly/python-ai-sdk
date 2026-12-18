@@ -324,6 +324,14 @@ class ProviderResponse(Generic[T]):
     so that background judge results are attributed to the originating request
     (run ID, config key, graph key, etc.).
     """
+    shadow_tasks: list[ShadowTask] | None = None
+    """
+    The sampled shadows of this invocation, produced when ``skip_shadows=True``.
+    Each task is a plain picklable dataclass; run it with
+    ``run_shadow(task, handlers)``. An empty list when no shadow was sampled.
+
+    ``None`` when ``skip_shadows=False`` (shadows run in the background).
+    """
 
 
 TrackData = dict[str, Any]
@@ -423,6 +431,51 @@ class JudgeRunResult:
     """
     event_key: str | None = None
     """Metric name for ``score``. Set to the first label's event key when one call produced several."""
+
+
+@dataclass(frozen=True)
+class ShadowTask:
+    """
+    Everything needed to run and track one sampled shadow. Running it evaluates no
+    flag except the shadow's judges. Plain data, so it survives ``pickle``. Run it
+    with ``run_shadow(task, handlers)``.
+    """
+
+    config_key: str
+    shadow_request_id: str
+    shadow_config: AiConfigRep
+    shadow_meta: VariationMeta
+    user_input: str | None
+    history: list[dict[str, Any]] | None
+    variables: dict[str, Any] | None
+    user_context: LDContext
+    timeout_seconds: float
+    track_data: dict[str, Any]
+    span_attributes: dict[str, Any] = field(default_factory=dict)
+    conversation_id: str | None = None
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # A task pickled by the released experimental ShadowTask, which
+        # launchdarkly_ai_server.experimental.shadow_requests.ShadowTask now loads
+        # as this class, stores the timeout as ``timeout_s``.
+        if "timeout_s" in state and "timeout_seconds" not in state:
+            state = {**state, "timeout_seconds": state["timeout_s"]}
+            del state["timeout_s"]
+        self.__dict__.update(state)
+
+
+@dataclass(frozen=True)
+class ShadowResult:
+    """
+    The outcome of one shadow run. There is no response text: it is discarded.
+    ``judge_results`` holds the shadow variation's judge scores, present only when
+    at least one judge scored.
+    """
+
+    usage: dict[str, int]
+    track_data: dict[str, Any]
+    error: str | None = None
+    judge_results: dict[str, JudgeResult] | None = None
 
 
 # Stream events
