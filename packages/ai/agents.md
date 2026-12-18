@@ -8,9 +8,9 @@ This document describes the role, structure, and constraints of the `launchdarkl
 
 **Tier 0 — Convenience wrapper.**
 
-This package is a pure re-export barrel that re-exports the entire public surface of `launchdarkly-ai-server` and carries `launchdarkly-server-sdk` as a hard (non-peer) dependency. No new logic lives here.
+This package is a pure re-export barrel that re-exports the entire public surface of `launchdarkly-ai-server` and offers `launchdarkly-server-sdk` through the optional `ld` extra (`pip install "launchdarkly-ai-python[ld]"`); it is not a hard dependency. No new logic lives here.
 
-Its purpose: Python application developers install this single package and get both the LaunchDarkly AI SDK and the Python server SDK in one step, without managing `launchdarkly-server-sdk` as a peer dependency themselves.
+Its purpose: Python application developers install this single package and, with the `ld` extra, get both the LaunchDarkly AI SDK and the Python server SDK in one step, without managing `launchdarkly-server-sdk` themselves.
 
 ---
 
@@ -39,7 +39,7 @@ Every symbol available from `launchdarkly-ai-server` is available from `launchda
 | Dependency | Why |
 |---|---|
 | `launchdarkly-ai-server` | The package being re-exported |
-| `launchdarkly-server-sdk` | Carried as a hard dep so consumers don't need to install it manually; auto-discovered by `init_client()` via dynamic import |
+| `launchdarkly-server-sdk` | Optional: installed by the `ld` extra (`launchdarkly-ai-server[ld]`), so consumers don't need to install it manually; auto-discovered by `init_client()` via dynamic import |
 
 ---
 
@@ -72,7 +72,7 @@ For OTLP endpoint configuration see the [`launchdarkly-ai-server` agents.md](../
   from launchdarkly_ai_python import init_client
   await init_client({"serviceName": "my-service", "environment": "production"})
   ```
-- **For BYOC / custom runtimes**, use `launchdarkly-ai-server` directly and pass a pre-initialized client: `await init_client(my_custom_client)`. Do not use this package for custom runtimes — it carries `launchdarkly-server-sdk` as a hard dependency which may conflict.
+- **For BYOC / custom runtimes**, use `launchdarkly-ai-server` directly and pass a pre-initialized client: `await init_client(my_custom_client)`. Do not use this package for custom runtimes — its `ld` extra installs `launchdarkly-server-sdk`, which may conflict.
 
 ---
 
