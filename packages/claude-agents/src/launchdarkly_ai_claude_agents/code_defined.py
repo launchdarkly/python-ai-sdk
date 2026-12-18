@@ -694,6 +694,11 @@ class _RunState:
         self.offset = offset
         self.start_ns = time.time_ns()
         self.key: tuple[str, str] = (session_id, "")
+        #: The transcript, and the ``uuid`` of this run's own prompt entry when it
+        #: was written before the prompt hook ran (see :func:`_prompt_uuid`). Responses
+        #: whose links lead to another prompt are left to the run that owns it.
+        self.transcript: Any = None
+        self.prompt_uuid: str | None = None
         #: Tool use ids whose Post hook fired.
         self.settled: set[str] = set()
         #: After ``Stop``: the final message it reported, the entries read so far,
@@ -808,6 +813,8 @@ class _ResolvedClaudeHooks:
                 return {}
             state = _RunState(run, key[0], prompt, offset)
             state.key = key
+            state.transcript = path
+            state.prompt_uuid = _prompt_uuid(path, offset, prompt)
             self._runs[key] = state
             # A fallback end (timeout, release, shutdown, exit) first reads the turns
             # the run completed, so its usage and chat spans are reported.
@@ -1146,6 +1153,7 @@ class _ResolvedClaudeHooks:
         counted. Serialized: a fallback's cleanup on a worker thread and a hook on
         the loop may both read a run's turns, and *consumed* then counts each
         response once."""
+        entries = _without_other_runs(state, entries)
         entries = self._without_earlier_finals(state, entries, consumed)
         with self._emit_lock:
             self._emit_turns_locked(state, entries, consumed)
@@ -1359,6 +1367,58 @@ def _final_past_cut(
         and "".join(text.split()) == "".join(last_message.split())
     )
     return first, matches
+
+
+def _prompt_uuid(path: Any, offset: int, prompt: str | None) -> str | None:
+    """The ``uuid`` of the user prompt entry that starts the run, when Claude Code
+    wrote it before the prompt hook ran: the last prompt entry before *offset*, if
+    its text is the hook's prompt. ``None`` otherwise (no links, or the entry comes
+    later), and then no response is attributed by link."""
+    if prompt is None:
+        return None
+    for entry in reversed(_read_entries(path, 0, offset)):
+        if _is_prompt(entry):
+            uuid = entry.get("uuid")
+            if isinstance(uuid, str) and uuid and _entry_text(entry) == prompt:
+                return uuid
+            return None
+    return None
+
+
+def _without_other_runs(
+    state: _RunState, entries: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """*entries* without the responses another run of the session owns: those whose
+    ``parentUuid`` chain reaches a different user prompt than this run's own. A
+    transcript read from a run's offset ends at the end of the file, so it holds
+    the next prompt's responses too, and an earlier run's late ones; the hooks of
+    two runs may read it in either order, and a response counted on the wrong run
+    is gone for the right one. A chain that ends without reaching any prompt is
+    never guessed at: the response stays."""
+    if state.prompt_uuid is None or not any(
+        e.get("type") == "assistant" and _parent(e) for e in entries
+    ):
+        return entries
+    by_uuid = {
+        uuid: e
+        for e in _read_entries(state.transcript, 0)
+        if isinstance(uuid := e.get("uuid"), str) and uuid
+    }
+
+    def other_runs(entry: Mapping[str, Any]) -> bool:
+        parent = _parent(entry)
+        seen: set[str] = set()
+        while parent is not None and parent not in seen:
+            seen.add(parent)
+            previous = by_uuid.get(parent)
+            if previous is None:
+                return False
+            if _is_prompt(previous):
+                return parent != state.prompt_uuid
+            parent = _parent(previous)
+        return False
+
+    return [e for e in entries if not (e.get("type") == "assistant" and other_runs(e))]
 
 
 def _own_uuids(state: _RunState) -> set[str]:

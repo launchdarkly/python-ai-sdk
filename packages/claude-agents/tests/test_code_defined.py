@@ -2513,3 +2513,178 @@ class TestNextPromptEntryAndPartialFinals:
         ]
         # The answer is counted on the next run, not the earlier one.
         assert tokens == [(runs[1], 7)]
+
+
+class TestFailedRunLateTurns:
+    """A run that fails while an earlier run still waits for its final response
+    keeps its own late turns, whichever hook reaches them first. Claude Code does
+    not wait for ``StopFailure``, so the session's next prompt and its ``Stop`` can
+    run while that hook waits."""
+
+    _helpers = TestLinkedTranscripts()
+
+    async def _run(self, tmp_path: Path, order: str) -> dict[str, list[Any]]:
+        """Run 1 stops with its final unwritten, run 2 fails, run 3 stops at once.
+        Run 2's late response (40 in) and run 3's (300 in) are both in the
+        transcript. Returns the input tokens counted per run, by label."""
+        client = _client(_variation())
+        options = await _resolve()
+        hooks = options.hooks["Stop"][-1].hooks[0].__self__
+        session = Session(options, tmp_path)
+        await self._helpers._run_to_stop(session)
+        ((first,),) = hooks._stopping.values()
+        run1 = first.run.run_id
+
+        async def prompt(text: str, pid: str, uuid: str, parent: str) -> str:
+            session.prompt_id = pid
+            session.write(_linked(_user(text), uuid, parent))
+            await session._ours("UserPromptSubmit")(
+                session._input("UserPromptSubmit", prompt=text), None, {}
+            )
+            return hooks._runs[(session.session, pid)].run.run_id
+
+        def fail() -> Any:
+            return session._ours("StopFailure")(
+                session._input("StopFailure", error="rate_limit"), None, {}
+            )
+
+        def late() -> None:  # run 2's response, linked to run 2's prompt
+            session.write(
+                _linked(
+                    _assistant("m_r2", _text("late"), usage={"input_tokens": 40}),
+                    "a_r2",
+                    "u2",
+                )
+            )
+
+        run2 = await prompt("two", "p2", "u2", "r1")
+        tasks: list[asyncio.Task[Any]] = []
+        if order == "sequential":
+            late()
+            hooks._succeed(first, first.latest, "Done.")  # nothing to wait for
+            await fail()
+        elif order == "hook_first":
+            tasks.append(asyncio.create_task(fail()))
+            await asyncio.sleep(0)  # the hook is running, waiting for run 1
+        run3 = await prompt("three", "p3", "u3", "u2")
+        if order != "sequential":
+            late()
+        session.write(
+            _linked(
+                _assistant("m_r3", _text("third"), usage={"input_tokens": 300}),
+                "a_r3",
+                "u3",
+            )
+        )
+        tasks.append(asyncio.create_task(session.stop("third")))
+        await asyncio.sleep(0)  # run 3's Stop is in the loop too
+        if order == "stop_first":
+            tasks.append(asyncio.create_task(fail()))
+            await asyncio.sleep(0)
+        if order != "sequential":
+            hooks._succeed(first, first.latest, "Done.")  # run 1 ends: both go on
+        await asyncio.gather(*tasks)
+        await _settle()
+        counted: dict[str, list[Any]] = {"run1": [], "run2": [], "run3": []}
+        labels = {run1: "run1", run2: "run2", run3: "run3"}
+        for name, data, value in _events(client):
+            if name == "$ld:ai:tokens:input" and data.get("runId") in labels:
+                counted[labels[data["runId"]]].append(value)
+        return counted
+
+    async def test_sequential_control(self, tmp_path: Path) -> None:
+        counted = await self._run(tmp_path, "sequential")
+        assert counted == {"run1": [10], "run2": [40], "run3": [300]}
+
+    async def test_a_failed_runs_hook_that_started_first_does_not_count_the_next_runs_turns(
+        self, tmp_path: Path
+    ) -> None:
+        """Overlap A: the failed run's read ran to the end of the transcript and took
+        the next run's response, so run 3 counted nothing."""
+        counted = await self._run(tmp_path, "hook_first")
+        assert counted == {"run1": [10], "run2": [40], "run3": [300]}
+
+    async def test_the_next_runs_stop_does_not_take_a_failed_runs_late_turn(
+        self, tmp_path: Path
+    ) -> None:
+        """Overlap B: run 3's Stop swept first and counted run 2's response. Run 2 was
+        already ended by run 3's prompt, before its hook came, so the response has no
+        run to go to: it is left out rather than counted on run 3."""
+        counted = await self._run(tmp_path, "stop_first")
+        assert counted == {"run1": [10], "run2": [], "run3": [300]}
+
+    async def test_a_fallback_on_the_next_run_leaves_a_superseded_runs_late_turn(
+        self, tmp_path: Path
+    ) -> None:
+        """The next prompt ended run 2 before its late response was written; run 3's
+        release then reads the transcript to its end, which holds that response."""
+        client = _client(_variation())
+        options = await _resolve()
+        hooks = options.hooks["Stop"][-1].hooks[0].__self__
+        session = Session(options, tmp_path)
+        for text, pid, uuid, parent in (
+            ("two", "p2", "u2", None),
+            ("three", "p3", "u3", "u2"),
+        ):
+            session.prompt_id = pid
+            session.write(_linked(_user(text), uuid, parent))
+            await session._ours("UserPromptSubmit")(
+                session._input("UserPromptSubmit", prompt=text), None, {}
+            )
+        session.write(
+            _linked(
+                _assistant("m_r2", _text("late"), usage={"input_tokens": 40}),
+                "a_r2",
+                "u2",
+            ),
+            _linked(
+                _assistant("m_r3", _text("third"), usage={"input_tokens": 300}),
+                "a_r3",
+                "u3",
+            ),
+        )
+        (later,) = hooks._runs.values()
+        later.run.unfinished()
+        await _settle()
+        assert self._helpers._inputs(client) == [300]
+
+    async def test_max_turns_of_a_run_that_the_next_prompt_superseded_counts_nothing_of_the_next_run(
+        self, tmp_path: Path
+    ) -> None:
+        """The max-turns check waits for an earlier run's final; the next prompt
+        supersedes the run meanwhile, and the check gives up without counting."""
+        client = _client(_variation())
+        options = await _resolve(_code_options(max_turns=1))
+        session = Session(options, tmp_path)
+        await self._helpers._run_to_stop(session)  # run 1 waits for its final
+        session.prompt_id = "p2"
+        session.write(_linked(_user("two"), "u2", "r1"))
+        await session._ours("UserPromptSubmit")(
+            session._input("UserPromptSubmit", prompt="two"), None, {}
+        )
+        session.write(
+            _linked(
+                _assistant(
+                    "m_r2", _tool_use("t2", "Read", {}), usage={"input_tokens": 40}
+                ),
+                "a_r2",
+                "u2",
+            )
+        )
+        await session.tool("Read", "t2", {}, "ok")  # the check starts, waits for run 1
+        await asyncio.sleep(0)
+        session.prompt_id = "p3"
+        session.write(_linked(_user("three"), "u3", "a_r2"))
+        await session._ours("UserPromptSubmit")(
+            session._input("UserPromptSubmit", prompt="three"), None, {}
+        )
+        session.write(
+            _linked(
+                _assistant("m_r3", _text("third"), usage={"input_tokens": 300}),
+                "a_r3",
+                "u3",
+            )
+        )
+        await session.stop("third")
+        await _settle()
+        assert self._helpers._inputs(client) == [10, 40, 300]
