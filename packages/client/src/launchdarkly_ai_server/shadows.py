@@ -112,8 +112,10 @@ def _task_timeout(task: ShadowTask) -> float:
 
 
 def _cancel_running() -> None:
+    from .code_defined import _cancel_task
+
     for task in list(_running):
-        task.cancel()
+        _cancel_task(task)
     _running.clear()
 
 
@@ -121,8 +123,12 @@ register_shutdown_hook("Shadow requests", _cancel_running)
 
 
 async def _wait_for_shadows_for_testing() -> None:
-    while _running:
-        await asyncio.gather(*list(_running), return_exceptions=True)
+    loop = asyncio.get_running_loop()
+    while True:
+        pending = [t for t in list(_running) if t.get_loop() is loop and not t.done()]
+        if not pending:
+            break
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 @dataclass(frozen=True)
@@ -154,7 +160,7 @@ def _prepare_tasks(
     config_key: str,
     evaluation: _Evaluation,
     primary_track_data: dict[str, Any] | None,
-    handlers: list[ProviderHandler],
+    handlers: list[ProviderHandler] | None,
     user_input: str | None,
     context: LDContext,
     variables: dict[str, Any] | None,
@@ -162,7 +168,8 @@ def _prepare_tasks(
     timeout_seconds: float,
 ) -> list[ShadowTask]:
     """The sampled shadows of one served call that succeeded. Never raises: a
-    failure here must not reach the served response."""
+    failure here must not reach the served response. *handlers* ``None`` skips the
+    handler check, for tasks handed to an app that runs them with its own."""
     if not primary_track_data:
         return []
     try:
@@ -250,7 +257,7 @@ def _select_tasks(
     config_key: str,
     evaluation: _Evaluation,
     primary_track_data: dict[str, Any],
-    handlers: list[ProviderHandler],
+    handlers: list[ProviderHandler] | None,
     user_input: str | None,
     context: LDContext,
     variables: dict[str, Any] | None,
@@ -282,11 +289,12 @@ def _select_tasks(
         if parsed is None:
             continue
         shadow_config, shadow_meta = parsed
-        try:
-            select_handler(shadow_config, shadow_meta, handlers)
-        except Exception:
-            logger.debug("No handler for shadow request %s", entry["id"])
-            continue
+        if handlers is not None:
+            try:
+                select_handler(shadow_config, shadow_meta, handlers)
+            except Exception:
+                logger.debug("No handler for shadow request %s", entry["id"])
+                continue
         tasks.append(
             ShadowTask(
                 config_key=config_key,
