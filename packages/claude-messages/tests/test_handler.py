@@ -35,6 +35,25 @@ httpx = getattr(_anthropic_base_client, "httpx2", None) or _anthropic_base_clien
 # ---------------------------------------------------------------------------
 
 
+def _encoder_refuses(kind: type) -> Any:
+    """Make the tool payload encoder raise on ``kind``, alone or as a dict value.
+
+    The encoder never raises on its own (it falls back to ``str``, ``repr``, then the type name),
+    so a test of what happens when the content write fails has to force the failure.
+    """
+    import launchdarkly_ai_server.content as content_mod
+
+    original = content_mod._stringify_tool_value
+
+    def _refuse(value: Any) -> str:
+        values = value.values() if isinstance(value, dict) else (value,)
+        if any(isinstance(v, kind) for v in values):
+            raise TypeError("not renderable")
+        return original(value)
+
+    return patch.object(content_mod, "_stringify_tool_value", _refuse)
+
+
 def _text_block(text: str) -> MagicMock:
     b = MagicMock()
     b.type = "text"
@@ -431,17 +450,21 @@ class TestModelParametersForwarding:
 
         config = {
             **CONFIG,
+            "tools": {
+                "search": {"name": "search", "type": "function", "parameters": {}}
+            },
             "model": {
                 **CONFIG["model"],
                 "parameters": {
                     "model": "not-the-real-model",
                     "messages": "not-the-real-messages",
                     "system": "not-the-real-system",
+                    "tools": [{"name": "not-the-real-tool", "input_schema": {}}],
                 },
             },
         }
         h = create_claude_messages_handler()
-        await h(config, "q", {}, {})
+        await h(config, "q", {"search": lambda _: ""}, {})
         call_kwargs = mock_anthropic.messages.create.call_args.kwargs
         assert call_kwargs["model"] == CONFIG["model"]["name"]
         assert call_kwargs["messages"] != "not-the-real-messages"
@@ -449,6 +472,8 @@ class TestModelParametersForwarding:
             "system" not in call_kwargs
             or call_kwargs["system"] != "not-the-real-system"
         )
+        assert [t["name"] for t in call_kwargs["tools"]] == ["search"]
+        assert "not-the-real-tool" not in str(call_kwargs)
 
     async def test_call_unchanged_when_no_parameters_set(
         self, mock_anthropic: MagicMock
@@ -1297,7 +1322,7 @@ class TestContentCapture:
                 CONFIG_WITH_TOOL, "q", {"myTool": lambda _: "72F"}, {}
             )
         tool = rec.named("execute_tool ")[0]
-        assert tool.attributes["gen_ai.tool.call.arguments"] == '{"city": "NYC"}'
+        assert tool.attributes["gen_ai.tool.call.arguments"] == '{"city":"NYC"}'
         assert tool.attributes["gen_ai.tool.call.result"] == "72F"
 
     async def test_still_writes_the_legacy_content_events_when_enabled(
@@ -2092,11 +2117,11 @@ class TestStreamingTelemetry:
         assert rec.root.ended == 1
         assert [s.ended for s in rec.spans] == [1] * len(rec.spans)
 
-    async def test_an_abandoned_stream_is_marked_but_not_failed(
+    async def test_an_abandoned_stream_is_a_cancelled_failure(
         self, mock_anthropic: MagicMock
     ) -> None:
-        # Stopping early is normal, and LaunchDarkly's own metrics record neither a success nor an
-        # error for it, so ERROR here would put two dashboards in disagreement about one run.
+        # A caller that stops reading cancelled the run. config() tracks
+        # $ld:ai:generation:error for it, so the root says ERROR with error.type cancelled.
         from opentelemetry.trace import StatusCode
 
         self._patch_stream(mock_anthropic, ["one", "two", "three"])
@@ -2109,8 +2134,10 @@ class TestStreamingTelemetry:
                 break
             await gen.aclose()
         assert rec.root.attributes["launchdarkly.stream.abandoned"] is True
-        assert StatusCode.ERROR not in rec.root.statuses
-        assert rec.root.exceptions == []
+        assert rec.root.attributes["launchdarkly.run.cancelled"] is True
+        assert rec.root.attributes["error.type"] == "cancelled"
+        assert StatusCode.ERROR in rec.root.statuses
+        assert rec.root.ended == 1
 
     async def test_fails_the_spans_when_the_stream_raises(
         self, mock_anthropic: MagicMock
@@ -2386,7 +2413,7 @@ class TestToolSpanNeverLeaks:
         ctx, rec = _recording()
         from launchdarkly_ai_claude_messages import create_claude_messages_handler
 
-        with ctx, pytest.raises(TypeError):
+        with ctx, _encoder_refuses(_Unserialisable), pytest.raises(TypeError):
             await create_claude_messages_handler(capture_content=True)(
                 CONFIG_WITH_TOOL, "q", {"myTool": lambda _: _Unserialisable()}, {}
             )
@@ -2748,12 +2775,13 @@ class TestCancellationEndsEverySpan:
         assert names[1].startswith("chat ")
         assert all(s.ended == 1 for s in rec.spans)
 
-    async def test_a_cancelled_run_reports_unset_not_error(
+    async def test_a_cancelled_run_is_a_cancelled_failure(
         self, mock_anthropic: MagicMock
     ) -> None:
-        # Nothing failed. The caller went away. ERROR would disagree with LaunchDarkly's own metrics,
-        # which record neither a success nor an error for a run that never finished.
+        # A cancelled run is a failed run: config() tracks $ld:ai:generation:error for it.
         import asyncio
+
+        from opentelemetry.trace import StatusCode
 
         async def never_returns(*args: Any, **kwargs: Any) -> Any:
             await asyncio.sleep(3600)
@@ -2772,8 +2800,124 @@ class TestCancellationEndsEverySpan:
                 await task
 
         for span in rec.spans:
-            assert span.statuses == []
+            assert span.statuses == [StatusCode.ERROR]
+            assert span.attributes["error.type"] == "cancelled"
             assert span.attributes["launchdarkly.run.cancelled"] is True
+
+
+class TestFailedAndCancelledRunsReportWhatTheySpent:
+    """A failed or cancelled run reports the tokens its completed turns spent, both on the
+    root and to config() through _report_spent_usage, and its root carries error.type."""
+
+    @staticmethod
+    def _sink_variables() -> tuple[dict[str, Any], dict[str, Any]]:
+        from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY
+
+        sink: dict[str, Any] = {}
+        return sink, {_SPENT_USAGE_KEY: sink}
+
+    @staticmethod
+    def _first_turn() -> Any:
+        # Cache fields unfolded, as Anthropic reports them: the sink folds them once.
+        return _anthropic_response(
+            [_tool_use_block("myTool")],
+            stop_reason="tool_use",
+            input_tokens=10,
+            output_tokens=5,
+            cache_read=100,
+        )
+
+    async def test_a_second_turn_failure_reports_the_first_turn(
+        self, mock_anthropic: MagicMock
+    ) -> None:
+        from launchdarkly_ai_claude_messages import create_claude_messages_handler
+
+        class RateLimitError(Exception):
+            status_code = 429
+
+        mock_anthropic.messages.create = AsyncMock(
+            side_effect=[self._first_turn(), RateLimitError("slow down")]
+        )
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        with ctx, pytest.raises(RateLimitError):
+            await create_claude_messages_handler()(
+                CONFIG_WITH_TOOL, "q", {"myTool": lambda args: "ok"}, variables
+            )
+        assert sink["usage"]["input"] == 110
+        assert sink["usage"]["output"] == 5
+        assert sink["usage"]["total"] == 115
+        assert rec.root.attributes["gen_ai.usage.input_tokens"] == 110
+        assert rec.root.attributes["error.type"] == "RateLimitError"
+        assert rec.root.attributes["http.response.status_code"] == 429
+        assert rec.named("chat ")[1].attributes["error.type"] == "RateLimitError"
+
+    async def test_a_first_turn_failure_reports_nothing(
+        self, mock_anthropic: MagicMock
+    ) -> None:
+        from launchdarkly_ai_claude_messages import create_claude_messages_handler
+
+        mock_anthropic.messages.create = AsyncMock(side_effect=ValueError("bad"))
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        with ctx, pytest.raises(ValueError):
+            await create_claude_messages_handler()(CONFIG, "q", {}, variables)
+        assert sink == {}
+        assert rec.root.attributes["error.type"] == "ValueError"
+        assert "gen_ai.usage.input_tokens" not in rec.root.attributes
+
+    async def test_a_run_cancelled_after_its_first_turn_reports_it(
+        self, mock_anthropic: MagicMock
+    ) -> None:
+        import asyncio
+
+        from launchdarkly_ai_claude_messages import create_claude_messages_handler
+
+        calls = iter([self._first_turn()])
+
+        async def create(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return next(calls)
+            except StopIteration:
+                await asyncio.sleep(3600)
+
+        mock_anthropic.messages.create = create
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        with ctx:
+            task = asyncio.create_task(
+                create_claude_messages_handler()(
+                    CONFIG_WITH_TOOL, "q", {"myTool": lambda args: "ok"}, variables
+                )
+            )
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert sink["usage"]["total"] == 115
+        assert rec.root.attributes["gen_ai.usage.input_tokens"] == 110
+        assert rec.root.attributes["error.type"] == "cancelled"
+
+    async def test_an_abandoned_stream_reports_the_turns_it_completed(
+        self, mock_anthropic: MagicMock
+    ) -> None:
+        from launchdarkly_ai_claude_messages import create_claude_messages_handler
+
+        stream_ctx, _ = _make_stream_context(["one", "two"], 4, 6)
+        mock_anthropic.messages.stream = MagicMock(return_value=stream_ctx)
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        with ctx:
+            gen = await create_claude_messages_handler().stream(
+                CONFIG, "q", None, variables
+            )
+            # Read up to the end of the first turn's text, then stop before `done`.
+            async for event in gen:
+                if event.get("type") == "TEXT_MESSAGE_END":
+                    break
+            await gen.aclose()
+        assert sink["usage"] == {"input": 4, "output": 6, "total": 10}
+        assert rec.root.attributes["error.type"] == "cancelled"
 
 
 class TestStreamingInputWriteIsGuarded:
@@ -3376,3 +3520,113 @@ class TestUnofferedToolsFailClosed:
                 pass
             sent = mock_anthropic.messages.stream.call_args.kwargs["tools"]
         assert [t["name"] for t in sent] == ["safe"]
+
+
+def _exported_spans() -> Any:
+    """A real TracerProvider and InMemorySpanExporter behind the handler's tracer lookup."""
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return patch.object(trace, "get_tracer", provider.get_tracer), exporter
+
+
+def _tool_spans(exporter: Any) -> dict[str, Any]:
+    return {
+        s.attributes["gen_ai.tool.name"]: s
+        for s in exporter.get_finished_spans()
+        if s.name.startswith("execute_tool")
+    }
+
+
+_GOOD_BAD_CONFIG = {
+    **CONFIG,
+    "tools": {
+        "good": {"type": "function", "parameters": {}},
+        "bad": {"type": "function", "parameters": {}},
+    },
+}
+
+
+def _bad(_args: Any) -> Any:
+    raise RuntimeError("tool exploded")
+
+
+class TestFailedToolSpanErrorType:
+    """TELEMETRY-CONTRACT.md sections 4 and 6: an ERROR tool span carries `error.type`
+    `tool_error` and no result; an OK one carries no `error.type`, and a cancelled one is `cancelled`."""
+
+    @pytest.mark.parametrize("path", ["invoke", "stream"])
+    async def test_marks_only_the_failed_call(
+        self, mock_anthropic: MagicMock, path: str
+    ) -> None:
+        from opentelemetry.trace import StatusCode
+
+        from launchdarkly_ai_claude_messages import create_claude_messages_handler
+
+        blocks = [_tool_use_block("good", "c1"), _tool_use_block("bad", "c2")]
+        handlers = {"good": lambda _args: "fine", "bad": _bad}
+        h = create_claude_messages_handler(capture_content=True)
+        ctx, exporter = _exported_spans()
+        with ctx, pytest.raises(RuntimeError, match="tool exploded"):
+            if path == "invoke":
+                mock_anthropic.messages.create = AsyncMock(
+                    return_value=_anthropic_response(blocks, stop_reason="tool_use")
+                )
+                await h(_GOOD_BAD_CONFIG, "q", handlers, {})
+            else:
+                stream_ctx, final = _make_stream_context([])
+                final.stop_reason = "tool_use"
+                final.content = blocks
+                mock_anthropic.messages.stream = MagicMock(return_value=stream_ctx)
+                async for _ in await h.stream(_GOOD_BAD_CONFIG, "q", handlers, {}):
+                    pass
+
+        tools = _tool_spans(exporter)
+        good, bad = tools["good"], tools["bad"]
+        assert good.status.status_code is StatusCode.OK
+        assert "error.type" not in good.attributes
+        assert good.attributes["gen_ai.tool.call.result"] == "fine"
+        assert bad.status.status_code is StatusCode.ERROR
+        assert bad.attributes["error.type"] == "tool_error"
+        assert "gen_ai.tool.call.result" not in bad.attributes
+
+    async def test_a_cancelled_tool_call_ends_cancelled(
+        self, mock_anthropic: MagicMock
+    ) -> None:
+        import asyncio
+
+        from opentelemetry.trace import StatusCode
+
+        from launchdarkly_ai_claude_messages import create_claude_messages_handler
+
+        async def hangs(_args: Any) -> Any:
+            await asyncio.sleep(3600)
+
+        mock_anthropic.messages.create = AsyncMock(
+            return_value=_anthropic_response(
+                [_tool_use_block("good", "c1")], stop_reason="tool_use"
+            )
+        )
+        ctx, exporter = _exported_spans()
+        with ctx:
+            task = asyncio.create_task(
+                create_claude_messages_handler(capture_content=True)(
+                    _GOOD_BAD_CONFIG, "q", {"good": hangs}, {}
+                )
+            )
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        tool = _tool_spans(exporter)["good"]
+        assert tool.status.status_code is StatusCode.ERROR
+        assert tool.attributes["launchdarkly.run.cancelled"] is True
+        assert tool.attributes["error.type"] == "cancelled"

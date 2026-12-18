@@ -22,7 +22,16 @@ The `'*'` wildcard means this handler acts as a fallback for any `meta.mode == "
 
 > **Priority rule:** if the caller also registers an explicit provider handler (e.g. `['OpenAI', 'agent']`), that handler takes precedence over the wildcard for matching variations.
 
-The handler is model-agnostic — it accepts any `BaseChatModel`. The default is `ChatOpenAI`.
+The handler is model-agnostic: it accepts any `BaseChatModel`. With no `llm`, it builds one from `config.provider.name` (case-insensitive):
+
+| Provider name | Model | Install |
+|---|---|---|
+| `anthropic` | `ChatAnthropic` | `pip install "launchdarkly-ai-langchain-agents[anthropic]"` |
+| `bedrock` | `ChatBedrockConverse` | `pip install "launchdarkly-ai-langchain-agents[aws]"` |
+| `gemini` | `ChatGoogleGenerativeAI` | `pip install "launchdarkly-ai-langchain-agents[google]"` |
+| anything else | `ChatOpenAI` | included |
+
+A missing integration package raises `ImportError` naming the extra to install, and the run ends with the root span in ERROR. `ChatGoogleGenerativeAI` uses the Gemini Developer API with its key from the environment only: `GOOGLE_API_KEY`, or `GEMINI_API_KEY` when `GOOGLE_API_KEY` is unset or empty. With neither set, the run fails with a `ValueError` naming both before any request. An empty `model.name` runs on `gemini-2.5-flash`. Gemini 3 needs each thought signature sent back on the next turn; LangGraph replays the model's own `AIMessage`, whose `additional_kwargs` and content blocks are where `langchain-google-genai` stores them. `to_lang_graph()` builds each node's default model through the same function (`_make_default_chat_model` in `handler.py`), so every provider in this table works on graph nodes too.
 
 ---
 
@@ -33,6 +42,7 @@ The handler is model-agnostic — it accepts any `BaseChatModel`. The default is
 | `src/launchdarkly_ai_langchain_agents/handler.py` | All implementation — message building, LangGraph tool wiring, agent invocation, telemetry |
 | `src/launchdarkly_ai_langchain_agents/graph.py` | `langchain_graph()` convenience wrapper around `graph()` |
 | `src/launchdarkly_ai_langchain_agents/native_graph.py` | `to_lang_graph()` native graph adapter |
+| `src/launchdarkly_ai_langchain_agents/code_defined.py` | `resolve_langchain_prompt()`, `LangChainResolvedPrompt`, and `_ResolvedCallbackHandler` |
 | `src/launchdarkly_ai_langchain_agents/__init__.py` | Package exports |
 | `src/launchdarkly_ai_langchain_agents/_version.py` | `PACKAGE_NAME` and `__version__`, sent with `$ld:ai:sdk:info` and `$ld:ai:sdk:usage` |
 
@@ -41,7 +51,7 @@ The handler is model-agnostic — it accepts any `BaseChatModel`. The default is
 ## Exports
 
 ```python
-# Factory — accepts an optional BaseChatModel; defaults to ChatOpenAI()
+# Factory: accepts an optional BaseChatModel; defaults to a model chosen by config.provider.name
 def create_langchain_agents_handler(llm: BaseChatModel | None = None) -> ProviderHandler: ...
 
 # Convenience wrapper — equivalent to config(key=config_key, handler=create_langchain_agents_handler()).invoke(user_input, context)
@@ -52,6 +62,9 @@ def langchain_graph(key: str, options: dict | None = None, llm: BaseChatModel | 
 
 # Native graph adapter — builds a LangGraph StateGraph from a resolved GraphDefinition
 def to_lang_graph(def_promise: Awaitable[GraphDefinition], opts: LangChainNativeGraphOptions | None = None) -> NativeGraphRunner: ...
+
+# Code-defined prompt — the prompt, chat model and callbacks to pass to create_agent and the run
+async def resolve_langchain_prompt(prompt, *, key, context, linked_variation, model=None, **shared_options) -> LangChainResolvedPrompt: ...
 ```
 
 ---
@@ -138,11 +151,18 @@ On error: `span.record_exception(err)`, status ERROR, span ended, error re-throw
 
 ### 7. `to_lang_graph()` — native graph adapter
 
-Converts a `resolve_graph()` result into a compiled LangGraph `StateGraph`. Pre-order traversal (root → leaves) registers each node. Single-child edges become direct edges after a tool loop; multi-child edges use `Command`-returning handoff tools (bound with `parallel_tool_calls=False`) so the model picks exactly one target.
+Converts a `resolve_graph()` result into a compiled LangGraph `StateGraph`. Pre-order traversal (root → leaves) registers each node. Single-child edges become direct edges after a tool loop; multi-child edges use `Command`-returning handoff tools so the model picks exactly one target. `parallel_tool_calls` is never passed, because Bedrock Converse rejects it; only the first hand-off in a model turn routes instead.
+
+Each node's chat model comes from `model_factory(node)` when the caller supplies one. Otherwise it is `_make_default_chat_model(node.config)`, the handler's own factory, so a node gets the class, forwarded parameters, and missing-extra `ImportError` that a single-agent call on the same config would get. Do not build a provider model inline here; add the provider to `_make_default_chat_model` instead.
 
 Key implementation detail: `WorkflowState` is a `TypedDict` with an `Annotated[list[Any], add_messages]` field. Because `from __future__ import annotations` defers annotation evaluation, LangGraph's `StateGraph(WorkflowState)` calls `get_type_hints(WorkflowState)` which resolves `add_messages` in the **module's global namespace**. Therefore `add_messages` must be imported at module level — see Common Pitfalls below.
 
 ---
+
+### 8. Code-defined prompts (`resolve_langchain_prompt`)
+
+- **Returns pieces, not an agent**, because a compiled agent's system prompt is fixed at `create_agent`. A served non-linked variation's model, or a LaunchDarkly-owned linked one's (`managedInCode: false`, decided in core), is built with `_make_default_chat_model` (OpenAI, Anthropic, Bedrock) or `init_chat_model`; a build failure is the "cannot run" fallback.
+- **Callbacks.** `_ResolvedCallbackHandler` starts a run at each root chain start (`parent_run_id is None`), or at a bare chat model call with no parent, and maps every child event to its root. Each run gets its own `SpanCallbackHandler` from `spans.py`, sharing the run's usage accumulator, so the spans are the handler's. The root chain's end and error are exact, so no fallback is needed.
 
 ## OTel Setup
 
@@ -187,7 +207,8 @@ Span names and attributes are described in [Implementation Details → Telemetry
 | Package | Why |
 |---|---|
 | `langchain-core` | `BaseChatModel`, `HumanMessage`, `SystemMessage`, `AIMessage`, `BaseMessage`, `tool()` |
-| `langchain-openai` | `ChatOpenAI` (default model) |
+| `langchain-openai` | `ChatOpenAI` (default model for OpenAI and unrecognised providers) |
+| `langchain-anthropic`, `langchain-aws`, `langchain-google-genai` | Optional, through the `[anthropic]`, `[aws]` and `[google]` extras; imported lazily for the matching provider |
 | `langchain` | `create_agent` |
 | `langgraph` | `StateGraph`, `ToolNode`, `tools_condition` |
 | `launchdarkly-ai-server` | `AiConfigRep`, `Tool`, `ProviderHandler`, `parse_template` |

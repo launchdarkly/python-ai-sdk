@@ -271,3 +271,44 @@ class TestResultVariant:
             capture_content=capture,
         )
         assert "feature_flag.result.value" not in _feature_flag(span)
+
+
+class TestEnvironmentId:
+    """The environment ID is on the root span and on the feature_flag event, so a
+    shadow root, which has no event, can still be scoped to an environment."""
+
+    def test_primary_root_carries_the_attribute_and_the_event_value(self) -> None:
+        span = FakeSpan()
+        set_ld_span_attributes(
+            span, {"__ld": {**LD_FIXTURE, "environmentId": "env-123"}}
+        )
+        assert span.attributes["launchdarkly.environment.id"] == "env-123"
+        assert _feature_flag(span)["feature_flag.set.id"] == "env-123"
+
+    def test_root_without_the_event_keeps_the_attribute(self) -> None:
+        span = FakeSpan()
+        set_ld_span_attributes(
+            span,
+            {
+                "__ld": {**LD_FIXTURE, "environmentId": "env-123"},
+                "__ld_no_feature_flag_event": True,
+            },
+        )
+        assert span.attributes["launchdarkly.environment.id"] == "env-123"
+        assert span.events == []
+
+    @pytest.mark.parametrize("environment_id", [None, ""])
+    @pytest.mark.parametrize("feature_flag_event", [True, False])
+    def test_unknown_environment_id_omits_both(
+        self, environment_id: str | None, feature_flag_event: bool
+    ) -> None:
+        ld: dict[str, Any] = dict(LD_FIXTURE)
+        if environment_id is not None:
+            ld["environmentId"] = environment_id
+        variables: dict[str, Any] = {"__ld": ld}
+        if not feature_flag_event:
+            variables["__ld_no_feature_flag_event"] = True
+        span = FakeSpan()
+        set_ld_span_attributes(span, variables)
+        assert "launchdarkly.environment.id" not in span.attributes
+        assert "feature_flag.set.id" not in _feature_flag(span)

@@ -23,6 +23,7 @@ from launchdarkly_ai_server import (
     AiConfigRep,
     SpanUsage,
     ToolDefinitionInput,
+    _set_error_attributes,
     set_ld_span_attributes,
     set_model_identity_attributes,
     set_usage_span_attributes,
@@ -54,10 +55,12 @@ def serving_provider(config: AiConfigRep) -> str:
 
     ``gen_ai.provider.name`` names who served the request, and its semconv enum has no
     ``langchain`` member, because LangChain is the framework, not the provider. Empty or
-    missing names fall back to ``openai``. ``gen_ai.system`` stays the literal ``langchain``.
+    missing names fall back to ``openai``, and Bedrock and Gemini are written ``aws.bedrock`` and ``gcp.gemini``, their semconv
+    value. ``gen_ai.system`` stays the literal ``langchain``.
     See TELEMETRY-CONTRACT.md section 9.
     """
-    return str((config.get("provider") or {}).get("name") or "openai").lower()
+    provider = str((config.get("provider") or {}).get("name") or "openai").lower()
+    return {"bedrock": "aws.bedrock", "gemini": "gcp.gemini"}.get(provider, provider)
 
 
 # ─── Span starts ─────────────────────────────────────────────────────────────
@@ -189,8 +192,15 @@ def mark_ok(span: Any) -> None:
     span.set_status(SpanStatusCode.OK)
 
 
-def fail_span(span: Any, error: BaseException, tracker: set[int] | None = None) -> None:
-    """Records the exception, sets ERROR, and ends the span.
+def fail_span(
+    span: Any,
+    error: BaseException,
+    tracker: set[int] | None = None,
+    *,
+    error_type: str | None = None,
+) -> None:
+    """Records the exception, sets ERROR with ``error.type`` (and the HTTP
+    status, when the error has one), and ends the span.
 
     *tracker* is passed only from the streaming path, where a ``finally`` may race this to the same
     span; elsewhere there is exactly one end and the tracker is unnecessary.
@@ -198,6 +208,7 @@ def fail_span(span: Any, error: BaseException, tracker: set[int] | None = None) 
     if span is None:
         return
     span.record_exception(error)
+    _set_error_attributes(span, error, error_type=error_type)
     span.set_status(SpanStatusCode.ERROR, str(error))
     if tracker is not None:
         from launchdarkly_ai_server import end_span_once

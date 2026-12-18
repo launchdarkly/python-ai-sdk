@@ -11,7 +11,7 @@ from typing import Any
 
 from .sdk_info import flush_ai_sdk_info, reset_ai_sdk_info
 from .sdk_usage import flush_sdk_usage, report_usage, reset_sdk_usage
-from .shutdown_hooks import run_shutdown_hooks
+from .shutdown_hooks import run_shutdown_hooks, run_shutdown_waits
 from .types import InitClientOptions, LDClientInterface, SDKOptions
 from .utils import model_stamps_from_meta
 
@@ -128,6 +128,11 @@ def note_ai_invocation() -> None:
     """Latches the process so ``configure`` can no longer change options."""
     global _ai_invoked
     _ai_invoked = True
+
+
+def _existing_client() -> LDClientInterface | None:
+    """Returns the client already set up, or ``None``. Never starts one."""
+    return _client
 
 
 def get_client() -> LDClientInterface:
@@ -601,7 +606,8 @@ async def shutdown() -> None:
 
     Also runs the registered shutdown hooks, which clear feature state such as
     the configured skill store, and restores process-wide SDK defaults from
-    ``configure``.
+    ``configure``. First it waits, for at most two seconds, for work a feature
+    is finishing, such as a run whose last signals are still being read.
 
     When telemetry was running, this also releases the process-global tracer
     provider so a later ``init_client`` can install its own — see
@@ -610,9 +616,10 @@ async def shutdown() -> None:
     global _client, _attempt, _generation, _tracer_provider, _owns_otel_globals
     global _sdk_options, _ai_invoked
 
+    await run_shutdown_waits()
     run_shutdown_hooks()
 
-    # Null the singleton before any awaits so a second call is a no-op.
+    # Null the singleton before awaiting the client so a second call is a no-op.
     # Dropping the attempt abandons one still connecting: it closes the client
     # it builds instead of adopting it after this shutdown.
     # Options reset even when no client was initialized: configure() does not
@@ -764,14 +771,28 @@ async def extract_variation(
     return _parse_variation(config_key, raw)
 
 
+async def _extract_existing_variation(
+    config_key: str, context: dict[str, Any]
+) -> dict[str, Any]:
+    """Like :func:`extract_variation`, but uses the client already set up and
+    never starts one, raising when there is none."""
+    raw, _ = await _fetch_variation(config_key, context, existing_client_only=True)
+    return _parse_variation(config_key, raw)
+
+
 async def _fetch_variation(
-    config_key: str, context: dict[str, Any], *, with_reason: bool = False
+    config_key: str,
+    context: dict[str, Any],
+    *,
+    with_reason: bool = False,
+    existing_client_only: bool = False,
 ) -> tuple[Any, Any]:
     """The raw variation value, and its evaluation reason when ``with_reason`` is set
     and the client has ``variation_detail``. Otherwise the reason is ``None``."""
     from .utils import to_ld_context  # late import avoids circular dependency
 
-    await init_client()
+    if not existing_client_only:
+        await init_client()
     client = get_client()
     # The real ldclient.variation() expects an ldclient.Context, not a plain dict.
     # Convert when running against the real SDK; test mocks accept dicts directly.
@@ -815,6 +836,11 @@ def _parse_variation(config_key: str, raw: Any) -> dict[str, Any]:
         # tracking payloads never carry ``None`` values.
         **model_stamps_from_meta(ld_meta),
     }
+    # Who owns the variation: copied only when it is a JSON boolean, so a missing or
+    # malformed value reads as code-owned (see ``is_code_owned``).
+    managed_in_code = ld_meta.get("managedInCode")
+    if isinstance(managed_in_code, bool):
+        meta["managedInCode"] = managed_in_code
 
     # Strip _ldMeta for config parsing
     config_raw = (

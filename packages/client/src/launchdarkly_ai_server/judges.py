@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import random
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
@@ -113,7 +113,48 @@ async def run_judges(
     unchanged, and so is a judge for a config with no tools.
     """
     from .lifecycle import extract_variation
-    from .tracking import execute_and_track
+
+    return await _run_judges(
+        config=config,
+        user_context=user_context,
+        handler=handler,
+        handlers=handlers,
+        user_input=user_input,
+        llm_response=llm_response,
+        base_track_data=base_track_data,
+        tool_handlers=tool_handlers,
+        graph_key=graph_key,
+        trajectory=trajectory,
+        resolve=extract_variation,
+    )
+
+
+async def _run_judges(
+    *,
+    config: AiConfigRep,
+    user_context: LDContext,
+    handler: ProviderHandler,
+    handlers: list[ProviderHandler] | None,
+    user_input: str | None,
+    llm_response: str,
+    base_track_data: TrackData,
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool] | None = None,
+    graph_key: str | None = None,
+    trajectory: str = "",
+    resolve: Callable[[str, LDContext], Awaitable[dict[str, Any]]],
+    event_key: Callable[[str], str] | None = None,
+    judge_extra_track_data: dict[str, Any] | None = None,
+) -> dict[str, JudgeResult]:
+    """:func:`run_judges`, resolving each judge's variation with ``resolve``.
+    A judge whose resolution raises is logged and skipped.
+
+    *event_key* maps every key the judges send, their own model calls' and
+    their scores', before it is tracked. *judge_extra_track_data* is added to
+    the track data of each judge's own model call. Neither changes
+    ``base_track_data``, which the score events carry."""
+    from .tracking import _execute_and_track, _same_event_key
+
+    to_event_key = event_key or _same_event_key
 
     judge_results: dict[str, JudgeResult] = {}
 
@@ -134,7 +175,7 @@ async def run_judges(
         judge_key = judge["key"]
 
         try:
-            variation = await extract_variation(judge_key, user_context)
+            variation = await resolve(judge_key, user_context)
             judge_ai_config: AiConfigRep = variation["config"]
             judge_meta = variation["meta"]
 
@@ -198,7 +239,7 @@ async def run_judges(
 
             with _judge_target(base_track_data):
                 async with with_judge_evaluation(judge_key) as record_evaluation:
-                    result = await execute_and_track(
+                    result = await _execute_and_track(
                         config_key=judge_key,
                         config=effective_judge_config,
                         meta=judge_meta,
@@ -213,6 +254,11 @@ async def run_judges(
                             **({"input": user_input} if user_input else {}),
                         },
                         evaluated_value=variation.get("value"),
+                        extra_track_data=judge_extra_track_data,
+                        event_key=to_event_key,
+                        # Judges keep their own failure tracking: only an Exception, no
+                        # spent tokens.
+                        cancel_and_spent=False,
                     )
 
                     usage = to_usage_dict(result["usage"])
@@ -234,7 +280,7 @@ async def run_judges(
                             )
                             record_evaluation(score, None, result_key)
                             client.track(
-                                entry["eventKey"],
+                                to_event_key(entry["eventKey"]),
                                 to_ld_context(client, user_context),
                                 {**base_track_data, "judgeConfigKey": result_key},
                                 score,
@@ -264,7 +310,7 @@ async def run_judges(
 
                         client = get_client()
                         client.track(
-                            evaluation_metric_key,
+                            to_event_key(evaluation_metric_key),
                             to_ld_context(client, user_context),
                             {**base_track_data, "judgeConfigKey": judge_key},
                             score,
@@ -430,7 +476,7 @@ async def run_judge(
     be parsed as ``{"score": ..., "reasoning": ...}``.
     """
     report_usage("client.runJudge")
-    from .tracking import execute_and_track
+    from .tracking import _execute_and_track
 
     exact = select_mode_handler(handlers, task.judge_provider, task.judge_mode)
     agent_fallback = (
@@ -468,7 +514,8 @@ async def run_judge(
 
     with _judge_target(task.parent_track_data):
         async with with_judge_evaluation(task.config_key) as record_evaluation:
-            result = await execute_and_track(
+            # Judges keep their own failure tracking: only an Exception, no spent tokens.
+            result = await _execute_and_track(
                 config_key=task.config_key,
                 config=effective_config,
                 meta=task.judge_meta,
@@ -483,6 +530,7 @@ async def run_judge(
                     **({"input": task.user_input} if task.user_input else {}),
                 },
                 evaluated_value=task.judge_value,
+                cancel_and_spent=False,
             )
 
             usage = to_usage_dict(result["usage"])

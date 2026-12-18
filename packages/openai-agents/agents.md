@@ -28,7 +28,10 @@ That means the LaunchDarkly flag variation must have `provider.name == "OpenAI"`
 |---|---|
 | `src/launchdarkly_ai_openai_agents/handler.py` | All implementation — tool wiring, agent construction, run invocation, telemetry |
 | `src/launchdarkly_ai_openai_agents/graph.py` | `openai_graph()` convenience wrapper around `graph()` |
-| `src/launchdarkly_ai_openai_agents/native_graph.py` | `to_openai_agents()` native graph adapter |
+| `src/launchdarkly_ai_openai_agents/native_graph.py` | `to_openai_agents()` native graph adapter, including the `agents` / `linked_variations` options |
+| `src/launchdarkly_ai_openai_agents/code_defined.py` | `resolve_openai_agent()`, `_instrument` (the copy's observers) and `_ResolvedAgentHooks`, the copy's agent hooks |
+| `src/launchdarkly_ai_openai_agents/models.py` | `TrackedModel`, `TrackedModelProvider`, `wrap_model()` / `wrap_model_provider()`: model wrappers that report failed calls |
+| `src/launchdarkly_ai_openai_agents/mapping.py` | `_variation_changes()`, the one mapping of a config onto a code `Agent`, and `_build_config_tools()` |
 | `src/launchdarkly_ai_openai_agents/utils.py` | Shared utility helpers (e.g. `await_coroutine_or_run`) |
 | `src/launchdarkly_ai_openai_agents/__init__.py` | Package exports |
 | `src/launchdarkly_ai_openai_agents/_version.py` | `PACKAGE_NAME` and `__version__`, sent with `$ld:ai:sdk:info` and `$ld:ai:sdk:usage` |
@@ -39,7 +42,12 @@ That means the LaunchDarkly flag variation must have `provider.name == "OpenAI"`
 
 ```python
 # Factory — returns a ProviderHandler with provides_for attached
-def create_openai_agents_handler() -> ProviderHandler: ...
+def create_openai_agents_handler(*, capture_content: bool | None = None, agent: Agent | None = None) -> ProviderHandler: ...
+
+# Code-defined agent — returns a tracked copy of the code's Agent, or the agent itself on a fallback row
+async def resolve_openai_agent(agent, *, key, context, linked_variation, tool_handlers=None, model_provider=None, **shared_options) -> Agent: ...
+def wrap_model_provider(provider=None) -> ModelProvider: ...
+def wrap_model(model) -> Model: ...
 
 # Convenience wrapper — equivalent to config(key=config_key, handler=create_openai_agents_handler()).invoke(user_input, context)
 def openai_agents(config_key: str, user_input: str, context: dict, **kwargs) -> ProviderResponse: ...
@@ -130,6 +138,21 @@ Span attributes set after the run:
 On error: `span.record_exception(exc)`, status ERROR, span ended, error re-raised.
 
 ---
+
+### 6. Code-defined agents (`resolve_openai_agent`)
+
+- **Ownership** is decided in core: a linked variation whose `_ldMeta.managedInCode` is `false` arrives as `source == "variation"` and is mapped. The native graph's `agents` option applies the same rule per node with `_is_code_owned(node.meta)`.
+- **Copy, never mutate.** A tracked row returns `agent.clone(**changes, hooks=_ResolvedAgentHooks(...))`. `_variation_changes` (in `mapping.py`) is the only mapping, also used by `create_openai_agents_handler(agent=...)` and the native graph's `agents` option.
+- **Hooks are agent-level** (`AgentHooksBase`), and each callback awaits the user's own `agent.hooks` first. Verified against `openai-agents` 0.18.1: the Runner calls `on_start`, `on_llm_start` / `on_llm_end`, `on_tool_start` / `on_tool_end`, `on_end`, and `on_handoff` on the **handing-off** agent's hooks (`source` is that agent).
+- **Run key.** Every hook context of one `Runner` run shares the run's `usage` object, so runs are keyed on its identity, and two concurrent runs of one copy never mix. A handoff away from the copy ends its run; coming back starts a new one.
+- **No failure hook, so observers.** A run that raises fires no agent hook. `_instrument` gives the copy observers that report each failure at once, all in `code_defined.py` and `models.py`:
+  - **Model.** The copy's model is a `TrackedModel` (a delegating `agents.models.interface.Model`). `on_llm_start` registers the turn under the identity of its `input_items` list, which the Runner passes to `model.get_response` / `stream_response` unchanged (`run_internal/run_loop.py`, 0.18.1), so the wrapper finds the run without tracing, and concurrent runs never mix. Each failed attempt ends its `chat` span ERROR (`error.type` = exception class, `http.response.status_code` when present); the next attempt opens a new span. Whether a retry follows is the Runner's rule (`run_internal/model_retry.py`): the conversation-locked compatibility retry (up to 3), then `max_retries` and the policy. The copy's retry policy is wrapped in `_ObservedPolicy`, which reports the policy's decision (with the Runner's replay veto applied). A failure with no retry fails the run. A policy set by `RunConfig.model_settings` is not observed, so that failure stays pending and is reported with its own `error.type` when the run's context is released.
+  - **Model resolution.** A `Model` on the agent bypasses `RunConfig.model_provider` (`turn_preparation.get_model`), so a name resolves lazily through `resolve_openai_agent(model_provider=...)`, or, when none was given, through the `RunConfig.model_provider` of the wrapped `Runner` call in flight (`runner_spans.current_model_provider()`, read from the call's `run_config` keyword; a `TrackedModelProvider` is unwrapped so calls are not reported twice), else `MultiProvider()`. The model is re-resolved when the run's provider changes. When the agent's settings equal the implicit defaults for its name, the copy gets `ModelSettings()` and the wrapper applies those defaults under the Runner's settings, so a `RunConfig(model="...")` override still gets its own name's defaults. `wrap_model_provider()` / `wrap_model()` wrap a `RunConfig` override the same way; a call with no registered run passes through.
+  - **Tools.** Each `FunctionTool` is copied (`copy.copy`, which rebinds its failure handler to the copy). Its resolved failure function is wrapped to record an answered error (span ERROR, `tool_error`, no result, run continues), and `on_invoke_tool` is wrapped to fail the run on an escaping error.
+  - **Guardrails.** Input and output guardrails are copied with an observing `guardrail_function`. A tripwire, or a cancellation (the Runner cancels the others when one trips), fails the run. With output guardrails, `on_end` defers success until the last of the copy's guardrails passes.
+  - **The Runner's agent span** (`runner_spans.py`). The Runner starts an agent span per agent, makes it current, and finishes it in a `finally`, also with tracing disabled (a `NoOpSpan`). The hooks find it from the current turn span (`_prev_span_token.old_value`, matched by `AgentSpanData.name`), and `NoOpSpan.finish` / `SpanImpl.finish` are wrapped once, process-wide, to call back for a watched span. In that `finally`, `sys.exc_info()` is the error the Runner raises; an error whose traceback never passed through the `agents` package is the app's own and is ignored. `attach_error_to_span` is wrapped too, for the streamed max-turns stop, which raises only to the consumer. `on_end` defers success to this finish when the span was found. Judges and shadows start when the `Runner.run` / `run_sync` / `run_streamed` call the run is in settles: `runner_spans` wraps all three once per process (each is its own classmethod delegating to the default `AgentRunner`, so none calls another), as the TypeScript SDK wraps `Runner.run`, and each call is a scope (a context variable the hook tasks share) whose return or raise, or for a streamed run its stream completing (the app's `stream_events()` iteration ending once the run loop has finished, or the run loop finishing when nobody reads the stream), releases its runs (`hold_after_success(bounded=False)` / `release_after_success`); that wait has no `run_timeout_seconds` cap, because the call always settles. A `run_sync` return calls `release_after_sync_return` instead: the run's held task wakes the next time the default loop runs, and a start scheduled on the core's own daemon-thread loop (`_spawn_on_sdk_loop`) fires after `run_timeout_seconds` if that loop never ran; whichever comes first claims the start, and `shutdown()` cancels both. This holds after a handoff away, while the Runner goes on with another agent. A run in no wrapped call (an `AgentRunner` the app drives) is released by its `Runner.run` task span (`TaskSpanData`), which the Runner finishes just before returning; with neither, the judges and shadows wait for `run_timeout_seconds` or `shutdown()`, never less. A handoff ends the copy's run as a success with no final output, so its judges are skipped and its shadows still run. A cancelled model call, which the Runner also causes when a guardrail trips, waits for it too.
+  - **Release.** Each run's key (the run's `usage`) has a `weakref.finalize`: a run still open when the Runner drops its context ends as `run_unfinished`, or with its pending model error. A streamed run also watches its task (`asyncio.current_task()` at the first streamed attempt) and ends with the task's error, `cancelled`, or `run_unfinished`.
+  - The core's fallback (`run_timeout_seconds` counted from the run's last signal, `weakref.finalize` on the copy, `shutdown()`, and an `atexit` hook) is the last resort.
 
 ## OTel Setup
 
