@@ -885,6 +885,7 @@ class EvaluationsRunner:
         *,
         evaluation_run_id: str,
         row_spans: dict[int, Any] | None = None,
+        on_generated: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> list[dict[str, Any]]:
         """Generate every row.
 
@@ -984,7 +985,13 @@ class EvaluationsRunner:
             finally:
                 controller.release()
 
-        return list(await asyncio.gather(*(invoke(row) for row in rows)))
+        async def invoke_and_continue(row: DatasetRow) -> dict[str, Any]:
+            payload = await invoke(row)
+            if on_generated is not None:
+                await on_generated(payload)
+            return payload
+
+        return list(await asyncio.gather(*(invoke_and_continue(row) for row in rows)))
 
     def _emit_generation_events(
         self,
@@ -1306,20 +1313,15 @@ class EvaluationsRunner:
             event["usage"] = dict(usage)
         return event
 
-    async def _run_criteria_for_results(
+    def _row_criteria_scorer(
         self,
-        rows: list[dict[str, Any]],
         criteria: list[Criterion],
         resolved_judges: Mapping[str, JudgeExecution],
         concurrency: int,
         *,
         evaluation_run_id: str,
         row_spans: Mapping[int, Any] | None = None,
-    ) -> list[dict[str, Any]]:
-        """Run every (generated row, criterion) pair, bounded by the run's concurrency.
-
-        Each ``evaluate`` span parents under its row's span in ``row_spans``.
-        """
+    ) -> Callable[[Mapping[str, Any]], Awaitable[list[dict[str, Any]]]]:
         controller = ConcurrencyController(concurrency)
         warned_scorers: set[str] = set()
 
@@ -1357,19 +1359,36 @@ class EvaluationsRunner:
             finally:
                 controller.release()
 
-        # A row that did not generate gets no criterion result at all: its
-        # generation ERROR event already settled it as failed, and a criterion
-        # event for it would be unaccounted for in the backend's row counts.
-        generated = [row for row in rows if row.get("status") == "COMPLETE"]
-        return list(
-            await asyncio.gather(
-                *(
-                    run_one(row, criterion)
-                    for row in generated
-                    for criterion in criteria
+        async def score_row(row: Mapping[str, Any]) -> list[dict[str, Any]]:
+            if row.get("status") != "COMPLETE":
+                return []
+            return list(
+                await asyncio.gather(
+                    *(run_one(row, criterion) for criterion in criteria)
                 )
             )
+
+        return score_row
+
+    async def _run_criteria_for_results(
+        self,
+        rows: list[dict[str, Any]],
+        criteria: list[Criterion],
+        resolved_judges: Mapping[str, JudgeExecution],
+        concurrency: int,
+        *,
+        evaluation_run_id: str,
+        row_spans: Mapping[int, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        score_row = self._row_criteria_scorer(
+            criteria,
+            resolved_judges,
+            concurrency,
+            evaluation_run_id=evaluation_run_id,
+            row_spans=row_spans,
         )
+        per_row = await asyncio.gather(*(score_row(row) for row in rows))
+        return [event for events in per_row for event in events]
 
     def _emit_evaluation_events(
         self,
