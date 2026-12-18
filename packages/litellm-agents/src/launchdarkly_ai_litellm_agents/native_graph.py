@@ -22,6 +22,7 @@ from launchdarkly_ai_server import (
     NativeTool,
     RunUsage,
     SpanUsage,
+    _config_with_skill_tools,
     _set_error_attributes,
     compose_history,
     get_client,
@@ -196,7 +197,9 @@ def to_litellm_agents(
                 kwargs["instructions"] = instructions
             if handoffs:
                 kwargs["handoffs"] = handoffs
-            node_tools = _tools(node.config, tool_handlers)
+            node_tools = _tools(
+                _config_with_skill_tools(node.key, node.config), tool_handlers
+            )
             if node_tools:
                 kwargs["tools"] = node_tools
             try:
