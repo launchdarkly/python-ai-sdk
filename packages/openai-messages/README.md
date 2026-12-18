@@ -60,6 +60,10 @@ asyncio.run(main())
 - Only these `model.parameters` keys reach the Responses API: `max_output_tokens`, `max_tool_calls`, `parallel_tool_calls`, `prompt_cache_key`, `reasoning`, `service_tier`, `temperature`, `tool_choice`, `top_logprobs` and `top_p`. `max_tokens` and `max_completion_tokens` are renamed to `max_output_tokens`. Any other key is dropped with no error or warning, including `store`, `prompt_cache_retention` and `prompt_cache_options`. To retain requests, set caching on the OpenAI client or account.
 - Emits an OTel span and LaunchDarkly telemetry for every call.
 
+## Retries
+
+`create_openai_messages_handler(max_retries=...)` sets how many times the `AsyncOpenAI` client retries a failed request (a rate limit, a timeout, a 5xx) before the error reaches the handler. `None`, the default, keeps the client's own default of 2. Raise it when many calls share one rate-limit window, as an evaluation run with many concurrent workers does. A negative or non-integer value raises when the handler is built.
+
 ## Environment Variables
 
 | Variable | Description |

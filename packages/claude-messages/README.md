@@ -68,6 +68,10 @@ asyncio.run(main())
 | Tool loop | Managed by the Claude Agent SDK | Executed and fed back manually |
 | Complexity | Lower (SDK manages loop) | More explicit control |
 
+## Retries
+
+`create_claude_messages_handler(max_retries=...)` sets how many times the `AsyncAnthropic` client retries a failed request (a rate limit, an overload, a timeout, a 5xx) before the error reaches the handler. `None`, the default, keeps the client's own default of 2. Raise it when many calls share one rate-limit window, as an evaluation run with many concurrent workers does. A negative or non-integer value raises when the handler is built.
+
 ## Environment Variables
 
 | Variable | Description |
