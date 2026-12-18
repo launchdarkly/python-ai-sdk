@@ -552,10 +552,10 @@ class EvaluationsModule:
                     )
                 except EvaluationsError as error:
                     emit_failures.append(str(error))
+                await count_and_flush(len(criterion_results))
                 row_span = row_spans.pop(generated["row_index"], None)
                 if row_span is not None:
                     row_span.end()
-                await count_and_flush(len(criterion_results))
 
         try:
             await self._runner._run_rows(
