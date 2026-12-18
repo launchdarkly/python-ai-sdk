@@ -149,8 +149,9 @@ the other SDKs' wording for the same concept.
 
 ### Dependencies
 The core package keeps runtime dependencies to a minimum. A provider SDK is a
-dependency only of the handler packages that call it (`openai` for the OpenAI and
-LiteLLM agents handlers), never of `launchdarkly-ai-server`. Avoid a dependency
+dependency only of the handler packages that call it (`openai` for the OpenAI
+messages, OpenAI agents and LiteLLM agents handlers; `anthropic` for the Claude
+messages and Claude agents handlers), never of `launchdarkly-ai-server`. Avoid a dependency
 unless it is widely used, maintained, and does something well specified.
 
 ### References
