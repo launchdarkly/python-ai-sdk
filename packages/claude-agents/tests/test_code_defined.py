@@ -1588,8 +1588,58 @@ class TestInterrupt:
         session = Session(await _resolve(), tmp_path)
         await session.prompt("first", prompt_id="p1")
         await session.prompt("second", prompt_id="p2")
+        # Parked for its own failure hook, then ended by the grace.
+        assert _names(client).count("$ld:ai:generation:error") == 0
+        hooks = session.options.hooks["Stop"][-1].hooks[0].__self__
+        hooks._close_parked((session.session, "p1"))
         assert _names(client).count("$ld:ai:generation:error") == 1
         assert _root_of(exporter).attributes["error.type"] == "run_unfinished"
+
+
+class TestSupersededGrace:
+    """A run the session's next prompt superseded stays open for its own failure
+    hook for ``_SUPERSEDED_GRACE_S``, then ends unfinished."""
+
+    def test_the_grace_is_as_long_as_the_failure_hook_may_wait(self) -> None:
+        assert module._SUPERSEDED_GRACE_S == pytest.approx(5.5)
+        assert module._SUPERSEDED_GRACE_S == (
+            REAL_TRANSCRIPT_SETTLE_S + module._SETTLE_MARGIN_S
+        )
+
+    async def test_a_superseded_run_is_not_ended_before_the_grace_but_at_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(module, "_SUPERSEDED_GRACE_S", 0.4)
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await session.prompt("first", prompt_id="p1")
+        await session.prompt("second", prompt_id="p2")
+        await asyncio.sleep(0.2)  # inside the grace
+        assert _names(client).count("$ld:ai:generation:error") == 0
+        await asyncio.sleep(0.4)  # past it
+        assert _names(client).count("$ld:ai:generation:error") == 1
+
+    async def test_shutdown_during_the_grace_ends_the_parked_run_cleanly(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        options = await _resolve()
+        hooks = options.hooks["Stop"][-1].hooks[0].__self__
+        session = Session(options, tmp_path)
+        await session.prompt("first", prompt_id="p1")
+        await session.prompt("second", prompt_id="p2")
+        ((_, _, timer),) = hooks._parked.values()
+        assert _names(client).count("$ld:ai:generation:error") == 0
+        await shutdown()
+        # Both runs ended once each, as errors, and every root span is finished.
+        assert _names(client).count("$ld:ai:generation:error") == 2
+        roots = _by_name(exporter.get_finished_spans(), "invoke_agent")
+        assert len(roots) == 2
+        # Nothing is left to fire after shutdown: the grace timer is gone.
+        assert hooks._parked == {}
+        assert timer.cancelled()
+        await asyncio.sleep(0.05)
+        assert _names(client).count("$ld:ai:generation:error") == 2
 
 
 @pytest.mark.skipif(
@@ -2515,6 +2565,45 @@ class TestNextPromptEntryAndPartialFinals:
         assert tokens == [(runs[1], 7)]
 
 
+class TestPromptEntryWrittenAfterHook:
+    """Claude Code writes a run's own prompt entry after the ``UserPromptSubmit``
+    hook ran (a fresh session's transcript may not exist yet), so the entry is
+    looked for from the hook's offset on, never before it."""
+
+    async def _hooks(self, tmp_path: Path) -> tuple[Any, Session]:
+        _client(_variation())
+        options = await _resolve()
+        return options.hooks["Stop"][-1].hooks[0].__self__, Session(options, tmp_path)
+
+    async def _submit(self, session: Session, text: str, pid: str) -> None:
+        session.prompt_id = pid
+        await session._ours("UserPromptSubmit")(
+            session._input("UserPromptSubmit", prompt=text), None, {}
+        )
+
+    async def test_a_fresh_sessions_prompt_entry_is_found_after_the_hook(
+        self, tmp_path: Path
+    ) -> None:
+        hooks, session = await self._hooks(tmp_path)
+        session.path.unlink()  # a fresh session: no transcript yet
+        await self._submit(session, "one", "p1")
+        session.write(_linked(_user("one"), "u1", None))
+        state = hooks._runs[(session.session, "p1")]
+        module._without_other_runs(state, module._read_entries(state.transcript, 0))
+        assert state.prompt_uuid == "u1"
+
+    async def test_a_resumed_session_does_not_take_an_earlier_identical_prompt(
+        self, tmp_path: Path
+    ) -> None:
+        hooks, session = await self._hooks(tmp_path)
+        session.write(_linked(_user("same"), "old", None))
+        await self._submit(session, "same", "p2")
+        session.write(_linked(_user("same"), "u2", "old"))
+        state = hooks._runs[(session.session, "p2")]
+        module._without_other_runs(state, module._read_entries(state.transcript, 0))
+        assert state.prompt_uuid == "u2"
+
+
 class TestFailedRunLateTurns:
     """A run that fails while an earlier run still waits for its final response
     keeps its own late turns, whichever hook reaches them first. Claude Code does
@@ -2537,15 +2626,17 @@ class TestFailedRunLateTurns:
 
         async def prompt(text: str, pid: str, uuid: str, parent: str) -> str:
             session.prompt_id = pid
-            session.write(_linked(_user(text), uuid, parent))
             await session._ours("UserPromptSubmit")(
                 session._input("UserPromptSubmit", prompt=text), None, {}
             )
+            session.write(_linked(_user(text), uuid, parent))
             return hooks._runs[(session.session, pid)].run.run_id
 
-        def fail() -> Any:
+        def fail() -> Any:  # run 2's own hook, whatever prompt came since
             return session._ours("StopFailure")(
-                session._input("StopFailure", error="rate_limit"), None, {}
+                session._input("StopFailure", error="rate_limit") | {"prompt_id": "p2"},
+                None,
+                {},
             )
 
         def late() -> None:  # run 2's response, linked to run 2's prompt
@@ -2607,11 +2698,10 @@ class TestFailedRunLateTurns:
     async def test_the_next_runs_stop_does_not_take_a_failed_runs_late_turn(
         self, tmp_path: Path
     ) -> None:
-        """Overlap B: run 3's Stop swept first and counted run 2's response. Run 2 was
-        already ended by run 3's prompt, before its hook came, so the response has no
-        run to go to: it is left out rather than counted on run 3."""
+        """Overlap B: run 3's Stop swept first. Run 3's prompt superseded run 2, which
+        waits for its own hook and so still counts its late response."""
         counted = await self._run(tmp_path, "stop_first")
-        assert counted == {"run1": [10], "run2": [], "run3": [300]}
+        assert counted == {"run1": [10], "run2": [40], "run3": [300]}
 
     async def test_a_fallback_on_the_next_run_leaves_a_superseded_runs_late_turn(
         self, tmp_path: Path
@@ -2627,10 +2717,10 @@ class TestFailedRunLateTurns:
             ("three", "p3", "u3", "u2"),
         ):
             session.prompt_id = pid
-            session.write(_linked(_user(text), uuid, parent))
             await session._ours("UserPromptSubmit")(
                 session._input("UserPromptSubmit", prompt=text), None, {}
             )
+            session.write(_linked(_user(text), uuid, parent))
         session.write(
             _linked(
                 _assistant("m_r2", _text("late"), usage={"input_tokens": 40}),
@@ -2658,10 +2748,10 @@ class TestFailedRunLateTurns:
         session = Session(options, tmp_path)
         await self._helpers._run_to_stop(session)  # run 1 waits for its final
         session.prompt_id = "p2"
-        session.write(_linked(_user("two"), "u2", "r1"))
         await session._ours("UserPromptSubmit")(
             session._input("UserPromptSubmit", prompt="two"), None, {}
         )
+        session.write(_linked(_user("two"), "u2", "r1"))
         session.write(
             _linked(
                 _assistant(
@@ -2674,10 +2764,10 @@ class TestFailedRunLateTurns:
         await session.tool("Read", "t2", {}, "ok")  # the check starts, waits for run 1
         await asyncio.sleep(0)
         session.prompt_id = "p3"
-        session.write(_linked(_user("three"), "u3", "a_r2"))
         await session._ours("UserPromptSubmit")(
             session._input("UserPromptSubmit", prompt="three"), None, {}
         )
+        session.write(_linked(_user("three"), "u3", "a_r2"))
         session.write(
             _linked(
                 _assistant("m_r3", _text("third"), usage={"input_tokens": 300}),
@@ -2688,3 +2778,40 @@ class TestFailedRunLateTurns:
         await session.stop("third")
         await _settle()
         assert self._helpers._inputs(client) == [10, 40, 300]
+
+    async def test_max_turns_does_not_count_a_superseded_runs_late_response(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        """Run 2's late response (40 in) is written after run 3's prompt, so it lies
+        inside run 3's read range. With ``max_turns=2`` it must not count as a turn
+        of run 3: run 3 has made one response of its own."""
+        _client(_variation())
+        options = await _resolve(_code_options(max_turns=2))
+        session = Session(options, tmp_path)
+        for text, pid, uuid, parent in (
+            ("two", "p2", "u2", None),
+            ("three", "p3", "u3", "u2"),
+        ):
+            session.prompt_id = pid
+            await session._ours("UserPromptSubmit")(
+                session._input("UserPromptSubmit", prompt=text), None, {}
+            )
+            session.write(_linked(_user(text), uuid, parent))
+        session.write(
+            _linked(
+                _assistant("m_r2", _text("late"), usage={"input_tokens": 40}),
+                "a_r2",
+                "u2",
+            ),
+            _linked(
+                _assistant(
+                    "m_r3", _tool_use("t3", "Read", {}), usage={"input_tokens": 300}
+                ),
+                "a_r3",
+                "u3",
+            ),
+        )
+        await session.tool("Read", "t3", {}, "ok")  # run 3's one turn settles
+        await _settle()
+        errors = [s.attributes.get("error.type") for s in exporter.get_finished_spans()]
+        assert "error_max_turns" not in errors
