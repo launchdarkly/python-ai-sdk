@@ -798,9 +798,15 @@ class _ResolvedClaudeHooks:
         return merged
 
     def _state(self, input_data: Mapping[str, Any]) -> _RunState | None:
-        state = self._runs.get(_hook_key(input_data))
+        key = _hook_key(input_data)
+        state = self._runs.get(key)
+        if state is None:
+            # A run the next prompt parked is still open for its late hooks. Only
+            # Stop, StopFailure, the grace timer or the next prompt claim it.
+            parked = self._parked.get(key)
+            state = parked[0] if parked is not None else None
         if state is not None and state.run.ended:
-            self._runs.pop(_hook_key(input_data), None)
+            self._runs.pop(key, None)
             return None
         return state
 

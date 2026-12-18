@@ -1647,6 +1647,59 @@ class TestSupersededGrace:
         assert first.status.status_code.name == "OK"
         assert len(_by_name(exporter.get_finished_spans(), "chat ")) == 1
 
+    async def test_a_parked_run_still_records_its_late_tool_hooks(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        options = await _resolve()
+        hooks = options.hooks["Stop"][-1].hooks[0].__self__
+        session = Session(options, tmp_path)
+        await session.prompt("first", prompt_id="p1")
+        await session.prompt("second", prompt_id="p2")
+        session.prompt_id = "p1"
+        await session.tool("Read", "late1", {"p": "a"}, "r")
+        await session.tool("Bash", "late2", {"c": "x"}, None, error="boom")
+        assert len(hooks._parked) == 1  # the hooks did not claim the run
+        assert _names(client).count("$ld:ai:generation:error") == 0
+        session.write(_assistant("msg_late", _text("done")))
+        await session.stop("done")
+        await _settle()
+        spans = _by_name(exporter.get_finished_spans(), "execute_tool")
+        assert len(spans) == 2
+        root = next(
+            r
+            for r in _by_name(exporter.get_finished_spans(), "invoke_agent")
+            if r.status.status_code.name == "OK"
+        )
+        assert {s.parent.span_id for s in spans} == {root.context.span_id}
+        assert sorted(s.status.status_code.name for s in spans) == ["ERROR", "OK"]
+
+    async def test_a_parked_run_settles_a_denied_call(self, tmp_path: Path) -> None:
+        _client(
+            _variation(
+                "b",
+                tools={"add": {"name": "add", "type": "function", "parameters": {}}},
+            )
+        )
+        options = _code_options(
+            mcp_servers={"tools": {"type": "sdk", "name": "tools", "instance": None}},
+        )
+        session = Session(await _resolve(options), tmp_path)
+        hooks = session.options.hooks["Stop"][-1].hooks[0].__self__
+        await session.prompt("first", prompt_id="p1")
+        await session.prompt("second", prompt_id="p2")
+        session.prompt_id = "p1"
+        (state, _, _) = next(iter(hooks._parked.values()))
+        await session._ours("PreToolUse")(
+            session._input(
+                "PreToolUse", tool_name="mcp__tools__other", tool_use_id="d1"
+            ),
+            "d1",
+            {},
+        )
+        assert "d1" in state.settled
+        assert len(hooks._parked) == 1
+
     async def test_a_stop_after_the_grace_does_not_end_the_run_twice(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
