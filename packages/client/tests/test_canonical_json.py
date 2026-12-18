@@ -106,6 +106,20 @@ def test_normalizes_values_as_json_dumps_does() -> None:
             },
             "ae920410735c7fe62767503ea2121965d264b0d26abe396736d03be6aac77ae7",
         ),
+        (
+            {
+                "status": "COMPLETE",
+                "output": "cached",
+                "error": None,
+                "usage": {
+                    "inputTokens": 1000,
+                    "outputTokens": 4,
+                    "cacheReadInputTokens": 900,
+                    "cacheCreationInputTokens": 88,
+                },
+            },
+            "e341992f08b78f23befd3df6345384f5df7e91cb81052b63d5aa9feec16c25bf",
+        ),
     ],
 )
 def test_content_hash_matches_the_javascript_sdk(

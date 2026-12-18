@@ -36,6 +36,9 @@ class FakeSpan:
     def set_attribute(self, key: str, value: Any) -> None:
         self.attributes[key] = value
 
+    def set_status(self, status: Any, description: str | None = None) -> None:
+        self.status = status
+
     def end(self) -> None:
         self.ended += 1
 
@@ -353,11 +356,18 @@ class TestEndSpanOnce:
         end_span_once(span, tracker)
         assert span.ended == 1
 
-    def test_marks_abandonment_without_asserting_failure(self) -> None:
+    def test_an_abandoned_stream_is_a_cancelled_failure(self) -> None:
+        # A caller that stops reading cancelled the run, and config() tracks
+        # $ld:ai:generation:error for it, so the span agrees: ERROR, error.type cancelled.
+        from opentelemetry.trace import StatusCode
+
         span: FakeSpan = FakeSpan()
         tracker: set[int] = set()
         end_span_once(span, tracker, abandoned=True)
         assert span.attributes["launchdarkly.stream.abandoned"] is True
+        assert span.attributes["launchdarkly.run.cancelled"] is True
+        assert span.attributes["error.type"] == "cancelled"
+        assert span.status is StatusCode.ERROR
         assert span.ended == 1
 
     def test_does_not_mark_a_normal_end(self) -> None:
@@ -497,7 +507,8 @@ class TestEndSpanOnceDistinguishesWhyItStopped:
 
         [finished] = exporter.get_finished_spans()
         assert finished.attributes["launchdarkly.stream.abandoned"] is True
-        assert "launchdarkly.run.cancelled" not in finished.attributes
+        assert finished.attributes["launchdarkly.run.cancelled"] is True
+        assert finished.attributes["error.type"] == "cancelled"
 
 
 class TestEndUnfinishedSpans:
@@ -517,9 +528,9 @@ class TestEndUnfinishedSpans:
         assert finished.name == "invoke_agent"
         assert finished.attributes["launchdarkly.run.cancelled"] is True
 
-    def test_leaves_the_span_unset_rather_than_error(self, tracer_and_exporter) -> None:
-        # Nothing failed. The caller went away. Marking ERROR would disagree with LaunchDarkly's own
-        # metrics, which record neither a success nor an error for a run that never finished.
+    def test_marks_the_span_a_cancelled_failure(self, tracer_and_exporter) -> None:
+        # A cancelled run is a failed run: config() tracks $ld:ai:generation:error for it, so the
+        # span says ERROR with error.type cancelled rather than leaving the status UNSET.
         from opentelemetry.trace import StatusCode
 
         from launchdarkly_ai_server import end_unfinished_spans
@@ -528,7 +539,9 @@ class TestEndUnfinishedSpans:
         end_unfinished_spans(tracer.start_span("chat"))
 
         [finished] = exporter.get_finished_spans()
-        assert finished.status.status_code is StatusCode.UNSET
+        assert finished.status.status_code is StatusCode.ERROR
+        assert finished.attributes["error.type"] == "cancelled"
+        assert finished.attributes["launchdarkly.run.cancelled"] is True
 
     def test_skips_a_span_another_path_already_ended(
         self, tracer_and_exporter, caplog
@@ -555,3 +568,133 @@ class TestEndUnfinishedSpans:
         from launchdarkly_ai_server import end_unfinished_spans
 
         end_unfinished_spans(None, None)
+
+
+# ─── error attributes and spent usage ───────────────────────────────────────
+
+
+class TestSetErrorAttributes:
+    def test_writes_the_exception_class_name(self) -> None:
+        from launchdarkly_ai_server import _set_error_attributes
+
+        span = FakeSpan()
+        _set_error_attributes(span, ValueError("bad"))
+        assert span.attributes == {"error.type": "ValueError"}
+
+    def test_a_cancellation_is_cancelled(self) -> None:
+        import asyncio
+
+        from launchdarkly_ai_server import _set_error_attributes
+
+        span = FakeSpan()
+        _set_error_attributes(span, asyncio.CancelledError())
+        assert span.attributes["error.type"] == "cancelled"
+        assert span.attributes["launchdarkly.run.cancelled"] is True
+
+    def test_an_override_replaces_an_ordinary_failure_type(self) -> None:
+        from launchdarkly_ai_server import _set_error_attributes
+
+        span = FakeSpan()
+        _set_error_attributes(span, RuntimeError(), error_type="tool_error")
+        assert span.attributes["error.type"] == "tool_error"
+        assert "launchdarkly.run.cancelled" not in span.attributes
+
+    def test_a_cancellation_wins_over_an_override(self) -> None:
+        import asyncio
+
+        from launchdarkly_ai_server import _set_error_attributes
+
+        for error in (asyncio.CancelledError(), GeneratorExit()):
+            span = FakeSpan()
+            _set_error_attributes(span, error, error_type="tool_error")
+            assert span.attributes["error.type"] == "cancelled"
+            assert span.attributes["launchdarkly.run.cancelled"] is True
+
+    def test_an_ordinary_failure_is_not_marked_cancelled(self) -> None:
+        from launchdarkly_ai_server import _set_error_attributes
+
+        span = FakeSpan()
+        _set_error_attributes(span, RuntimeError())
+        assert "launchdarkly.run.cancelled" not in span.attributes
+
+    def test_writes_the_http_status_when_the_error_has_one(self) -> None:
+        from launchdarkly_ai_server import _set_error_attributes
+
+        class RateLimitError(Exception):
+            status_code = 429
+
+        class Response:
+            status_code = 503
+
+        class APIError(Exception):
+            response = Response()
+
+        span = FakeSpan()
+        _set_error_attributes(span, RateLimitError())
+        assert span.attributes == {
+            "error.type": "RateLimitError",
+            "http.response.status_code": 429,
+        }
+        span = FakeSpan()
+        _set_error_attributes(span, APIError())
+        assert span.attributes["http.response.status_code"] == 503
+
+    def test_a_bool_status_is_not_a_status(self) -> None:
+        from launchdarkly_ai_server import _set_error_attributes
+
+        class Odd(Exception):
+            status = True
+
+        span = FakeSpan()
+        _set_error_attributes(span, Odd())
+        assert "http.response.status_code" not in span.attributes
+
+    def test_none_span_is_a_no_op(self) -> None:
+        from launchdarkly_ai_server import _set_error_attributes
+
+        _set_error_attributes(None, ValueError())
+
+
+class TestReportSpentUsage:
+    def test_parses_a_raw_bag_with_the_cache_rule(self) -> None:
+        from launchdarkly_ai_server import _report_spent_usage
+        from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY, _spent_usage
+
+        sink: dict[str, Any] = {}
+        _report_spent_usage(
+            {_SPENT_USAGE_KEY: sink},
+            {"input_tokens": 3, "output_tokens": 4, "cache_read_input_tokens": 10},
+        )
+        usage = _spent_usage(sink)
+        assert usage is not None
+        assert (usage["input"], usage["output"], usage["total"]) == (13, 4, 17)
+
+    def test_takes_a_folded_span_usage(self) -> None:
+        from launchdarkly_ai_server import SpanUsage, _report_spent_usage
+        from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY, _spent_usage
+
+        sink: dict[str, Any] = {}
+        _report_spent_usage({_SPENT_USAGE_KEY: sink}, SpanUsage(input=5, output=2))
+        assert _spent_usage(sink) == {"input": 5, "output": 2, "total": 7}
+
+    def test_a_later_report_replaces_the_earlier_one(self) -> None:
+        from launchdarkly_ai_server import SpanUsage, _report_spent_usage
+        from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY, _spent_usage
+
+        sink: dict[str, Any] = {}
+        variables = {_SPENT_USAGE_KEY: sink}
+        _report_spent_usage(variables, SpanUsage(input=5, output=2))
+        _report_spent_usage(variables, SpanUsage(input=9, output=3))
+        assert _spent_usage(sink) == {"input": 9, "output": 3, "total": 12}
+
+    def test_without_a_sink_it_is_a_no_op(self) -> None:
+        from launchdarkly_ai_server import SpanUsage, _report_spent_usage
+
+        _report_spent_usage(None, SpanUsage(input=1))
+        _report_spent_usage({}, SpanUsage(input=1))
+        _report_spent_usage({"__ld_spent_usage": "not a sink"}, SpanUsage(input=1))
+
+    def test_a_caller_supplied_sink_never_reaches_a_handler(self) -> None:
+        from launchdarkly_ai_server.utils import _without_span_attributes
+
+        assert _without_span_attributes({"__ld_spent_usage": {}, "x": 1}) == {"x": 1}

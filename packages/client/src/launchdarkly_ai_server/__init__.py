@@ -3,10 +3,11 @@
 See https://launchdarkly.com/docs for usage.
 """
 
-__version__ = "1.2.0"  # x-release-please-version
+__version__ = "1.3.0"  # x-release-please-version
 
 from .client import ConfigInstance, config
 from .client import _config as _config
+from .code_defined import ResolvedPrompt, ResolvedSource, resolve_prompt
 from .content import (
     SpanMessage,
     SpanMessagePart,
@@ -73,6 +74,7 @@ from .registry import (
 )
 from .sdk_info import SDK_INFO_CONTEXT, SDK_INFO_EVENT, register_ai_sdk_package
 from .sdk_usage import report_usage
+from .shadows import run_shadow
 from .skills import (
     InMemorySkillStore,
     all_skills,
@@ -130,6 +132,8 @@ from .types import (
     ReconcileActionKind,
     ReconcileReport,
     SDKOptions,
+    ShadowResult,
+    ShadowTask,
     Skill,
     SkillOutcome,
     SkillOutcomeReason,
@@ -168,6 +172,10 @@ from .utils import (
     to_usage_dict,
 )
 from .utils import _create_handler as _create_handler
+
+# Internal: shared by the handler packages, not public API.
+from .utils import _report_spent_usage as _report_spent_usage
+from .utils import _set_error_attributes as _set_error_attributes
 from .utils import validate_max_retries as validate_max_retries
 
 # Deprecated: the 0.5.0 name. Removed in the next major release.
@@ -281,9 +289,17 @@ __all__ = [  # noqa: RUF022
     "build_judge_tasks",
     "run_judge",
     "run_judges",
+    # shadow requests
+    "run_shadow",
+    "ShadowTask",
+    "ShadowResult",
     # client
     "config",
     "ConfigInstance",
+    # code-defined prompts and agents
+    "resolve_prompt",
+    "ResolvedPrompt",
+    "ResolvedSource",
     # conversation
     "ConversationIdSpanProcessor",
     "conversation_id",

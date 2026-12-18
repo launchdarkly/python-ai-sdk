@@ -7,6 +7,7 @@ import re as _re
 import time
 import uuid
 from collections.abc import AsyncGenerator, Callable, Mapping
+from contextlib import aclosing
 from typing import Any
 
 from .agui import StableProjector
@@ -28,7 +29,9 @@ from .types import (
     VariationMeta,
 )
 from .utils import (
+    _set_error_attributes,
     end_span_once,
+    error_type_of,
     model_stamps_from_meta,
     select_handler,
     set_ld_span_attributes,
@@ -43,6 +46,27 @@ MAX_TRAVERSAL_DEPTH = 100
 # with a fresh runId through route/stream_route opts under this key, so the handoff events
 # emitted inside the build carry the run's id instead of the build's.
 _RUN_TRACK_DATA = "_run_track_data"
+
+
+def _fail_graph_span(span: Any, error: BaseException, *, record: bool = True) -> None:
+    """Sets the ``launchdarkly.graph`` span ERROR with ``error.type`` (``cancelled`` and
+    ``launchdarkly.run.cancelled`` for a cancellation). Records a real exception unless
+    *record* is ``False``, as under ``start_as_current_span``, which records it itself.
+    Does not end the span."""
+    if span is None:
+        return
+    from opentelemetry.trace import Status, StatusCode
+
+    if record and isinstance(error, Exception):
+        span.record_exception(error)
+    _set_error_attributes(span, error)
+    span.set_status(Status(StatusCode.ERROR, str(error) or error_type_of(error)))
+
+
+#: What ends a node or a graph run as a failure: an ``Exception``, a ``CancelledError`` (a
+#: timeout or ``task.cancel()``), or the ``GeneratorExit`` of a stream its caller stopped
+#: reading. Matches ``config()``.
+_NODE_FAILURES = (Exception, asyncio.CancelledError, GeneratorExit)
 
 
 def _sanitize_name(key: str) -> str:
@@ -119,7 +143,7 @@ async def _build_graph(
 ) -> tuple[GraphDefinition, TrackData, Callable[..., Any], Any]:
     from .judges import run_judges
     from .lifecycle import extract_variation, get_client
-    from .tracking import _try_get_environment_id, execute_and_track
+    from .tracking import _execute_and_track, _try_get_environment_id
 
     result = await _fetch_graph_variation(key, context)
     # Convert once so all inner track() calls use an ldclient.Context object.
@@ -244,7 +268,7 @@ async def _build_graph(
         from_node: GraphNode | None = opts.get("from")
 
         try:
-            result = await execute_and_track(
+            result = await _execute_and_track(
                 config_key=node.key,
                 evaluated_value=node_values.get(node.key),
                 config=node.config,
@@ -293,7 +317,7 @@ async def _build_graph(
                 "usage": result["usage"],
                 "judge_results": judge_results,
             }
-        except Exception:
+        except _NODE_FAILURES:
             if from_node:
                 get_client().track(
                     "$ld:ai:graph:handoff_failure",
@@ -422,7 +446,7 @@ async def _build_graph(
         merged_tool_handlers = {**(tool_handlers or {}), **handoff_handlers}
 
         try:
-            result = await execute_and_track(
+            result = await _execute_and_track(
                 config_key=node.key,
                 evaluated_value=node_values.get(node.key),
                 config=routed_config,
@@ -476,7 +500,7 @@ async def _build_graph(
                 "judge_results": judge_results,
                 "next": next_node,
             }
-        except Exception:
+        except _NODE_FAILURES:
             chosen_key = chosen()
             if chosen_key:
                 get_client().track(
@@ -502,7 +526,7 @@ async def _build_graph(
         opts: dict[str, Any] | None = None,
         outcome: dict[str, Any] | None = None,
     ) -> AsyncGenerator[GraphStreamEvent, None]:
-        from .tracking import execute_and_stream
+        from .tracking import _execute_and_stream
 
         opts = opts or {}
         handlers: list[ProviderHandler] = options.get("handlers") or []
@@ -516,6 +540,7 @@ async def _build_graph(
         from_node: GraphNode | None = opts.get("from")
 
         yield {"type": "node_start", "nodeKey": node.key}
+        handoff_settled = False
 
         try:
             response = ""
@@ -538,25 +563,28 @@ async def _build_graph(
             }
 
             projector = StableProjector()
-            async for event in execute_and_stream(
-                config_key=node.key,
-                evaluated_value=node_values.get(node.key),
-                config=node.config,
-                meta=node.meta,
-                user_context=context,
-                handler=handler,
-                user_input=input,
-                tool_handlers=tool_handlers,
-                variables=opts.get("variables"),
-                graph_key=key,
-                history=opts.get("history"),
-            ):
-                for stable in projector.feed(event):
-                    yield {
-                        "type": "chunk",
-                        "text": stable["text"],
-                        "nodeKey": node.key,
-                    }
+            async with aclosing(
+                _execute_and_stream(
+                    config_key=node.key,
+                    evaluated_value=node_values.get(node.key),
+                    config=node.config,
+                    meta=node.meta,
+                    user_context=context,
+                    handler=handler,
+                    user_input=input,
+                    tool_handlers=tool_handlers,
+                    variables=opts.get("variables"),
+                    graph_key=key,
+                    history=opts.get("history"),
+                )
+            ) as source:
+                async for event in source:
+                    for stable in projector.feed(event):
+                        yield {
+                            "type": "chunk",
+                            "text": stable["text"],
+                            "nodeKey": node.key,
+                        }
             if projector.done:
                 response = projector.done.get("response", "")
                 usage = projector.done.get("usage") or usage
@@ -587,6 +615,9 @@ async def _build_graph(
                     },
                     1,
                 )
+            # The handoff has its outcome. A caller that stops while node_done is being
+            # delivered does not also fail it.
+            handoff_settled = True
 
             # The node's own judges; omitted when none produced a result, as on done.
             node_done: GraphStreamEvent = {
@@ -608,8 +639,8 @@ async def _build_graph(
                         "track_data": track_data,
                     }
                 )
-        except Exception:
-            if from_node:
+        except _NODE_FAILURES:
+            if from_node and not handoff_settled:
                 get_client().track(
                     "$ld:ai:graph:handoff_failure",
                     ld_ctx,
@@ -628,7 +659,7 @@ async def _build_graph(
         opts: dict[str, Any] | None = None,
         outcome: dict[str, Any] | None = None,
     ) -> AsyncGenerator[GraphStreamEvent, None]:
-        from .tracking import execute_and_stream
+        from .tracking import _execute_and_stream
 
         opts = opts or {}
         handlers: list[ProviderHandler] = options.get("handlers") or []
@@ -642,8 +673,9 @@ async def _build_graph(
 
         if len(out_edges) <= 1:
             node_outcome: dict[str, Any] = {}
-            async for event in stream_node(node, input, opts, node_outcome):
-                yield event
+            async with aclosing(stream_node(node, input, opts, node_outcome)) as source:
+                async for event in source:
+                    yield event
             next_node = nodes.get(out_edges[0].target_key) if out_edges else None
             if outcome is not None:
                 outcome.clear()
@@ -659,6 +691,7 @@ async def _build_graph(
         chosen = routing["chosen"]
 
         yield {"type": "node_start", "nodeKey": node.key}
+        handoff_settled = False
 
         try:
             response = ""
@@ -683,25 +716,28 @@ async def _build_graph(
             merged_tool_handlers = {**(tool_handlers or {}), **handoff_handlers}
 
             projector = StableProjector()
-            async for event in execute_and_stream(
-                config_key=node.key,
-                evaluated_value=node_values.get(node.key),
-                config=routed_config,
-                meta=node.meta,
-                user_context=context,
-                handler=handler,
-                user_input=input,
-                tool_handlers=merged_tool_handlers,
-                variables=opts.get("variables"),
-                graph_key=key,
-                history=opts.get("history"),
-            ):
-                for stable in projector.feed(event):
-                    yield {
-                        "type": "chunk",
-                        "text": stable["text"],
-                        "nodeKey": node.key,
-                    }
+            async with aclosing(
+                _execute_and_stream(
+                    config_key=node.key,
+                    evaluated_value=node_values.get(node.key),
+                    config=routed_config,
+                    meta=node.meta,
+                    user_context=context,
+                    handler=handler,
+                    user_input=input,
+                    tool_handlers=merged_tool_handlers,
+                    variables=opts.get("variables"),
+                    graph_key=key,
+                    history=opts.get("history"),
+                )
+            ) as source:
+                async for event in source:
+                    for stable in projector.feed(event):
+                        yield {
+                            "type": "chunk",
+                            "text": stable["text"],
+                            "nodeKey": node.key,
+                        }
             if projector.done:
                 response = projector.done.get("response", "")
                 usage = projector.done.get("usage") or usage
@@ -736,6 +772,9 @@ async def _build_graph(
                     },
                     1,
                 )
+            # The handoff has its outcome. A caller that stops while node_done is being
+            # delivered does not also fail it.
+            handoff_settled = True
 
             # The node's own judges; omitted when none produced a result, as on done.
             node_done: GraphStreamEvent = {
@@ -758,9 +797,9 @@ async def _build_graph(
                         "next": next_node,
                     }
                 )
-        except Exception:
+        except _NODE_FAILURES:
             chosen_key = chosen()
-            if chosen_key:
+            if chosen_key and not handoff_settled:
                 get_client().track(
                     "$ld:ai:graph:handoff_failure",
                     ld_ctx,
@@ -960,6 +999,7 @@ class GraphInstance:
             start_time = time.monotonic()
             total_usage = {"input": 0, "output": 0, "total": 0}
             resolved_input = user_input or ""
+            succeeded = False
 
             try:
                 current: GraphNode | None = graph_def.root
@@ -1045,6 +1085,7 @@ class GraphInstance:
                 client.track(
                     "$ld:ai:graph:invocation_success", ld_ctx, graph_track_data, 1
                 )
+                succeeded = True
 
                 # Optional graph-level judge run against the final response.
                 judge_results: dict[str, JudgeResult] | None = None
@@ -1087,15 +1128,22 @@ class GraphInstance:
                     judge_results=judge_results,
                 )
 
-            except Exception:
-                elapsed_ms = int((time.monotonic() - start_time) * 1000)
-                client = get_client()
-                client.track(
-                    "$ld:ai:graph:duration:total", ld_ctx, graph_track_data, elapsed_ms
-                )
-                client.track(
-                    "$ld:ai:graph:invocation_failure", ld_ctx, graph_track_data, 1
-                )
+            except _NODE_FAILURES as err:
+                # A cancellation after the graph already reported success (during the
+                # graph judge) is not a second outcome.
+                if isinstance(err, Exception) or not succeeded:
+                    elapsed_ms = int((time.monotonic() - start_time) * 1000)
+                    client = get_client()
+                    client.track(
+                        "$ld:ai:graph:duration:total",
+                        ld_ctx,
+                        graph_track_data,
+                        elapsed_ms,
+                    )
+                    client.track(
+                        "$ld:ai:graph:invocation_failure", ld_ctx, graph_track_data, 1
+                    )
+                    _fail_graph_span(span, err, record=False)
                 raise
 
     def stream(
@@ -1196,6 +1244,7 @@ class GraphInstance:
         # launchdarkly.stream.abandoned on a run whose handler spans say
         # launchdarkly.run.cancelled. cancelled wins inside end_span_once.
         cancelled = False
+        succeeded = False
         try:
             current: GraphNode | None = graph_def.root
             previous_node: GraphNode | None = None
@@ -1227,11 +1276,14 @@ class GraphInstance:
                     route_opts["history"] = history
 
                 outcome: dict[str, Any] = {}
-                async for event in bind_span_context(
-                    stream_route(current, current_input, route_opts, outcome),
-                    span_context,
-                ):
-                    yield event
+                async with aclosing(
+                    bind_span_context(
+                        stream_route(current, current_input, route_opts, outcome),
+                        span_context,
+                    )
+                ) as source:
+                    async for event in source:
+                        yield event
 
                 usage = outcome.get("usage") or {}
                 total_usage["input"] += (
@@ -1280,6 +1332,7 @@ class GraphInstance:
                     total_usage["total"],
                 )
             client.track("$ld:ai:graph:invocation_success", ld_ctx, graph_track_data, 1)
+            succeeded = True
 
             judge_results: dict[str, JudgeResult] | None = None
             graph_judge: str | None = resolved_options.get("graph_judge")
@@ -1327,22 +1380,35 @@ class GraphInstance:
                 done_event["judgeResults"] = judge_results
             yield done_event
 
-        except asyncio.CancelledError:
-            cancelled = True
-            raise
-        except Exception as err:
-            elapsed_ms = int((time.monotonic() - start_time) * 1000)
-            client = get_client()
-            client.track(
-                "$ld:ai:graph:duration:total", ld_ctx, graph_track_data, elapsed_ms
-            )
-            client.track("$ld:ai:graph:invocation_failure", ld_ctx, graph_track_data, 1)
-            span.record_exception(err)
-            span.set_status(Status(StatusCode.ERROR, str(err)))
-            end_span_once(span, ended)
+        except _NODE_FAILURES as err:
+            cancelled = isinstance(err, asyncio.CancelledError)
+            # A stream closed after the graph already reported success (during the graph
+            # judge, or after `done`) is not a second outcome.
+            if isinstance(err, Exception) or not succeeded:
+                elapsed_ms = int((time.monotonic() - start_time) * 1000)
+                client = get_client()
+                client.track(
+                    "$ld:ai:graph:duration:total", ld_ctx, graph_track_data, elapsed_ms
+                )
+                client.track(
+                    "$ld:ai:graph:invocation_failure", ld_ctx, graph_track_data, 1
+                )
+                if isinstance(err, Exception):
+                    _fail_graph_span(span, err)
+                    end_span_once(span, ended)
             raise
         finally:
-            end_span_once(span, ended, abandoned=True, cancelled=cancelled)
+            # A run that already reported success (a cancel during the graph judge) ends OK.
+            if succeeded and span is not None and id(span) not in ended:
+                span.set_status(Status(StatusCode.OK))
+            # A no-op after success or an Exception. Otherwise the stream was cancelled
+            # or abandoned, and the graph span fails as cancelled, as config()'s do.
+            end_span_once(
+                span,
+                ended,
+                abandoned=not succeeded,
+                cancelled=cancelled and not succeeded,
+            )
 
 
 class _InternalGraphInstance(GraphInstance):

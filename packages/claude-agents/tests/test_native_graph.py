@@ -5,8 +5,9 @@ Tests for the native graph adapter (to_claude_agents) plus Anthropic-specific sp
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -214,6 +215,54 @@ def _assert_two_runs_two_run_ids(
         for data in graph_events:
             assert data["runId"] == span_run_id
     assert span_run_ids[0] != span_run_ids[1]
+
+
+def _assert_each_node_has_its_own_run_id(
+    track_calls: list[tuple[str, Any]],
+    graph_run_id: Any,
+    graph_key: str,
+    node_keys: set[str],
+) -> set[str]:
+    """Each node's events carry that node's own ``runId`` and the graph key, and every
+    graph-level event carries the graph's ``runId``. Returns the node run ids."""
+    assert graph_run_id
+    graph_events = [d for e, d in track_calls if e.startswith("$ld:ai:graph:")]
+    assert graph_events
+    assert {d["runId"] for d in graph_events} == {graph_run_id}
+
+    run_ids_by_node: dict[str, set[str]] = {}
+    for event, data in track_calls:
+        if event.startswith("$ld:ai:graph:"):
+            continue
+        assert data["graphKey"] == graph_key
+        run_ids_by_node.setdefault(data["configKey"], set()).add(data["runId"])
+    assert set(run_ids_by_node) == node_keys
+    for run_ids in run_ids_by_node.values():
+        assert len(run_ids) == 1
+    node_run_ids = set().union(*run_ids_by_node.values())
+    assert len(node_run_ids) == len(node_keys)
+    assert graph_run_id not in node_run_ids
+    return node_run_ids
+
+
+def _assert_two_runs_use_their_own_run_ids(
+    runs: list[tuple[list[tuple[str, Any]], Any]],
+    graph_key: str,
+    node_keys: set[str],
+) -> None:
+    """Two invocations of the same runner: each run tracks every node under its own
+    ``runId``, and across both runs the node and graph run ids are all distinct."""
+    assert len(runs) == 2
+    node_run_ids: set[str] = set()
+    graph_run_ids: set[str] = set()
+    for track_calls, graph_run_id in runs:
+        node_run_ids |= _assert_each_node_has_its_own_run_id(
+            track_calls, graph_run_id, graph_key, node_keys
+        )
+        graph_run_ids.add(graph_run_id)
+    assert len(node_run_ids) == 2 * len(node_keys)
+    assert len(graph_run_ids) == 2
+    assert not node_run_ids & graph_run_ids
 
 
 class TestToClaudeAgentsTopology:
@@ -1075,6 +1124,150 @@ class TestToClaudeAgentsAnthropicSpecific:
             [track_calls[:first_run_calls], track_calls[first_run_calls:]],
         )
 
+    @staticmethod
+    async def _run_root_and_leaf(
+        invocations: int, leaf_calls: int = 1
+    ) -> tuple[list[list[tuple[str, Any]]], list[Any]]:
+        """Invokes one root -> leaf runner ``invocations`` times. The root calls the
+        leaf sub-agent ``leaf_calls`` times, and the leaf calls its native
+        ``run-bash`` tool (``Bash``).
+        Returns each invocation's tracked events and graph span run id."""
+        fake_trace, exporter, _ = _recording_trace()
+        track_calls: list[tuple[str, Any]] = []
+        mock_ld_client = MagicMock()
+        mock_ld_client.track = MagicMock(
+            side_effect=lambda evt, ctx, data, val: track_calls.append((evt, data))
+        )
+        graph_def = _make_graph_def(
+            nodes={
+                "root": {
+                    "key": "root",
+                    "config": {"model": {"name": "claude-3"}, "instructions": "root"},
+                    "meta": {"variationKey": "v1", "version": 1},
+                    "edges": [{"source_key": "root", "target_key": "leaf"}],
+                    "is_terminal": False,
+                },
+                "leaf": {
+                    "key": "leaf",
+                    "config": {
+                        "model": {"name": "claude-3"},
+                        "instructions": "leaf",
+                        "tools": {"run-bash": {"name": "run-bash", "type": "function"}},
+                    },
+                    "meta": {"variationKey": "v1", "version": 1},
+                    "edges": [],
+                    "is_terminal": True,
+                },
+            },
+            edges=[{"source_key": "root", "target_key": "leaf"}],
+        )
+
+        leaf_tool: list[Any] = []
+
+        def _tool_factory(name: str, desc: str, schema: Any) -> Any:
+            def _dec(fn: Any) -> Any:
+                if "leaf" in name:
+                    leaf_tool.append(fn)
+                return fn
+
+            return _dec
+
+        result_msg = _make_result_msg("done")
+
+        async def _query(**kwargs: Any) -> AsyncIterator[Any]:
+            options = kwargs["options"]
+            if options.get("system_prompt") == "root":
+                for _ in range(leaf_calls):
+                    await leaf_tool[-1]({"input": "sub-query"})
+            else:
+                # The SDK runs the native tool and fires its PreToolUse hook.
+                await options["hooks"]["PreToolUse"][0].hooks[0](
+                    {"tool_name": "Bash", "tool_input": {}}, "tu-1", None
+                )
+            yield result_msg
+
+        mock_sdk = _make_sdk_mock()
+        mock_sdk.tool = MagicMock(side_effect=_tool_factory)
+        mock_sdk.ClaudeAgentOptions = MagicMock(side_effect=lambda **kw: kw)
+        mock_sdk.query = _query
+        mock_sdk.ResultMessage = type(result_msg)
+
+        calls_per_run: list[int] = []
+        with patch(
+            "importlib.import_module",
+            side_effect=lambda n: (
+                mock_sdk if n == "claude_agent_sdk" else __import__(n)
+            ),
+        ):
+            with patch.object(_claude_ng, "trace", fake_trace):
+                with patch.object(_claude_ng, "_HAS_OTEL", True):
+                    with patch.object(
+                        _claude_ng, "get_client", return_value=mock_ld_client
+                    ):
+                        # A task, unlike a bare coroutine, can be awaited on each call.
+                        runner = to_claude_agents(
+                            asyncio.ensure_future(_make_def_promise(graph_def)),
+                            opts={
+                                "context": {"kind": "user", "key": "u1"},
+                                "tool_handlers": {"run-bash": NativeTool("Bash")},
+                            },
+                        )
+                        for _ in range(invocations):
+                            await runner.invoke("hi")
+                            calls_per_run.append(len(track_calls))
+
+        spans = [
+            s for s in exporter.get_finished_spans() if s.name == "launchdarkly.graph"
+        ]
+        bounds = [0, *calls_per_run]
+        return [track_calls[a:b] for a, b in itertools.pairwise(bounds)], [
+            (s.attributes or {}).get("launchdarkly.run.id") for s in spans
+        ]
+
+    @pytest.mark.asyncio
+    async def test_each_node_is_tracked_under_its_own_run_id(self) -> None:
+        """Root and sub-agent each get their own run id; graph events keep the graph's.
+        Invoking the same runner twice uses four node run ids and two graph run ids."""
+        runs, graph_run_ids = await self._run_root_and_leaf(invocations=2)
+
+        assert "$ld:ai:graph:handoff_success" in [e for e, _ in runs[0]]
+        _assert_two_runs_use_their_own_run_ids(
+            list(zip(runs, graph_run_ids, strict=True)),
+            "test-graph",
+            {"root", "leaf"},
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_sub_agent_called_twice_gets_a_run_id_per_call(self) -> None:
+        """Each call of a sub-agent is its own entry, so the root and the leaf's two
+        calls carry three run ids."""
+        (track_calls,), (graph_run_id,) = await self._run_root_and_leaf(
+            invocations=1, leaf_calls=2
+        )
+
+        generations = [d for e, d in track_calls if e == "$ld:ai:generation:success"]
+        assert sorted(d["configKey"] for d in generations) == ["leaf", "leaf", "root"]
+        run_ids = {d["runId"] for d in generations}
+        assert len(run_ids) == 3
+        assert graph_run_id not in run_ids
+
+    @pytest.mark.asyncio
+    async def test_a_native_tool_call_is_tracked_under_the_node_run_id(self) -> None:
+        """The NativeTool stub's ``$ld:ai:tool_call`` carries the run id of the node
+        entry that called the tool, not the graph's."""
+        (track_calls,), (graph_run_id,) = await self._run_root_and_leaf(invocations=1)
+
+        (tool_call,) = [d for e, d in track_calls if e == "$ld:ai:tool_call"]
+        assert tool_call["toolKey"] == "run-bash"
+        assert tool_call["configKey"] == "leaf"
+        (leaf_generation,) = [
+            d
+            for e, d in track_calls
+            if e == "$ld:ai:generation:success" and d["configKey"] == "leaf"
+        ]
+        assert tool_call["runId"] == leaf_generation["runId"]
+        assert tool_call["runId"] != graph_run_id
+
     @pytest.mark.asyncio
     async def test_emits_invocation_failure_on_error(self) -> None:
         track_calls: list[str] = []
@@ -1605,3 +1798,247 @@ class TestNativeGraphForwardsExactlyTheCrossSdkList:
             (f.name for f in dataclasses.fields(ClaudeAgentOptions)), CLAUDE_AGENTS
         )
         assert await probe_forwarded_keys(candidates, call) == CLAUDE_AGENTS
+
+
+# ---------------------------------------------------------------------------
+# Failed and cancelled nodes
+# ---------------------------------------------------------------------------
+
+
+class TestNativeGraphFailureTracking:
+    """A node entry that ends by an exception or a cancellation tracks its duration and
+    ``$ld:ai:generation:error`` under its own run id, then the tokens it had spent. The
+    graph tracks ``invocation_failure`` once, and its span ends ERROR with ``error.type``."""
+
+    CTX: ClassVar[dict[str, str]] = {"kind": "user", "key": "test"}
+    TOKENS = ("$ld:ai:tokens:total", "$ld:ai:tokens:input", "$ld:ai:tokens:output")
+
+    @staticmethod
+    def _client() -> tuple[Any, list[tuple[str, Any, Any]]]:
+        calls: list[tuple[str, Any, Any]] = []
+        client = MagicMock()
+        client.track = MagicMock(
+            side_effect=lambda evt, ctx, data, val: calls.append((evt, data, val))
+        )
+        return client, calls
+
+    @staticmethod
+    def _two_nodes() -> GraphDefinition:
+        return _make_graph_def(
+            nodes={
+                "root": {
+                    "key": "root",
+                    "config": {"model": {"name": "claude-3"}, "instructions": "root"},
+                    "meta": {"variationKey": "v1", "version": 1},
+                    "edges": [{"source_key": "root", "target_key": "child"}],
+                    "is_terminal": False,
+                },
+                "child": {
+                    "key": "child",
+                    "config": {"model": {"name": "claude-3"}, "instructions": "child"},
+                    "meta": {"variationKey": "v1", "version": 1},
+                    "edges": [],
+                    "is_terminal": True,
+                },
+            },
+            edges=[{"source_key": "root", "target_key": "child"}],
+        )
+
+    async def _run(self, mock_sdk: Any, graph_def: GraphDefinition, client: Any) -> Any:
+        fake_trace, exporter, _ = _recording_trace()
+        with (
+            patch(
+                "importlib.import_module",
+                side_effect=lambda n: (
+                    mock_sdk if n == "claude_agent_sdk" else __import__(n)
+                ),
+            ),
+            patch.object(_claude_ng, "get_client", return_value=client),
+            patch.object(_claude_ng, "trace", fake_trace),
+        ):
+            try:
+                await to_claude_agents(
+                    _make_def_promise(graph_def), opts={"context": self.CTX}
+                ).invoke("hi")
+            finally:
+                self.exporter = exporter
+
+    def _graph_span(self) -> Any:
+        [span] = [
+            s
+            for s in self.exporter.get_finished_spans()
+            if s.name == "launchdarkly.graph"
+        ]
+        return span
+
+    @staticmethod
+    def _node(calls: list[tuple[str, Any, Any]], key: str) -> dict[str, Any]:
+        events: dict[str, Any] = {}
+        for evt, data, val in calls:
+            if data.get("configKey") == key and not evt.startswith("$ld:ai:graph:"):
+                assert evt not in events, f"{evt} tracked twice for {key}"
+                events[evt] = (data["runId"], val)
+        return events
+
+    async def test_a_node_that_fails_after_reporting_usage_sends_its_tokens(
+        self,
+    ) -> None:
+        from opentelemetry.trace import StatusCode
+
+        client, calls = self._client()
+        mock_sdk = _make_sdk_mock()
+        error_msg = _make_result_msg(
+            "Overloaded", 7, 3, is_error=True, api_error_status=529
+        )
+
+        async def _query(**kwargs: Any) -> AsyncIterator[Any]:
+            yield error_msg
+
+        mock_sdk.query = _query
+        mock_sdk.ResultMessage = type(error_msg)
+        with pytest.raises(RuntimeError):
+            await self._run(mock_sdk, _make_graph_def(), client)
+
+        root = self._node(calls, "root")
+        assert root["$ld:ai:generation:error"][1] == 1
+        assert "$ld:ai:duration:total" in root
+        assert "$ld:ai:generation:success" not in root
+        assert root["$ld:ai:tokens:total"][1] == 10
+        assert root["$ld:ai:tokens:input"][1] == 7
+        assert root["$ld:ai:tokens:output"][1] == 3
+        run_ids = {run_id for run_id, _ in root.values()}
+        assert len(run_ids) == 1
+        failures = [d for e, d, _ in calls if e == "$ld:ai:graph:invocation_failure"]
+        assert len(failures) == 1
+        assert failures[0]["runId"] not in run_ids
+        span = self._graph_span()
+        assert span.status.status_code is StatusCode.ERROR
+        assert span.attributes["error.type"] == "RuntimeError"
+        assert "launchdarkly.run.cancelled" not in span.attributes
+
+    async def test_a_node_that_fails_before_usage_sends_no_tokens(self) -> None:
+        client, calls = self._client()
+        mock_sdk = _make_sdk_mock()
+
+        async def _bad_query(**kwargs: Any) -> AsyncIterator[Any]:
+            raise ValueError("query failed")
+            yield  # pragma: no cover
+
+        mock_sdk.query = _bad_query
+        with pytest.raises(ValueError):
+            await self._run(mock_sdk, _make_graph_def(), client)
+
+        root = self._node(calls, "root")
+        assert "$ld:ai:generation:error" in root
+        assert not set(self.TOKENS) & set(root)
+        assert self._graph_span().attributes["error.type"] == "ValueError"
+
+    async def test_a_node_cancelled_after_a_completed_turn_sends_its_tokens(
+        self,
+    ) -> None:
+        # No ResultMessage yet: the spend comes from the completed responses, each counted
+        # once although its blocks repeat the same usage bag.
+        client, calls = self._client()
+        mock_sdk = _make_sdk_mock()
+        started = asyncio.Event()
+
+        class _Assistant:
+            def __init__(self, message_id: str, usage: dict[str, int]) -> None:
+                self.message_id = message_id
+                self.usage = usage
+                self.content: list[Any] = []
+
+        async def _query(**kwargs: Any) -> AsyncIterator[Any]:
+            yield _Assistant("msg-1", {"input_tokens": 5, "output_tokens": 2})
+            yield _Assistant("msg-1", {"input_tokens": 5, "output_tokens": 2})
+            yield _Assistant("msg-2", {"input_tokens": 1, "output_tokens": 1})
+            started.set()
+            await asyncio.Event().wait()
+
+        mock_sdk.query = _query
+        mock_sdk.AssistantMessage = _Assistant
+        task = asyncio.create_task(self._run(mock_sdk, _make_graph_def(), client))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        root = self._node(calls, "root")
+        assert root["$ld:ai:generation:error"][1] == 1
+        assert root["$ld:ai:tokens:input"][1] == 6
+        assert root["$ld:ai:tokens:output"][1] == 3
+        assert root["$ld:ai:tokens:total"][1] == 9
+
+    async def test_a_cancelled_run_is_a_failed_node_and_graph(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        client, calls = self._client()
+        mock_sdk = _make_sdk_mock()
+        started = asyncio.Event()
+
+        async def _hanging(**kwargs: Any) -> AsyncIterator[Any]:
+            started.set()
+            await asyncio.Event().wait()
+            yield  # pragma: no cover
+
+        mock_sdk.query = _hanging
+        task = asyncio.create_task(self._run(mock_sdk, _make_graph_def(), client))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        root = self._node(calls, "root")
+        assert root["$ld:ai:generation:error"][1] == 1
+        assert not set(self.TOKENS) & set(root)
+        names = [e for e, _, _ in calls]
+        assert names.count("$ld:ai:graph:invocation_failure") == 1
+        assert "$ld:ai:graph:invocation_success" not in names
+        assert names.count("$ld:ai:graph:duration:total") == 1
+        span = self._graph_span()
+        assert span.status.status_code is StatusCode.ERROR
+        assert span.attributes["error.type"] == "cancelled"
+        assert span.attributes["launchdarkly.run.cancelled"] is True
+        assert [e.name for e in span.events].count("exception") == 0
+
+    async def test_only_the_open_node_fails_when_an_earlier_one_succeeded(
+        self,
+    ) -> None:
+        client, calls = self._client()
+        child_tool_fn: list[Any] = []
+
+        def _tool_factory(name: str, desc: str, schema: Any) -> Any:
+            def _dec(fn: Any) -> Any:
+                if "child" in name:
+                    child_tool_fn.append(fn)
+                return fn
+
+            return _dec
+
+        mock_sdk = _make_sdk_mock()
+        mock_sdk.tool = MagicMock(side_effect=_tool_factory)
+        ok_msg = _make_result_msg("child-done", 4, 1)
+        query_calls = itertools.count()
+
+        async def _query(**kwargs: Any) -> AsyncIterator[Any]:
+            if next(query_calls) == 0:
+                # The root: calls its child, which succeeds, then fails itself.
+                await child_tool_fn[0]({"input": "sub"})
+                raise RuntimeError("root failed")
+            yield ok_msg
+
+        mock_sdk.query = _query
+        mock_sdk.ResultMessage = type(ok_msg)
+        with pytest.raises(RuntimeError, match="root failed"):
+            await self._run(mock_sdk, self._two_nodes(), client)
+
+        child = self._node(calls, "child")
+        assert "$ld:ai:generation:success" in child
+        assert "$ld:ai:generation:error" not in child
+        assert child["$ld:ai:tokens:total"][1] == 5
+        root = self._node(calls, "root")
+        assert "$ld:ai:generation:error" in root
+        assert "$ld:ai:generation:success" not in root
+        assert (
+            root["$ld:ai:generation:error"][0] != child["$ld:ai:generation:success"][0]
+        )

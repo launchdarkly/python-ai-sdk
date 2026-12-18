@@ -1182,7 +1182,7 @@ class TestGraphStreamOtel:
         assert node_events[0][2]["index"] == 0
         assert node_events[0][3] == 1
 
-    async def test_cancelled_stream_marks_run_cancelled_not_abandoned(
+    async def test_cancelled_stream_fails_as_cancelled_not_abandoned(
         self, mock_ld_client: MagicMock
     ) -> None:
         # A consumer that stops reading abandoned the stream. A CancelledError is not that
@@ -1229,10 +1229,12 @@ class TestGraphStreamOtel:
         attrs = graph_spans[0].attributes or {}
         assert attrs.get("launchdarkly.run.cancelled") is True
         assert "launchdarkly.stream.abandoned" not in attrs
-        assert graph_spans[0].status.status_code == StatusCode.UNSET
+        # A cancelled run is a failed run, as for config().
+        assert graph_spans[0].status.status_code == StatusCode.ERROR
+        assert attrs.get("error.type") == "cancelled"
         names = _track_names(mock_ld_client)
         assert "$ld:ai:graph:invocation_success" not in names
-        assert "$ld:ai:graph:invocation_failure" not in names
+        assert names.count("$ld:ai:graph:invocation_failure") == 1
 
     async def test_graph_judge_spans_nest_under_graph(
         self, mock_ld_client: MagicMock
