@@ -852,6 +852,55 @@ async def test_an_edited_resolved_node_runs_with_its_edit_and_its_skill_tools(
         assert "t" in cfg["tools"]
 
 
+async def test_a_node_resolved_before_the_store_initializes_runs_with_its_skill_tools_after(
+    mock_ld_client: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """§3.21a merged-once: a merge made while the store was missing or not yet
+    initialized saw no skill tools and is not reused once the store is ready.
+    The unchanged node then runs with its skill's tools, and that refreshed
+    merge is the one reused afterwards."""
+    store = _store(_envelope("s", tools=[_tool("t")]))
+    reads: list[str] = []
+    real_get = store.get_object
+    ready = False
+
+    def gated_get(kind: str, key: str, version: int | None = None) -> Any:
+        # Before its initial data arrives the store answers nothing.
+        reads.append(key)
+        if not ready:
+            return None
+        return real_get(kind, key, version)
+
+    store.get_object = gated_get  # type: ignore[method-assign]
+    store.is_initialized = lambda: ready  # type: ignore[attr-defined]
+    set_skill_store(store)
+
+    async def variation(key: str, ctx: Any, default: Any) -> Any:
+        if key == "graph-key":
+            return {"root": "root", "edges": {"root": []}}
+        return _variation(skills=[_ref("s")])
+
+    mock_ld_client.variation = AsyncMock(side_effect=variation)
+    seen: list[tuple[Any, dict[str, Any]]] = []
+    definition = await resolve_graph(
+        "graph-key", context=CONTEXT, handlers=[_capturing_handler(seen)]
+    )
+    assert definition.root is not None
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        await definition.run_node(definition.root, "hi")
+        assert "tools" not in seen[0][0]
+        ready = True
+        await definition.run_node(definition.root, "hi")
+        assert "t" in seen[1][0]["tools"]
+        reads.clear()
+        await definition.run_node(definition.root, "hi")
+    assert seen[2][0]["tools"] == seen[1][0]["tools"]
+    assert reads == []
+    # Only the miss before initialization warned: the read after it succeeded.
+    assert len([w for w in _warnings(caplog) if "unavailable" in w]) == 1
+
+
 def test_an_unreadable_skill_before_the_store_initializes_still_warns_after(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

@@ -14,7 +14,7 @@ from typing import Any
 from .agui import StableProjector
 from .conversation import bind_conversation_id, bind_span_context
 from .registry import resolve_handlers, resolve_tools
-from .skills_core import _config_with_skill_tools
+from .skills_core import _config_with_skill_tools, get_store, store_is_initialized
 from .types import (
     AiConfigRep,
     GraphDefinition,
@@ -48,6 +48,15 @@ MAX_TRAVERSAL_DEPTH = 100
 # with a fresh runId through route/stream_route opts under this key, so the handoff events
 # emitted inside the build carry the run's id instead of the build's.
 _RUN_TRACK_DATA = "_run_track_data"
+
+
+def _skills_ready() -> bool:
+    """Whether the skill store is present and has its initial data.
+
+    The retry boundary for skill tools: a merge made while this is ``False``
+    saw no skill tools and is not reused once it flips to ``True``."""
+    store = get_store()
+    return store is not None and store_is_initialized(store)
 
 
 def _fail_graph_span(span: Any, error: BaseException, *, record: bool = True) -> None:
@@ -204,16 +213,19 @@ async def _build_graph(
     # Raw variations, kept off the public GraphNode.
     node_values: dict[str, Any] = {}
     # What each node runs with: its config plus its skills' tools, beside a copy of
-    # the config it was merged from. Kept off the public GraphNode, whose config is
-    # the variation's own, as native adapters expect.
-    node_run_configs: dict[str, tuple[AiConfigRep, AiConfigRep]] = {}
+    # the config it was merged from and the skill store's readiness at the merge.
+    # Kept off the public GraphNode, whose config is the variation's own, as native
+    # adapters expect.
+    node_run_configs: dict[str, tuple[AiConfigRep, AiConfigRep, bool]] = {}
     try:
         for node_key in all_keys:
             variation = await extract_variation(node_key, context)
             node_config: AiConfigRep = variation["config"]
+            merged_config = _config_with_skill_tools(node_key, node_config)
             node_run_configs[node_key] = (
                 copy.deepcopy(node_config),
-                _config_with_skill_tools(node_key, node_config),
+                merged_config,
+                _skills_ready(),
             )
             node_meta: VariationMeta = variation["meta"]
             node_values[node_key] = variation.get("value")
@@ -263,15 +275,22 @@ async def _build_graph(
 
     def run_config(node: GraphNode) -> AiConfigRep:
         # Reuse the build-time merge only while the node's config still matches
-        # what was merged: a caller may edit or replace GraphNode.config between
-        # resolve_graph and running the node, and the edit must take effect.
+        # what was merged and the skill store's readiness has not changed since:
+        # a caller may edit or replace GraphNode.config between resolve_graph
+        # and running the node, and the edit must take effect; and a merge made
+        # while the store was missing or not yet initialized saw no skill tools
+        # and must not shadow the tools a later run can read.
         cached = node_run_configs.get(node.key)
         if (
             cached is not None
             and nodes.get(node.key) is node
             and node.config == cached[0]
         ):
-            return cached[1]
+            if cached[2] == _skills_ready():
+                return cached[1]
+            merged = _config_with_skill_tools(node.key, node.config)
+            node_run_configs[node.key] = (cached[0], merged, _skills_ready())
+            return merged
         return _config_with_skill_tools(node.key, node.config)
 
     async def run_node(
