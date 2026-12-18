@@ -184,12 +184,29 @@ def _code_node_agent(
     served = str((node.meta or {}).get("variationKey") or "")
     changes: dict[str, Any] = {}
     if served != linked_variation or not _is_code_owned(node.meta):
+        serving = _config_with_skill_tools(node.key, node.config)
+        if "tools" not in node.config:
+            # The variation itself selects no tools, so the code's function tools
+            # stay beside whatever its skills pin: name them in the selection the
+            # mapper applies, with no definition of their own — the code's schema,
+            # function and description are kept as they are.
+            import importlib
+
+            function_tool_cls = importlib.import_module("agents").FunctionTool
+            code_named: dict[str, dict[str, Any]] = {
+                tool.name: {}
+                for tool in code_agent.tools or []
+                if isinstance(tool, function_tool_cls)
+            }
+            merged_tools = serving.get("tools")
+            if code_named and isinstance(merged_tools, dict):
+                serving = {**serving, "tools": {**code_named, **merged_tools}}
         try:
             changes = _variation_changes(
                 code_agent,
                 # The skill-merged config, so a tool only an attached skill pins
                 # is selected like a variation tool and built from its handler.
-                _config_with_skill_tools(node.key, node.config),
+                serving,
                 variables,
                 tool_handlers,
                 config_key=node.key,
