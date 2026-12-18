@@ -694,23 +694,42 @@ class TestOfferingSkillTools:
         assert _config_with_skill_tools("k", cfg) == cfg
 
     @pytest.mark.parametrize(
-        "skills", ["a", [{"key": "a"}]], ids=["string", "no-version"]
+        "skills", [None, "a", [{"key": "a"}]], ids=["null", "string", "no-version"]
     )
     def test_a_malformed_skills_field_warns_once_per_process(
         self, skills: Any, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Like the drop, conflict and unavailable warnings: the first run of an
-        AI Config warns, and later runs of the same key stay quiet. Each call
-        gets a fresh unmerged config, so only the identity key can dedupe it.
-        (A null ``skills`` never warns: it is falsy, so it is treated as no
-        skills at all.)"""
+        """A present but unreadable ``skills`` — ``null`` included, as §3.21a
+        says — offers no skill tools and warns once per process, like the drop,
+        conflict and unavailable warnings. Each call gets a fresh unmerged
+        config, so only the identity key can dedupe it."""
         set_skill_store(_store(_envelope("a", tools=[_tool("a1")])))
         with caplog.at_level(logging.WARNING, logger=LOGGER):
             for _ in range(2):
-                cfg = _cfg()
+                cfg = _cfg(tools={"own": _tool("own")})
                 cfg["skills"] = skills
-                _config_with_skill_tools("k", cfg)
+                merged = _config_with_skill_tools("k", cfg)
         assert len(_warnings(caplog)) == 1
+        # The variation's own tools survive, and the config is marked merged all
+        # the same — no store can ever answer a field that failed to decode.
+        assert merged["tools"] == {"own": _tool("own")}
+        assert _config_with_skill_tools("k", merged) is merged
+
+    def test_an_absent_skills_field_never_warns(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Absent is not malformed: no warning, the config is marked merged, and
+        the store is never read."""
+        store = _store(_envelope("a", tools=[_tool("a1")]))
+        store.get_object = MagicMock(wraps=store.get_object)  # type: ignore[method-assign]
+        set_skill_store(store)
+        cfg = _cfg(tools={"own": _tool("own")})
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            merged = _config_with_skill_tools("k", cfg)
+        assert _warnings(caplog) == []
+        assert merged["tools"] == {"own": _tool("own")}
+        assert _config_with_skill_tools("k", merged) is merged
+        store.get_object.assert_not_called()
 
     async def test_inspect_config_returns_only_the_variations_own_tools(
         self, mock_ld_client: Any
@@ -899,6 +918,56 @@ async def test_a_node_resolved_before_the_store_initializes_runs_with_its_skill_
     assert reads == []
     # Only the miss before initialization warned: the read after it succeeded.
     assert len([w for w in _warnings(caplog) if "unavailable" in w]) == 1
+
+
+async def test_a_malformed_skills_field_on_config_and_a_graph_node(
+    mock_ld_client: Any,
+    caplog: pytest.LogCaptureFixture,
+    recording_emitter: Any,
+) -> None:
+    """§3.21a: a malformed ``skills`` — ``null`` included — on ``config()`` and
+    on a ``graph()`` node, with a store configured, offers the variation's own
+    tools, logs one warning per config key across two runs, and records no
+    integrity signal."""
+    skills_module._set_emitter_for_testing(recording_emitter)
+    set_skill_store(_store(_envelope("a", tools=[_tool("a1")])))
+    variation = _variation(tools={"own": _tool("own")})
+    variation["skills"] = None
+
+    async def side_effect(key: str, ctx: Any, default: Any) -> Any:
+        if key == "graph-key":
+            return {"root": "root", "edges": {"root": []}}
+        return variation
+
+    mock_ld_client.variation = AsyncMock(side_effect=side_effect)
+    seen: list[tuple[Any, dict[str, Any]]] = []
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        for _ in range(2):
+            await config(
+                key="doc-agent",
+                handler=_capturing_handler(seen),
+                tool_handlers={"own": MagicMock()},
+            ).invoke("q", CONTEXT)
+        definition = await resolve_graph(
+            "graph-key",
+            context=CONTEXT,
+            handlers=[_capturing_handler(seen)],
+            tool_handlers={"own": MagicMock()},
+        )
+        assert definition.root is not None
+        await definition.run_node(definition.root, "hi")
+        await definition.run_node(definition.root, "hi")
+    assert len(seen) == 4
+    for cfg, handlers in seen:
+        assert cfg["tools"] == {"own": _tool("own")}
+        assert set(handlers) == {"own"}
+    # One warning per config key, however many runs each side.
+    warnings = _warnings(caplog)
+    assert len(warnings) == 2
+    assert any("'doc-agent'" in w for w in warnings)
+    assert any("'root'" in w for w in warnings)
+    assert recording_emitter.records == []
+    assert INTEGRITY_FAILURE_EVENT not in caplog.text
 
 
 def test_an_unreadable_skill_before_the_store_initializes_still_warns_after(

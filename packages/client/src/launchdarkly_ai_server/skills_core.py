@@ -851,7 +851,9 @@ def _config_with_skill_tools(config_key: str, config: AiConfigRep) -> AiConfigRe
     """
     if isinstance(config, _SkillToolsMerged) or not isinstance(config, dict):
         return config
-    if not config.get("skills"):
+    # An absent field is no skills at all; a present but unreadable one — ``null``
+    # included, as §3.21a says — is malformed and takes the rejection path below.
+    if "skills" not in config:
         return _merged(config)
     refs = config["skills"]
     rejection = skills_field_rejection_reason(refs)
