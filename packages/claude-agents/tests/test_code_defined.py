@@ -1238,6 +1238,32 @@ class TestJudgesAndShadows:
         assert calls == ["what is 2+3?"]
         assert "$ld:ai-shadow:generation:success" in _names(client)
 
+    async def test_skip_shadows_needs_no_handlers_beside_the_packages_own(
+        self, tmp_path: Path
+    ) -> None:
+        value = _variation()
+        value["shadowConfiguration"] = {
+            "shadows": {
+                "fallthrough": [
+                    {
+                        "id": "s",
+                        "variationKey": "b",
+                        "samplingRate": 1,
+                        "endsAt": int(time.time() * 1000) + 60_000,
+                    }
+                ]
+            },
+            "variations": {"b": _variation("b", provider="ShadowProvider")},
+        }
+        _client(value)
+        tasks: list[Any] = []
+        session = Session(
+            await _resolve(skip_shadows=True, on_shadow_task=tasks.append), tmp_path
+        )
+        await _one_tool_run(session)
+        await _settle()
+        assert len(tasks) == 1
+
     async def test_no_shadow_or_judge_for_an_unfinished_run(
         self, tmp_path: Path
     ) -> None:

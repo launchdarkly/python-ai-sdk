@@ -509,6 +509,34 @@ class TestJudgesAndShadows:
         await _settle()
         assert len(tasks) == 1 and calls == ["the question"]
 
+    async def test_skip_shadows_needs_no_handlers_beside_the_packages_own(
+        self,
+    ) -> None:
+        value = _variation()
+        value["shadowConfiguration"] = {
+            "shadows": {
+                "fallthrough": [
+                    {
+                        "id": "s",
+                        "variationKey": "b",
+                        "samplingRate": 1,
+                        "endsAt": int(time.time() * 1000) + 60_000,
+                    }
+                ]
+            },
+            "variations": {"b": _variation("b", provider="ShadowProvider")},
+        }
+        _client(value)
+        tasks: list[Any] = []
+        await _run(
+            await _resolve(
+                model=FakeModel(), skip_shadows=True, on_shadow_task=tasks.append
+            ),
+            "q",
+        )
+        await _settle()
+        assert len(tasks) == 1
+
     async def test_a_failed_run_runs_no_judge_or_shadow(self) -> None:
         _client(
             _variation(

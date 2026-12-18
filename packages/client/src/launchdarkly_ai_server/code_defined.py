@@ -1398,6 +1398,16 @@ class _Run:
         except Exception:
             logger.warning("Could not end a code-defined run", exc_info=True)
 
+    def discard(self) -> None:
+        """Ends the run without reporting it: no events, and its spans are never
+        exported. For a ``KeyboardInterrupt`` or ``SystemExit``, the process going
+        away, which ``config()`` does not report either."""
+        try:
+            if self._finish():
+                self._children.clear()
+        except Exception:
+            logger.warning("Could not end a code-defined run", exc_info=True)
+
     def unfinished(self, *, wait_ending: bool = False) -> None:
         """The end-of-run fallback: a run that started and never reported
         success did not succeed. First runs :attr:`before_end`, through which a
@@ -1767,8 +1777,9 @@ class ResolvedPrompt:
         *call* takes no arguments and returns the provider's response, or an awaitable
         of it. The response is returned unchanged, and an error *call* raises is raised
         unchanged, after the run is tracked as ``$ld:ai:generation:error`` with
-        ``error.type`` set to the error's class (``cancelled`` for a cancellation,
-        a ``KeyboardInterrupt`` or a ``SystemExit``).
+        ``error.type`` set to the error's class (``cancelled`` for a cancellation).
+        A ``KeyboardInterrupt`` or ``SystemExit`` is raised and sends nothing, as
+        with ``config()``.
         Usage and output text are read from the OpenAI Chat Completions and
         Responses, Anthropic Messages, Bedrock Converse and LangChain ``AIMessage``
         shapes.
@@ -1793,10 +1804,16 @@ class ResolvedPrompt:
             response = call()
             if inspect.isawaitable(response):
                 response = await response
+        except (KeyboardInterrupt, SystemExit):
+            # The process going away: as with ``config()``, nothing is sent, and the
+            # run is dropped so the end-of-run fallback does not report it either.
+            if run is not None:
+                run.discard()
+            raise
         except BaseException as err:
-            # BaseException, so a cancelled or interrupted call (``CancelledError``,
-            # ``KeyboardInterrupt``, ``SystemExit``) is reported as ``cancelled`` at
-            # once, with what it spent, rather than left for the end-of-run fallback.
+            # BaseException, so a cancelled call (``CancelledError``) is reported as
+            # ``cancelled`` at once, with what it spent, rather than left for the
+            # end-of-run fallback.
             if run is not None:
                 if chat is not None:
                     run.close_child("chat")

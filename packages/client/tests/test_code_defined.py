@@ -979,11 +979,13 @@ class TestServedParametersAreModelSettingsOnly:
         }
 
 
-class TestInterruptsAreCancellations:
+class TestInterruptsSendNothing:
     @pytest.mark.parametrize("error", [KeyboardInterrupt(), SystemExit(1)])
-    async def test_an_interrupted_call_is_tracked_as_cancelled_and_raised(
+    async def test_an_interrupted_call_is_raised_and_sends_nothing(
         self, error: BaseException, exporter: InMemorySpanExporter
     ) -> None:
+        """As with ``config()``: the process going away is not a tracked failure,
+        and the end-of-run fallback does not report the run later either."""
         client = _client(_variation())
         resolved = await _resolve()
 
@@ -992,14 +994,29 @@ class TestInterruptsAreCancellations:
 
         with pytest.raises(type(error)):
             await resolved.track(call)
+        await shutdown()
+        core._at_exit()
         names = _names(client)
-        assert names.count("$ld:ai:generation:error") == 1
-        assert "$ld:ai:generation:success" not in names
+        assert not [n for n in names if n.startswith("$ld:ai:generation:")]
+        assert "$ld:ai:duration:total" not in names
+        assert exporter.get_finished_spans() == ()
+
+    async def test_a_cancelled_call_is_still_tracked_as_cancelled(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        resolved = await _resolve()
+
+        def call() -> Any:
+            raise asyncio.CancelledError()
+
+        with pytest.raises(asyncio.CancelledError):
+            await resolved.track(call)
+        assert _names(client).count("$ld:ai:generation:error") == 1
         spans = exporter.get_finished_spans()
         for name in ("invoke_agent", "chat"):
             (span,) = _by_name(spans, name)
             assert span.attributes["error.type"] == "cancelled"
-            assert span.attributes["launchdarkly.run.cancelled"] is True
 
 
 class TestCancelledToolSpans:
