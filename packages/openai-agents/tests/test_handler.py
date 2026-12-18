@@ -45,6 +45,7 @@ class FakeFunctionTool:
         self.description = kw.get("description")
         self.params_json_schema = kw.get("params_json_schema")
         self.on_invoke_tool = kw.get("on_invoke_tool")
+        self.strict_json_schema = kw.get("strict_json_schema", True)
 
 
 class FakeAgent:
@@ -542,6 +543,25 @@ class TestToolConversion:
         assert len(tools) == 1
         assert tools[0].name == "my-tool"
         assert tools[0].description == "does stuff"
+
+    def test_tool_schema_with_additional_properties_is_accepted(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {"order_id": {"type": "string"}},
+            "additionalProperties": True,
+        }
+        tools = _build_agent_tools(
+            {
+                "lookup_order": {
+                    "description": "Look up an order",
+                    "parameters": schema,
+                }
+            },
+            {"lookup_order": AsyncMock()},
+        )
+        assert len(tools) == 1
+        assert tools[0].strict_json_schema is False
+        assert tools[0].params_json_schema == schema
 
     def test_multiple_tools_all_included(self) -> None:
         tools = _build_agent_tools(
