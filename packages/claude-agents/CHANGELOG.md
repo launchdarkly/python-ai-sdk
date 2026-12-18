@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-claude-agents-1.1.0...launchdarkly-ai-claude-agents-1.2.0) (2026-12-18)
+
+
+### Features
+
+* **code-defined:** resolve code-defined prompts and agents against AI Configs ([#348](https://github.com/launchdarkly/python-ai-sdk/issues/348)) ([7fe9545](https://github.com/launchdarkly/python-ai-sdk/commit/7fe9545cb4c7a94749d509e1f29f6a646c8160f9))
+
 ## [1.1.0](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-claude-agents-1.0.1...launchdarkly-ai-claude-agents-1.1.0) (2026-12-17)
 
 
