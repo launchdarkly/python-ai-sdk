@@ -991,7 +991,15 @@ class EvaluationsRunner:
                 await on_generated(payload)
             return payload
 
-        return list(await asyncio.gather(*(invoke_and_continue(row) for row in rows)))
+        outcomes = await asyncio.gather(
+            *(invoke_and_continue(row) for row in rows), return_exceptions=True
+        )
+        results: list[dict[str, Any]] = []
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
+            results.append(outcome)
+        return results
 
     def _emit_generation_events(
         self,

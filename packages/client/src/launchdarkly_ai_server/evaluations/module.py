@@ -520,20 +520,27 @@ class EvaluationsModule:
             if inspect.isawaitable(flush_result):
                 await flush_result
 
+        emit_lock = asyncio.Lock()
+
         async def finish_row(generated: dict[str, Any]) -> None:
             nonlocal events_since_flush
-            self._runner._emit_generation_events(
-                client,
-                project_key=self._project_key,
-                evaluation=evaluation,
-                evaluation_run=evaluation_run,
-                dataset=dataset_ref,
-                results=[generated],
+            async with emit_lock:
+                self._runner._emit_generation_events(
+                    client,
+                    project_key=self._project_key,
+                    evaluation=evaluation,
+                    evaluation_run=evaluation_run,
+                    dataset=dataset_ref,
+                    results=[generated],
+                )
+                events_since_flush += 1
+                if events_since_flush >= _EVENT_FLUSH_BOUND:
+                    events_since_flush = 0
+                    await flush_events()
+            criterion_results = (
+                await score_row(generated) if score_row is not None else []
             )
-            events_since_flush += 1
-            if score_row is not None:
-                criterion_results = await score_row(generated)
-                events_since_flush += len(criterion_results)
+            async with emit_lock:
                 try:
                     self._runner._emit_evaluation_events(
                         client,
@@ -545,12 +552,13 @@ class EvaluationsModule:
                     )
                 except EvaluationsError as error:
                     emit_failures.append(str(error))
-            row_span = row_spans.pop(generated["row_index"], None)
-            if row_span is not None:
-                row_span.end()
-            if events_since_flush >= _EVENT_FLUSH_BOUND:
-                events_since_flush = 0
-                await flush_events()
+                events_since_flush += len(criterion_results)
+                row_span = row_spans.pop(generated["row_index"], None)
+                if row_span is not None:
+                    row_span.end()
+                if events_since_flush >= _EVENT_FLUSH_BOUND:
+                    events_since_flush = 0
+                    await flush_events()
 
         try:
             await self._runner._run_rows(

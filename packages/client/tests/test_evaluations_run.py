@@ -4858,6 +4858,75 @@ async def test_events_are_flushed_each_time_the_flush_bound_is_reached(
 
 
 @pytest.mark.asyncio
+async def test_events_queued_never_exceed_the_flush_bound_while_rows_finish_together(
+    stub_sdk_client: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "launchdarkly_ai_server.evaluations.module._EVENT_FLUSH_BOUND", 2
+    )
+    queued = 0
+    peak = 0
+
+    def count_track(*args: Any, **kwargs: Any) -> None:
+        nonlocal queued, peak
+        queued += 1
+        peak = max(peak, queued)
+
+    async def slow_flush() -> None:
+        nonlocal queued
+        await asyncio.sleep(0.01)
+        queued = 0
+
+    stub_sdk_client.track.side_effect = count_track
+    stub_sdk_client.flush = AsyncMock(side_effect=slow_flush)
+    transport = SequencedTransport(
+        [*INLINE_ENSURE, INLINE_RUN, response(200, {}), inline_summary(3)]
+    )
+    await init_evaluations(
+        project_key="proj", api_key="token", transport=transport
+    ).run(
+        key="inline-eval",
+        dataset=INLINE_ROWS,
+        handler=tagged(echo_handler),
+        generation=INLINE_GENERATION,
+        criteria=[Scorer(name="always", fn=lambda row, output: 1.0)],
+    )
+
+    assert peak <= 2
+
+
+@pytest.mark.asyncio
+async def test_a_failing_row_lets_the_other_rows_finish_before_the_run_raises(
+    stub_sdk_client: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = EvaluationsRunner._emit_generation_events
+
+    def fail_for_first_row(self: Any, client: Any, **kwargs: Any) -> None:
+        if kwargs["results"][0]["row_index"] == 0:
+            raise RuntimeError("row 0 emit failed")
+        original(self, client, **kwargs)
+
+    monkeypatch.setattr(
+        EvaluationsRunner, "_emit_generation_events", fail_for_first_row
+    )
+    transport = SequencedTransport(
+        [*INLINE_ENSURE, INLINE_RUN, response(200, {}), inline_summary(3)]
+    )
+    with pytest.raises(RuntimeError, match="row 0 emit failed"):
+        await init_evaluations(
+            project_key="proj", api_key="token", transport=transport
+        ).run(
+            key="inline-eval",
+            dataset=INLINE_ROWS,
+            handler=tagged(echo_handler),
+            generation=INLINE_GENERATION,
+            criteria=[Scorer(name="always", fn=lambda row, output: 1.0)],
+        )
+
+    assert stub_sdk_client.track.call_count == 4
+
+
+@pytest.mark.asyncio
 async def test_inline_dataset_uploads_rows_before_any_event_and_omits_dataset_id(
     stub_sdk_client: MagicMock,
 ) -> None:
