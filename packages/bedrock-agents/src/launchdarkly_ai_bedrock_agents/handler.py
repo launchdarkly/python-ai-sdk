@@ -737,6 +737,9 @@ def _create_bedrock_agents_handler(
             raise
         finally:
             if run_spans is not None:
+                if open_root is not None and run_spans.reported:
+                    # A cancellation skips the `except` above; the completed turns were billed.
+                    finish_root_span(open_root, cfg, run_spans.span_usage)
                 if run_spans.reported:
                     # config() tracks these tokens only when the run failed or was cancelled.
                     _report_spent_usage(values, run_spans.span_usage)

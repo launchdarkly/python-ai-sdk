@@ -390,6 +390,76 @@ class TestToolsAndStreaming:
         assert spans[0].attributes["launchdarkly.run.cancelled"] is True
         assert spans[2].attributes["launchdarkly.run.cancelled"] is True
 
+    async def test_cancelled_invoke_reports_usage_on_root_span(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        spans: list[_RecordingSpan] = []
+        monkeypatch.setattr(
+            handler_module,
+            "start_root_span",
+            lambda *_args, **_kwargs: _new_span(spans, "root"),
+        )
+        monkeypatch.setattr(
+            handler_module,
+            "start_model_span",
+            lambda *_args: _new_span(spans, "model"),
+        )
+        monkeypatch.setattr(
+            handler_module,
+            "start_tool_span",
+            lambda *_args: _new_span(spans, "tool"),
+        )
+        monkeypatch.setattr(handler_module, "parent_context_of", lambda _span: None)
+        entered = asyncio.Event()
+
+        async def lookup(_args: dict[str, Any]) -> None:
+            entered.set()
+            await asyncio.Event().wait()
+
+        config = {
+            **BASE_CONFIG,
+            "tools": {
+                "lookup": {"description": "lookup", "parameters": {"type": "object"}}
+            },
+        }
+        client = MagicMock()
+        client.converse = AsyncMock(
+            return_value={
+                "output": {
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "toolUse": {
+                                    "toolUseId": "tool-1",
+                                    "name": "lookup",
+                                    "input": {},
+                                }
+                            }
+                        ],
+                    }
+                },
+                "stopReason": "tool_use",
+                "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+            }
+        )
+        pending = asyncio.create_task(
+            create_bedrock_messages_handler(client=client)(
+                config, "hello", {"lookup": lookup}
+            )
+        )
+        await entered.wait()
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+
+        root = spans[0]
+        assert all(not span.is_recording() for span in spans)
+        assert root.attributes["launchdarkly.run.cancelled"] is True
+        assert root.attributes["gen_ai.usage.input_tokens"] == 10
+        assert root.attributes["gen_ai.usage.output_tokens"] == 5
+        assert root.attributes["gen_ai.usage.total_tokens"] == 15
+
 
 class TestToolAuthorization:
     """Only config-attached function tools are offered and dispatchable."""

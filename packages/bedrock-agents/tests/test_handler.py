@@ -708,6 +708,66 @@ class TestStreamingLifecycle:
             span.attributes["launchdarkly.run.cancelled"] is True for span in spans
         )
 
+    async def test_cancelled_invoke_reports_usage_on_root_span(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        spans: list[_RecordingSpan] = []
+        monkeypatch.setattr(
+            handler_module,
+            "start_root_span",
+            lambda *_args, **_kwargs: _new_span(spans, "root"),
+        )
+        monkeypatch.setattr(
+            handler_module,
+            "start_model_span",
+            lambda *_args: _new_span(spans, "model"),
+        )
+        monkeypatch.setattr(handler_module, "parent_context_of", lambda _span: None)
+        entered = asyncio.Event()
+
+        class FakeModel:
+            client = MagicMock()
+
+            async def stream(self, *_args: Any, **_kwargs: Any):
+                yield {
+                    "metadata": {
+                        "usage": {
+                            "inputTokens": 10,
+                            "outputTokens": 5,
+                            "totalTokens": 15,
+                        }
+                    }
+                }
+
+        class FakeAgent:
+            def __init__(self, **kwargs: Any) -> None:
+                self.model = kwargs["model"]
+
+            async def invoke_async(self, _prompt: Any):
+                async for _event in self.model.stream([], None, None):
+                    pass
+                entered.set()
+                await asyncio.Event().wait()
+
+        with (
+            patch("strands.models.BedrockModel", return_value=FakeModel()),
+            patch("strands.Agent", FakeAgent),
+        ):
+            pending = asyncio.create_task(
+                create_bedrock_agents_handler()(BASE_CONFIG, "hello")
+            )
+            await entered.wait()
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+
+        root = spans[0]
+        assert all(not span.is_recording() for span in spans)
+        assert root.attributes["launchdarkly.run.cancelled"] is True
+        assert root.attributes["gen_ai.usage.input_tokens"] == 10
+        assert root.attributes["gen_ai.usage.output_tokens"] == 5
+        assert root.attributes["gen_ai.usage.total_tokens"] == 15
+
 
 class TestStructuredOutput:
     async def test_uses_strands_structured_output_when_supported(self) -> None:

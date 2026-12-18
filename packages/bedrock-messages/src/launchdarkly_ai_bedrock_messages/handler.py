@@ -492,6 +492,10 @@ async def _call(
         open_root = None
         raise
     finally:
+        # A cancellation is a BaseException and skips the `except` above, so the root is still
+        # open here; the turns that completed were billed and the root is where they are queried.
+        if open_root is not None and usage.reported:
+            finish_root_span(open_root, cfg, usage.span)
         if usage.reported:
             # config() tracks these tokens only when the run failed or was cancelled.
             _report_spent_usage(variables, usage.span)

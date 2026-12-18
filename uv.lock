@@ -1436,7 +1436,7 @@ requires-dist = [
     { name = "launchdarkly-ai-server", editable = "packages/client" },
     { name = "opentelemetry-api", specifier = ">=1.25" },
     { name = "pydantic", specifier = ">=2" },
-    { name = "strands-agents", specifier = ">=1.0" },
+    { name = "strands-agents", specifier = ">=1.55" },
 ]
 
 [[package]]
