@@ -13,6 +13,7 @@ from typing import Any
 from launchdarkly_ai_server import (
     AiConfigRep,
     SpanUsage,
+    _set_error_attributes,
     end_span_once,
     set_ld_span_attributes,
     set_model_identity_attributes,
@@ -41,7 +42,7 @@ def model_name(config: AiConfigRep) -> str:
 
 
 def provider_name(config: AiConfigRep) -> str:
-    """Who served the model, from the variation (Bedrock as its semconv value ``aws.bedrock``),
+    """Who served the model, from the variation (Bedrock and Gemini as their semconv values ``aws.bedrock`` and ``gcp.gemini``),
     or ``opencode`` when it is blank."""
     if isinstance(config, dict):
         provider = config.get("provider")
@@ -49,7 +50,9 @@ def provider_name(config: AiConfigRep) -> str:
             name = provider.get("name")
             if isinstance(name, str) and name.strip():
                 lowered = name.strip().lower()
-                return "aws.bedrock" if lowered == "bedrock" else lowered
+                return {"bedrock": "aws.bedrock", "gemini": "gcp.gemini"}.get(
+                    lowered, lowered
+                )
     return "opencode"
 
 
@@ -159,11 +162,20 @@ def mark_ok(span: Any) -> None:
     span.set_status(SpanStatusCode.OK)
 
 
-def fail_span(span: Any, error: BaseException, tracker: set[int] | None = None) -> None:
-    """Records the exception, sets ERROR, and ends the span."""
+def fail_span(
+    span: Any,
+    error: BaseException,
+    tracker: set[int] | None = None,
+    *,
+    error_type: str | None = None,
+) -> None:
+    """Records the exception, sets ERROR with ``error.type`` (and the HTTP status, when the
+    error has one), and ends the span. *error_type* overrides the derived ``error.type``,
+    as ``tool_error`` does for a failed tool call."""
     if span is None:
         return
     span.record_exception(error)
+    _set_error_attributes(span, error, error_type=error_type)
     span.set_status(SpanStatusCode.ERROR, str(error))
     if tracker is not None:
         end_span_once(span, tracker)
@@ -184,7 +196,9 @@ def close_open_spans(tools: Spans, models: Spans, error: BaseException) -> None:
     never ended.
     """
     for span in list(tools.values()):
-        fail_span(span, error)
+        # An open tool call when the run fails is a tool failure, unless the run was cancelled
+        # (the shared helper lets a cancellation win); a model span is not a tool failure.
+        fail_span(span, error, error_type="tool_error")
     tools.clear()
     for span in list(models.values()):
         fail_span(span, error)
@@ -200,11 +214,12 @@ def abandon_open_spans(tools: Spans, models: Spans, ended: set[int], cancelled: 
 # fmt: on
     """Ends every ``execute_tool`` and ``chat`` span still open.
 
-    A consumer who stopped reading leaves each span UNSET and marked
-    ``launchdarkly.stream.abandoned``. A ``CancelledError`` (a timeout, or
-    ``task.cancel()``) passes *cancelled*: ``end_span_once`` then writes
-    ``launchdarkly.run.cancelled`` and does not write the abandoned
-    attribute. *cancelled* wins when both are set.
+    Both teardowns fail each span as cancelled: ERROR with ``error.type``
+    ``cancelled`` and ``launchdarkly.run.cancelled``. A consumer who stopped
+    reading also gets ``launchdarkly.stream.abandoned``. A ``CancelledError``
+    (a timeout, or ``task.cancel()``) passes *cancelled*, and ``end_span_once``
+    then does not write the abandoned attribute. *cancelled* wins when both
+    are set.
     """
     for span in list(tools.values()):
         end_span_once(span, ended, abandoned=True, cancelled=cancelled)

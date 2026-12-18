@@ -618,7 +618,7 @@ class TestToolConversion:
             {"my-tool": {"description": "d"}}, {"my-tool": _sync}
         )
         out = await tools[0].on_invoke_tool(MagicMock(), '{"order_id": "A19"}')
-        assert out == json.dumps({"order_id": "A19", "status": "shipped"})
+        assert out == '{"order_id":"A19","status":"shipped"}'
 
     async def test_async_tool_handler_result_is_returned(self) -> None:
         async def _async(args: Any) -> str:
@@ -1174,7 +1174,7 @@ class TestContentCapture:
                 CONFIG, "q", {"search": AsyncMock()}, {}
             )
         tool_span = rec.named("execute_tool ")[0]
-        assert tool_span.attributes["gen_ai.tool.call.arguments"] == '{"q": "x"}'
+        assert tool_span.attributes["gen_ai.tool.call.arguments"] == '{"q":"x"}'
         assert tool_span.attributes["gen_ai.tool.call.result"] == "found"
 
     async def test_closes_the_tool_span_when_the_sdk_reports_no_call_id(self) -> None:
@@ -1328,10 +1328,11 @@ class TestCancellationEndsEverySpan:
         assert rec.names[1].startswith("chat ")
         assert all(s.ended == 1 for s in rec.spans)
 
-    async def test_a_cancelled_run_reports_unset_not_error(self) -> None:
-        # Nothing failed. The caller went away. ERROR would disagree with LaunchDarkly's own
-        # metrics, which record neither a success nor an error for a run that never finished.
+    async def test_a_cancelled_run_is_a_cancelled_failure(self) -> None:
+        # A cancelled run is a failed run: config() tracks $ld:ai:generation:error for it.
         import asyncio
+
+        from opentelemetry.trace import StatusCode
 
         async def never_returns(
             agent: Any, prompt: str, hooks: Any = None, **kw: Any
@@ -1351,8 +1352,119 @@ class TestCancellationEndsEverySpan:
                 await task
 
         for span in rec.spans:
-            assert span.statuses == []
+            assert span.statuses == [StatusCode.ERROR]
+            assert span.attributes["error.type"] == "cancelled"
             assert span.attributes["launchdarkly.run.cancelled"] is True
+
+
+class TestFailedAndCancelledRunsReportWhatTheySpent:
+    """A failed or cancelled run reports the tokens its completed turns spent, both on the
+    root and to config() through _report_spent_usage, and its root carries error.type."""
+
+    @staticmethod
+    def _sink_variables() -> tuple[dict[str, Any], dict[str, Any]]:
+        from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY
+
+        sink: dict[str, Any] = {}
+        return sink, {_SPENT_USAGE_KEY: sink}
+
+    async def test_a_second_turn_failure_reports_the_first_turn(self) -> None:
+        class RateLimitError(Exception):
+            status_code = 429
+
+        turns = [
+            {"output": _text_output("a"), "usage": _usage(10, 5)},
+            {"error": RateLimitError("slow down")},
+        ]
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        agents_mod = _fake_agents_module(run=_make_run(turns))
+        with ctx, _patched_agents(agents_mod), pytest.raises(RateLimitError):
+            await create_openai_agents_handler()(CONFIG, "q", {}, variables)
+        assert sink["usage"] == {"input": 10, "output": 5, "total": 15}
+        assert rec.root.attributes["gen_ai.usage.input_tokens"] == 10
+        assert rec.root.attributes["error.type"] == "RateLimitError"
+        assert rec.root.attributes["http.response.status_code"] == 429
+        assert rec.named("chat ")[1].attributes["error.type"] == "RateLimitError"
+
+    async def test_the_sdk_aggregate_on_the_error_is_what_is_reported(self) -> None:
+        aggregate = SimpleNamespace(input_tokens=30, output_tokens=9)
+        error = RuntimeError("max turns")
+        error.run_data = SimpleNamespace(  # type: ignore[attr-defined]
+            context_wrapper=SimpleNamespace(usage=aggregate)
+        )
+        turns = [
+            {"output": _text_output("a"), "usage": _usage(10, 5)},
+            {"error": error},
+        ]
+        sink, variables = self._sink_variables()
+        ctx, _rec = _recording()
+        agents_mod = _fake_agents_module(run=_make_run(turns))
+        with ctx, _patched_agents(agents_mod), pytest.raises(RuntimeError):
+            await create_openai_agents_handler()(CONFIG, "q", {}, variables)
+        assert sink["usage"] == {"input": 30, "output": 9, "total": 39}
+
+    async def test_a_first_turn_failure_reports_nothing(self) -> None:
+        turns = [{"error": ValueError("bad request")}]
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        agents_mod = _fake_agents_module(run=_make_run(turns))
+        with ctx, _patched_agents(agents_mod), pytest.raises(ValueError):
+            await create_openai_agents_handler()(CONFIG, "q", {}, variables)
+        assert sink == {}
+        assert rec.root.attributes["error.type"] == "ValueError"
+        assert "gen_ai.usage.input_tokens" not in rec.root.attributes
+
+    async def test_a_run_cancelled_after_its_first_turn_reports_it(self) -> None:
+        import asyncio
+
+        async def run(agent: Any, prompt: str, hooks: Any = None, **kw: Any) -> Any:
+            await _drive_turns(
+                hooks,
+                agent,
+                prompt,
+                [{"output": _text_output("a"), "usage": _usage(7, 2)}],
+            )
+            await hooks.on_llm_start(MagicMock(), agent, agent.instructions, prompt)
+            await asyncio.sleep(3600)
+
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        agents_mod = _fake_agents_module(run=run)
+        with ctx, _patched_agents(agents_mod):
+            task = asyncio.create_task(
+                create_openai_agents_handler()(CONFIG, "q", {}, variables)
+            )
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert sink["usage"] == {"input": 7, "output": 2, "total": 9}
+        assert rec.root.attributes["gen_ai.usage.input_tokens"] == 7
+        assert rec.root.attributes["error.type"] == "cancelled"
+
+    async def test_an_abandoned_stream_reports_the_turns_it_completed(self) -> None:
+        turns = [
+            {"deltas": ["a"], "output": _text_output("a"), "usage": _usage(4, 6)},
+            {"deltas": ["b", "c"], "output": _text_output("bc")},
+        ]
+        sink, variables = self._sink_variables()
+        ctx, rec = _recording()
+        agents_mod = _fake_agents_module(run_streamed=_make_run_streamed(turns, "bc"))
+        with ctx, _patched_agents(agents_mod):
+            gen = await create_openai_agents_handler().stream(
+                CONFIG, "q", {}, variables
+            )
+            seen = 0
+            async for event in gen:
+                if event.get("type") == "TEXT_MESSAGE_CONTENT":
+                    seen += 1
+                    if seen == 2:
+                        break
+            await gen.aclose()
+        assert sink["usage"] == {"input": 4, "output": 6, "total": 10}
+        assert rec.root.attributes["gen_ai.usage.input_tokens"] == 4
+        assert rec.root.attributes["error.type"] == "cancelled"
 
 
 # ---------------------------------------------------------------------------
@@ -1677,7 +1789,7 @@ class TestStreaming:
                 pass
         assert [s.ended for s in rec.spans] == [1] * len(rec.spans)
 
-    async def test_an_abandoned_stream_ends_every_span_but_stays_unset(self) -> None:
+    async def test_an_abandoned_stream_ends_every_span_as_cancelled(self) -> None:
         from opentelemetry.trace import StatusCode
 
         ctx, rec = _recording()
@@ -1697,12 +1809,16 @@ class TestStreaming:
             await gen.aclose()
 
         assert [s.ended for s in rec.spans] == [1] * len(rec.spans)
+        # A caller that stops reading cancelled the run: config() tracks
+        # $ld:ai:generation:error for it, so every open span ends ERROR with error.type cancelled.
         assert rec.root.attributes["launchdarkly.stream.abandoned"] is True
-        assert StatusCode.ERROR not in rec.root.statuses
+        assert rec.root.attributes["launchdarkly.run.cancelled"] is True
+        assert rec.root.attributes["error.type"] == "cancelled"
+        assert StatusCode.ERROR in rec.root.statuses
         assert rec.root.exceptions == []
-        # The chat span left open by the abandoned turn is also ended cleanly, not failed.
         chat = rec.named("chat ")[0]
-        assert StatusCode.ERROR not in chat.statuses
+        assert StatusCode.ERROR in chat.statuses
+        assert chat.attributes["error.type"] == "cancelled"
         # Cancelling the vendor's own run is the other half of teardown: ending our span does not
         # stop the Runner's background task from spending more tokens.
         assert streamed_holder["streamed"].cancelled is True
@@ -2577,9 +2693,26 @@ class TestToolSpanSurvivesAContentFailure:
                 ],
             },
         ]
+        # The encoder never raises on its own, so force the failure in the span write itself. That
+        # write runs after on_tool_end pops the span; failing the provider text instead would raise
+        # while the span is still tracked, and close_open_spans would end it for us.
+        real_write = handler_mod.set_tool_call_content_attributes
+
+        def _write_refuses(span: Any, capture: bool, **kwargs: Any) -> None:
+            if isinstance(kwargs.get("result"), Unserialisable):
+                raise TypeError("not renderable")
+            real_write(span, capture, **kwargs)
+
         ctx, rec = _recording()
         agents_mod = _fake_agents_module(run=_make_run(turns))
-        with ctx, _patched_agents(agents_mod), pytest.raises(TypeError):
+        with (
+            ctx,
+            _patched_agents(agents_mod),
+            patch.object(
+                handler_mod, "set_tool_call_content_attributes", _write_refuses
+            ),
+            pytest.raises(TypeError),
+        ):
             await create_openai_agents_handler(capture_content=True)(
                 CONFIG, "q", {"search": AsyncMock()}, {}
             )
@@ -2909,3 +3042,126 @@ class TestReasoningIsRebuilt:
         )
         kwargs = client.chat.completions.create.call_args.kwargs
         assert kwargs["reasoning_effort"] == "low"
+
+
+def _exported_spans() -> Any:
+    """A real TracerProvider and InMemorySpanExporter behind the handler's tracer lookup."""
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return patch.object(trace, "get_tracer", provider.get_tracer), exporter
+
+
+def _tool_spans(exporter: Any) -> dict[str, Any]:
+    return {
+        s.attributes["gen_ai.tool.name"]: s
+        for s in exporter.get_finished_spans()
+        if s.name.startswith("execute_tool")
+    }
+
+
+def _refuse_unrecordable_result(real: Any) -> Any:
+    """Wraps the shared content writer so a bare ``object()`` result cannot be recorded: the
+    shared encoder no longer raises, so this stands in for any failure while recording."""
+
+    def _write(span: Any, capture: bool, **kwargs: Any) -> None:
+        if type(kwargs.get("result")) is object:
+            raise TypeError("cannot record")
+        real(span, capture, **kwargs)
+
+    return _write
+
+
+class TestFailedToolSpanErrorType:
+    """TELEMETRY-CONTRACT.md sections 4 and 6: an ERROR tool span carries `error.type`
+    `tool_error` and no result; an OK one carries no `error.type`, and an abandoned or cancelled one is `cancelled`.
+
+    A tool's raise propagates out of the run before ``on_tool_end``, so the failed call is the
+    one ``close_open_spans`` finds still open."""
+
+    @pytest.mark.parametrize("bad_call", ["raises", "unrecordable"])
+    async def test_marks_only_the_failed_call(
+        self, bad_call: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            handler_mod,
+            "set_tool_call_content_attributes",
+            _refuse_unrecordable_result(handler_mod.set_tool_call_content_attributes),
+        )
+        from opentelemetry.trace import StatusCode
+
+        bad: dict[str, Any] = {"name": "bad", "id": "c2"}
+        if bad_call == "raises":
+            bad["error"] = RuntimeError("tool exploded")
+        else:
+            bad["result"] = object()
+        turns = [
+            {
+                "output": [],
+                "tool_calls": [{"name": "good", "id": "c1", "result": "fine"}, bad],
+            }
+        ]
+        ctx, exporter = _exported_spans()
+        with ctx, _patched_agents(_fake_agents_module(run=_make_run(turns))):
+            with pytest.raises((RuntimeError, TypeError)):
+                await create_openai_agents_handler(capture_content=True)(
+                    CONFIG, "q", {"good": AsyncMock(), "bad": AsyncMock()}, {}
+                )
+
+        tools = _tool_spans(exporter)
+        good, failed = tools["good"], tools["bad"]
+        assert good.status.status_code is StatusCode.OK
+        assert "error.type" not in good.attributes
+        assert good.attributes["gen_ai.tool.call.result"] == "fine"
+        assert failed.status.status_code is StatusCode.ERROR
+        assert failed.attributes["error.type"] == "tool_error"
+        assert "gen_ai.tool.call.result" not in failed.attributes
+
+    async def test_an_abandoned_call_ends_cancelled(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        from launchdarkly_ai_openai_agents.handler import _SpanningHooks
+
+        ctx, exporter = _exported_spans()
+        with ctx:
+            hooks = _SpanningHooks(CONFIG, None, True, MagicMock())
+            call = SimpleNamespace(
+                tool_name="open", tool_call_id="c1", tool_arguments="{}"
+            )
+            await hooks.on_tool_start(call, MagicMock(), SimpleNamespace(name="open"))
+            hooks.abandon_open_spans(set())
+
+        tool = _tool_spans(exporter)["open"]
+        assert tool.status.status_code is StatusCode.ERROR
+        assert tool.attributes["error.type"] == "cancelled"
+        assert tool.attributes["launchdarkly.run.cancelled"] is True
+        assert tool.attributes["launchdarkly.stream.abandoned"] is True
+
+    async def test_a_tool_that_failed_and_a_cancelled_run_end_cancelled(self) -> None:
+        # Cancellation wins over tool_error when both apply.
+        import asyncio
+
+        from opentelemetry.trace import StatusCode
+
+        from launchdarkly_ai_openai_agents.handler import _SpanningHooks
+
+        ctx, exporter = _exported_spans()
+        with ctx:
+            hooks = _SpanningHooks(CONFIG, None, True, MagicMock())
+            call = SimpleNamespace(
+                tool_name="open", tool_call_id="c1", tool_arguments="{}"
+            )
+            await hooks.on_tool_start(call, MagicMock(), SimpleNamespace(name="open"))
+            hooks.close_open_spans(asyncio.CancelledError())
+
+        tool = _tool_spans(exporter)["open"]
+        assert tool.status.status_code is StatusCode.ERROR
+        assert tool.attributes["error.type"] == "cancelled"
+        assert tool.attributes["launchdarkly.run.cancelled"] is True

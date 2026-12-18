@@ -32,6 +32,9 @@ def _no_github_actions_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def mock_ld_client() -> MagicMock:
     """Stub LaunchDarkly client with variation/track/flush/close."""
     client = MagicMock()
+    client.variation_detail = (
+        None  # no variation_detail: config() reads variation() and runs no shadows
+    )
     client.variation = AsyncMock(return_value=None)
     client.track = MagicMock()
     client.flush = AsyncMock()

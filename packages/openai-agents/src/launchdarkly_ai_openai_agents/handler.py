@@ -33,6 +33,7 @@ from launchdarkly_ai_server import (
     SpanUsage,
     _config,
     _create_handler,
+    _report_spent_usage,
     compose_history,
     content_to_text,
     create_run_usage,
@@ -52,7 +53,7 @@ from launchdarkly_ai_server.agui import TurnEmitter
 from launchdarkly_ai_server.lifecycle import effective_capture_content
 from launchdarkly_ai_server.parameter_forwarding import select_forwarded_parameters
 from launchdarkly_ai_server.responses import map_responses_event
-from launchdarkly_ai_server.utils import model_parameters
+from launchdarkly_ai_server.utils import model_parameters, to_handler_usage
 
 from ._version import PACKAGE_NAME, __version__
 from .spans import (
@@ -293,7 +294,14 @@ def _build_agent_and_prompt(
     tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
     variables: dict[str, Any],
     history: list[dict[str, Any]] | None = None,
+    code_agent: Any = None,
 ) -> tuple[Any, str | list[dict[str, Any]], str | None]:
+    """The agent and prompt for one run of *config*.
+
+    With *code_agent*, the agent is a copy of it with *config* applied by the same
+    mapping ``resolve_openai_agent`` uses, so the code's tools, guardrails and
+    output type are what runs. Without it, the agent is built from *config*.
+    """
     import importlib
 
     agents_mod = importlib.import_module("agents")
@@ -342,6 +350,13 @@ def _build_agent_and_prompt(
         )
         prompt = _to_openai_agent_items(turns)
 
+    if code_agent is not None:
+        return (
+            _apply_to_code_agent(code_agent, config, tool_handlers, variables),
+            prompt,
+            instructions,
+        )
+
     tools = _build_agent_tools(config.get("tools") or {}, tool_handlers)
 
     # `outputFormat` is not wired into `Agent(output_type=...)` here, matching this handler's
@@ -366,6 +381,33 @@ def _build_agent_and_prompt(
         **({"tools": tools} if tools else {}),
     )
     return agent, prompt, instructions
+
+
+def _apply_to_code_agent(
+    code_agent: Any,
+    config: AiConfigRep,
+    tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
+    variables: dict[str, Any],
+) -> Any:
+    """A copy of *code_agent* with *config* applied. Raises ``ValueError`` when the
+    config's provider is not one this package can run."""
+    from launchdarkly_ai_server.code_defined import _CannotRun
+
+    from .mapping import _variation_changes
+
+    ld = variables.get("__ld") if isinstance(variables, dict) else None
+    try:
+        changes = _variation_changes(
+            code_agent,
+            config,
+            variables,
+            tool_handlers,
+            config_key=str((ld or {}).get("configKey") or ""),
+            variation_key=(ld or {}).get("variationKey"),
+        )
+    except _CannotRun as err:
+        raise ValueError(f"The config cannot run on the given agent: {err}") from err
+    return code_agent.clone(**changes)
 
 
 class _SpanningHooks(_RunHooksBase):
@@ -521,7 +563,7 @@ class _SpanningHooks(_RunHooksBase):
                 )
             succeed_span(span)
         except Exception as exc:
-            fail_span(span, exc)
+            fail_span(span, exc, error_type="tool_error")
             raise
 
     def close_open_spans(self, error: BaseException) -> None:
@@ -532,7 +574,7 @@ class _SpanningHooks(_RunHooksBase):
         ``except`` runs. Mirrors the TypeScript handler's ``attachToolSpanHooks(...).closeOpenSpans``.
         """
         for span in self.open_tool_spans.values():
-            fail_span(span, error)
+            fail_span(span, error, error_type="tool_error")
         self.open_tool_spans.clear()
         if self.open_model_span is not None:
             fail_span(self.open_model_span, error)
@@ -541,9 +583,9 @@ class _SpanningHooks(_RunHooksBase):
     def abandon_open_spans(self, ended: set[int], cancelled: bool = False) -> None:
         """Ends every span this run has open, for stream abandonment.
 
-        Unlike :meth:`close_open_spans`, nothing failed: a consumer stopping early is normal.
-        ``end_span_once`` leaves each span at ``UNSET`` and marks ``launchdarkly.stream.abandoned``,
-        rather than recording an exception and setting ``ERROR``.
+        Unlike :meth:`close_open_spans`, no exception is recorded: ``end_span_once`` sets each span
+        ``ERROR`` with ``error.type`` ``cancelled`` and ``launchdarkly.run.cancelled``, plus
+        ``launchdarkly.stream.abandoned`` when the consumer stopped reading.
         """
         for span in self.open_tool_spans.values():
             end_span_once(span, ended, abandoned=True, cancelled=cancelled)
@@ -580,8 +622,9 @@ def _write_failed_run_usage(
     config: AiConfigRep,
     error: BaseException,
     run_usage: RunUsage,
-) -> None:
-    """Writes what a failed run spent onto the root, without counting it twice.
+) -> SpanUsage | None:
+    """Writes what a failed run spent onto the root, without counting it twice, and returns it
+    (``None`` when nothing was spent) so the caller can report it to ``config()``.
 
     Two sources describe the same spend, and they overlap. The run hooks add each turn as it
     finishes, so by the time the run raises they already hold every completed turn. The exception
@@ -603,8 +646,11 @@ def _write_failed_run_usage(
     # nothing, which is the one claim this function's docstring says it must not make.
     if spent is not None and (spent.input or spent.output):
         finish_root_span(span, config, spent)
-    elif run_usage.reported:
+        return spent
+    if run_usage.reported:
         finish_root_span(span, config, run_usage.total)
+        return run_usage.total
+    return None
 
 
 def _run_aggregate_usage(run_result: Any) -> SpanUsage | None:
@@ -653,7 +699,7 @@ def _usage_from_error(error: BaseException) -> SpanUsage | None:
 
 
 def create_openai_agents_handler(
-    *, capture_content: bool | None = None
+    *, capture_content: bool | None = None, agent: Any = None
 ) -> ProviderHandler:
     """Creates a ``ProviderHandler`` for OpenAI via the openai-agents SDK.
 
@@ -662,16 +708,24 @@ def create_openai_agents_handler(
     which is on until ``configure`` turns it off. ``True`` or ``False`` overrides that default
     for this handler. Conversation content is PII. An explicit ``False`` emits only metadata,
     meaning models, token counts, timings and tool names.
+
+    Pass *agent*, an OpenAI Agents ``Agent`` the application keeps in code, to run each
+    call on a copy of it with the config applied, by the mapping
+    ``resolve_openai_agent`` uses: the config's instructions, model, model settings
+    and tool selection replace the agent's, and its tools' functions, guardrails,
+    handoffs and output type stay. This is how an offline evaluation runs a
+    code-defined agent. Without *agent*, the agent is built from the config.
     """
     report_usage("openai-agents.createOpenAIAgentsHandler", PACKAGE_NAME, __version__)
-    return _create_openai_agents_handler(capture_content=capture_content)
+    return _create_openai_agents_handler(capture_content=capture_content, agent=agent)
 
 
 def _create_openai_agents_handler(
-    *, capture_content: bool | None = None
+    *, capture_content: bool | None = None, agent: Any = None
 ) -> ProviderHandler:
     """Non-reporting :func:`create_openai_agents_handler`, used by this package's wrappers."""
     content_override = capture_content
+    code_agent = agent
 
     async def _call_impl(
         config: AiConfigRep,
@@ -697,12 +751,14 @@ def _create_openai_agents_handler(
         # `is_recording()` truthily, and the test suites are built on mock spans.
         open_root_span: Any = span
 
-        agent, prompt, instructions = _build_agent_and_prompt(
-            config, user_input, th, vs, history
-        )
         run_usage = create_run_usage()
         hooks = _SpanningHooks(config, parent, capture_content, run_usage)
+        # What a failed run spent, from the SDK's aggregate when the error carries one.
+        failed_spend: SpanUsage | None = None
         try:
+            agent, prompt, instructions = _build_agent_and_prompt(
+                config, user_input, th, vs, history, code_agent
+            )
             # Inside the guard, because serialising the prompt raises on anything that is not
             # JSON-serialisable and a raise out here would leave the root open: never ended, never
             # exported, and the run gone from AI Config Monitoring with the feature_flag event on it.
@@ -732,14 +788,11 @@ def _create_openai_agents_handler(
             )
             return {
                 "output": output,
-                "usage": {
-                    "input_tokens": spent.input,
-                    "output_tokens": spent.output,
-                },
+                "usage": to_handler_usage(spent),
             }
         except Exception as exc:
             hooks.close_open_spans(exc)
-            _write_failed_run_usage(span, config, exc, run_usage)
+            failed_spend = _write_failed_run_usage(span, config, exc, run_usage)
             fail_span(span, exc)
             open_root_span = None
             raise
@@ -754,6 +807,11 @@ def _create_openai_agents_handler(
                 # The turns that completed were billed, the same reason the failure path reports
                 # them.
                 finish_root_span(open_root_span, config, run_usage.total)
+            # config() tracks these tokens only when the run failed or was cancelled.
+            if failed_spend is not None:
+                _report_spent_usage(vs, failed_spend)
+            elif run_usage.reported:
+                _report_spent_usage(vs, run_usage.total)
             end_unfinished_spans(open_root_span)
 
     def _stream_impl(
@@ -770,6 +828,7 @@ def _create_openai_agents_handler(
             variables or {},
             history,
             capture_content=effective_capture_content(content_override),
+            code_agent=code_agent,
         )
 
     return _create_handler(
@@ -799,6 +858,7 @@ async def _stream_gen(
     history: list[dict[str, Any]] | None = None,
     *,
     capture_content: bool = False,
+    code_agent: Any = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Streams the run, emitting the same span tree as the blocking path.
 
@@ -820,7 +880,7 @@ async def _stream_gen(
     parent = parent_context_of(span)
 
     agent, prompt, instructions = _build_agent_and_prompt(
-        config, user_input, tool_handlers, variables, history
+        config, user_input, tool_handlers, variables, history, code_agent
     )
     ended: set[int] = set()
     run_usage = create_run_usage()
@@ -829,6 +889,7 @@ async def _stream_gen(
     # Whether the vendor's stream ran to the end. Tracked separately from the span, because the
     # teardown below has to cancel the Runner on an install with no spans at all.
     stream_completed = False
+    failed_spend: SpanUsage | None = None
 
     # Distinguishes the two teardown reasons. A consumer that stops reading abandoned the
     # stream; a CancelledError means something cancelled the run, usually a timeout, and the
@@ -892,10 +953,7 @@ async def _stream_gen(
         yield {
             "type": "done",
             "output": output,
-            "usage": {
-                "input_tokens": spent.input,
-                "output_tokens": spent.output,
-            },
+            "usage": to_handler_usage(spent),
         }
 
     except asyncio.CancelledError:
@@ -903,7 +961,7 @@ async def _stream_gen(
         raise
     except Exception as exc:
         hooks.close_open_spans(exc)
-        _write_failed_run_usage(span, config, exc, run_usage)
+        failed_spend = _write_failed_run_usage(span, config, exc, run_usage)
         fail_span(span, exc, ended)
         for rich in _take_finished_tools(hooks):
             yield rich
@@ -931,6 +989,11 @@ async def _stream_gen(
             hooks.abandon_open_spans(ended, cancelled=cancelled)
             if run_usage.reported:
                 finish_root_span(span, config, run_usage.total)
+        # config() tracks these tokens only when the run failed, was cancelled or was abandoned.
+        if failed_spend is not None:
+            _report_spent_usage(variables, failed_spend)
+        elif run_usage.reported:
+            _report_spent_usage(variables, run_usage.total)
         end_span_once(span, ended, abandoned=True, cancelled=cancelled)
 
 

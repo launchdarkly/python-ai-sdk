@@ -490,6 +490,85 @@ async def test_generation_events_always_emit_without_flag_or_run_status_poll(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usage", "wire"),
+    [
+        (
+            {
+                "input_tokens": 12,
+                "output_tokens": 4,
+                "cache_read_input_tokens": 900,
+                "cache_creation_input_tokens": 88,
+            },
+            {
+                "inputTokens": 1000,
+                "outputTokens": 4,
+                "cacheReadInputTokens": 900,
+                "cacheCreationInputTokens": 88,
+            },
+        ),
+        (
+            {"input_tokens": 12, "output_tokens": 4},
+            {"inputTokens": 12, "outputTokens": 4},
+        ),
+    ],
+)
+async def test_generation_event_usage_reports_cache_tokens_beside_the_inclusive_input(
+    monkeypatch: pytest.MonkeyPatch, usage: dict[str, int], wire: dict[str, int]
+) -> None:
+    monkeypatch.setattr(
+        "launchdarkly_ai_server.evaluations.module.SUMMARY_POLL_INTERVAL_SECONDS", 0
+    )
+    transport = SequencedTransport(
+        [
+            response(200, {"id": "dataset-id", "name": "golden"}),
+            response(
+                200,
+                dataset_page(
+                    [{"rowIndex": 0, "input": "hello", "variables": {}}], total=1
+                ),
+            ),
+            response(404, {"message": "Evaluation not found"}),
+            response(201, {"id": "evaluation-id", "name": "eval-key", "version": 1}),
+            response(
+                201,
+                {"id": "run-id", "evaluationId": "evaluation-id", "state": "PENDING"},
+            ),
+            response(
+                200,
+                {"total": 1, "passed": 1, "failed": 0, "error": 0, "pending": 0},
+            ),
+        ]
+    )
+    client = MagicMock()
+    client.flush = MagicMock()
+
+    async def fake_init_client(options: dict[str, Any]) -> MagicMock:
+        return client
+
+    monkeypatch.setattr(
+        "launchdarkly_ai_server.evaluations.module.init_client", fake_init_client
+    )
+    evals = init_evaluations(
+        project_key="proj", api_key="token", sdk_key="sdk-key", transport=transport
+    )
+
+    async def handler(*args: object) -> dict[str, Any]:
+        return {"output": "generated", "usage": usage}
+
+    await evals.run(
+        key="eval-key",
+        dataset="golden",
+        handler=tagged(handler),
+        generation={"provider": "OpenAI", "model": "gpt-4o", "mode": "completion"},
+    )
+
+    event_name, _, event, _ = client.track.call_args.args
+    assert event_name == "$ld:ai:offline-evals:generation"
+    assert event["usage"] == wire
+
+
+@pytest.mark.asyncio
 async def test_summary_is_polled_until_rows_are_accounted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

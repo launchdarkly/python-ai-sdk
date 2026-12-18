@@ -76,6 +76,7 @@ class RecordedSpan:
         self.context = context
         self.attributes: dict[str, Any] = {}
         self.exceptions: list[BaseException] = []
+        self.statuses: list[Any] = []
         self.ended = 0
 
     def set_attribute(self, key: str, value: Any) -> None:
@@ -85,7 +86,7 @@ class RecordedSpan:
         pass
 
     def set_status(self, code: Any, description: str | None = None) -> None:
-        pass
+        self.statuses.append(code)
 
     def record_exception(self, error: BaseException) -> None:
         self.exceptions.append(error)
@@ -831,7 +832,12 @@ class TestForwardsExactlyTheCrossSdkList:
 
 @pytest.mark.parametrize(
     ("provider_name", "expected"),
-    [("Bedrock", "aws.bedrock"), ("bedrock", "aws.bedrock"), ("Azure", "azure")],
+    [
+        ("Bedrock", "aws.bedrock"),
+        ("bedrock", "aws.bedrock"),
+        ("Gemini", "gcp.gemini"),
+        ("Azure", "azure"),
+    ],
 )
 def test_root_and_chat_spans_write_the_provider_name(
     provider_name: str, expected: str
@@ -845,3 +851,282 @@ def test_root_and_chat_spans_write_the_provider_name(
     for span in recorder.spans:
         assert span.attributes["gen_ai.provider.name"] == expected
         assert span.attributes["gen_ai.system"] == "litellm"
+
+
+def _exported_spans() -> Any:
+    """A real TracerProvider and InMemorySpanExporter behind the handler's tracer lookup."""
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return patch.object(trace, "get_tracer", provider.get_tracer), exporter
+
+
+def _tool_spans(exporter: Any) -> dict[str, Any]:
+    return {
+        s.attributes["gen_ai.tool.name"]: s
+        for s in exporter.get_finished_spans()
+        if s.name.startswith("execute_tool")
+    }
+
+
+def _tool_context(name: str, call_id: str) -> Any:
+    return SimpleNamespace(tool_call_id=call_id, tool_name=name, tool_arguments="{}")
+
+
+def _refuse_unrecordable_result(real: Any) -> Any:
+    """Wraps the shared content writer so a bare ``object()`` result cannot be recorded: the
+    shared encoder no longer raises, so this stands in for any failure while recording."""
+
+    def _write(span: Any, capture: bool, **kwargs: Any) -> None:
+        if type(kwargs.get("result")) is object:
+            raise TypeError("cannot record")
+        real(span, capture, **kwargs)
+
+    return _write
+
+
+class TestFailedToolSpanErrorType:
+    """TELEMETRY-CONTRACT.md sections 4 and 6: an ERROR tool span carries `error.type`
+    `tool_error` and no result; an OK one carries no `error.type`, and an abandoned or cancelled one is `cancelled`.
+
+    A tool's raise propagates out of the run before ``on_tool_end``, so the failed call is the
+    one ``fail_open`` finds still open."""
+
+    @pytest.mark.parametrize("bad_call", ["raises", "unrecordable"])
+    async def test_marks_only_the_failed_call(
+        self, bad_call: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            handler_mod,
+            "set_tool_call_content_attributes",
+            _refuse_unrecordable_result(handler_mod.set_tool_call_content_attributes),
+        )
+        from opentelemetry.trace import StatusCode
+
+        async def run(agent: Any, prompt: Any, *, hooks: Any, **_kwargs: Any) -> Any:
+            good, bad = SimpleNamespace(name="good"), SimpleNamespace(name="bad")
+            await hooks.on_tool_start(_tool_context("good", "c1"), agent, good)
+            await hooks.on_tool_end(_tool_context("good", "c1"), agent, good, "fine")
+            await hooks.on_tool_start(_tool_context("bad", "c2"), agent, bad)
+            if bad_call == "raises":
+                raise RuntimeError("tool exploded")
+            await hooks.on_tool_end(_tool_context("bad", "c2"), agent, bad, object())
+
+        ctx, exporter = _exported_spans()
+        with (
+            ctx,
+            _patch_agents(_agents_module(run=AsyncMock(side_effect=run))),
+            pytest.raises((RuntimeError, TypeError)),
+        ):
+            await create_litellm_agents_handler(
+                model_factory=lambda *_: object(), capture_content=True
+            )(CONFIG, "q")
+
+        tools = _tool_spans(exporter)
+        good, failed = tools["good"], tools["bad"]
+        assert good.status.status_code is StatusCode.OK
+        assert "error.type" not in good.attributes
+        assert good.attributes["gen_ai.tool.call.result"] == "fine"
+        assert failed.status.status_code is StatusCode.ERROR
+        assert failed.attributes["error.type"] == "tool_error"
+        assert "gen_ai.tool.call.result" not in failed.attributes
+
+    async def test_an_abandoned_call_ends_cancelled(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        ctx, exporter = _exported_spans()
+        with ctx:
+            hooks = handler_mod._SpanningHooks(CONFIG, None, True, set())
+            await hooks.on_tool_start(
+                _tool_context("open", "c1"), MagicMock(), SimpleNamespace(name="open")
+            )
+            hooks.close_open(abandoned=True)
+
+        tool = _tool_spans(exporter)["open"]
+        assert tool.status.status_code is StatusCode.ERROR
+        assert tool.attributes["error.type"] == "cancelled"
+        assert tool.attributes["launchdarkly.run.cancelled"] is True
+        assert tool.attributes["launchdarkly.stream.abandoned"] is True
+
+    async def test_a_tool_that_failed_and_a_cancelled_run_end_cancelled(self) -> None:
+        # Cancellation wins over tool_error when both apply.
+        import asyncio
+
+        from opentelemetry.trace import StatusCode
+
+        ctx, exporter = _exported_spans()
+        with ctx:
+            hooks = handler_mod._SpanningHooks(CONFIG, None, True, set())
+            await hooks.on_tool_start(
+                _tool_context("open", "c1"), MagicMock(), SimpleNamespace(name="open")
+            )
+            hooks.fail_open(asyncio.CancelledError())
+
+        tool = _tool_spans(exporter)["open"]
+        assert tool.status.status_code is StatusCode.ERROR
+        assert tool.attributes["error.type"] == "cancelled"
+        assert tool.attributes["launchdarkly.run.cancelled"] is True
+
+
+class TestFailedAndCancelledRunsReportWhatTheySpent:
+    """A failed or cancelled run reports the tokens its completed turns spent, both on the
+    root and to config() through _report_spent_usage, and its spans carry error.type."""
+
+    @staticmethod
+    def _sink_variables() -> tuple[dict[str, Any], dict[str, Any]]:
+        from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY
+
+        sink: dict[str, Any] = {}
+        return sink, {_SPENT_USAGE_KEY: sink}
+
+    @staticmethod
+    async def _first_turn(hooks: Any, agent: Any, prompt: Any) -> None:
+        await hooks.on_llm_start(SimpleNamespace(), agent, agent.instructions, prompt)
+        await hooks.on_llm_end(
+            SimpleNamespace(),
+            agent,
+            SimpleNamespace(
+                output=["calling a tool"],
+                usage=SimpleNamespace(input_tokens=10, output_tokens=5),
+            ),
+        )
+        await hooks.on_llm_start(SimpleNamespace(), agent, agent.instructions, prompt)
+
+    def _run(self, then: Any) -> Any:
+        async def run(
+            agent: Any, prompt: Any, *, max_turns: int, hooks: Any, **_kwargs: Any
+        ) -> Any:
+            await self._first_turn(hooks, agent, prompt)
+            return await then()
+
+        return AsyncMock(side_effect=run)
+
+    async def test_a_second_turn_failure_reports_the_first_turn(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        class RateLimitError(Exception):
+            status_code = 429
+
+        async def fail() -> Any:
+            raise RateLimitError("slow down")
+
+        sink, variables = self._sink_variables()
+        recorder = SpanRecorder()
+        with (
+            _patch_agents(_agents_module(run=self._run(fail))),
+            patch.object(handler_mod, "trace", recorder),
+            pytest.raises(RateLimitError),
+        ):
+            await create_litellm_agents_handler(model_factory=lambda *_: object())(
+                CONFIG, "q", {}, variables
+            )
+        assert sink["usage"] == {"input": 10, "output": 5, "total": 15}
+        root = recorder.spans[0]
+        assert root.attributes["gen_ai.usage.input_tokens"] == 10
+        assert root.attributes["error.type"] == "RateLimitError"
+        assert root.attributes["http.response.status_code"] == 429
+        assert StatusCode.ERROR in root.statuses
+        assert recorder.spans[2].attributes["error.type"] == "RateLimitError"
+
+    async def test_a_first_turn_failure_reports_nothing(self) -> None:
+        sink, variables = self._sink_variables()
+        recorder = SpanRecorder()
+        agents = _agents_module(run=AsyncMock(side_effect=ValueError("bad request")))
+        with (
+            _patch_agents(agents),
+            patch.object(handler_mod, "trace", recorder),
+            pytest.raises(ValueError),
+        ):
+            await create_litellm_agents_handler(model_factory=lambda *_: object())(
+                CONFIG, "q", {}, variables
+            )
+        assert sink == {}
+        root = recorder.spans[0]
+        assert root.attributes["error.type"] == "ValueError"
+        assert "gen_ai.usage.input_tokens" not in root.attributes
+
+    async def test_a_run_cancelled_after_its_first_turn_reports_it(self) -> None:
+        import asyncio
+
+        from opentelemetry.trace import StatusCode
+
+        async def hang() -> Any:
+            await asyncio.sleep(3600)
+
+        sink, variables = self._sink_variables()
+        recorder = SpanRecorder()
+        with (
+            _patch_agents(_agents_module(run=self._run(hang))),
+            patch.object(handler_mod, "trace", recorder),
+        ):
+            task = asyncio.create_task(
+                create_litellm_agents_handler(model_factory=lambda *_: object())(
+                    CONFIG, "q", {}, variables
+                )
+            )
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert sink["usage"] == {"input": 10, "output": 5, "total": 15}
+        root = recorder.spans[0]
+        assert root.attributes["gen_ai.usage.input_tokens"] == 10
+        for span in (root, recorder.spans[2]):
+            assert span.attributes["error.type"] == "cancelled"
+            assert span.attributes["launchdarkly.run.cancelled"] is True
+            assert span.statuses == [StatusCode.ERROR]
+            assert span.ended == 1
+
+    async def test_an_abandoned_stream_reports_the_turns_it_completed(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        first_turn = self._first_turn
+
+        class Streamed(FakeStreamedResult):
+            def __init__(self, hooks: Any, agent: Any, prompt: Any) -> None:
+                super().__init__([])
+                self._hooks, self._agent, self._prompt = hooks, agent, prompt
+
+            async def stream_events(self) -> AsyncIterator[Any]:
+                await first_turn(self._hooks, self._agent, self._prompt)
+                for delta in ("one", "two"):
+                    yield SimpleNamespace(
+                        type="raw_response_event",
+                        data=SimpleNamespace(
+                            type="response.output_text.delta", delta=delta
+                        ),
+                    )
+
+        def run_streamed(
+            agent: Any, prompt: Any, *, max_turns: int, hooks: Any, **_kwargs: Any
+        ) -> Any:
+            return Streamed(hooks, agent, prompt)
+
+        sink, variables = self._sink_variables()
+        recorder = SpanRecorder()
+        with (
+            _patch_agents(
+                _agents_module(run_streamed=MagicMock(side_effect=run_streamed))
+            ),
+            patch.object(handler_mod, "trace", recorder),
+        ):
+            gen = await create_litellm_agents_handler(
+                model_factory=lambda *_: object()
+            ).stream(CONFIG, "q", {}, variables)
+            async for _ in gen:
+                break
+            await gen.aclose()
+        assert sink["usage"] == {"input": 10, "output": 5, "total": 15}
+        root = recorder.spans[0]
+        assert root.attributes["gen_ai.usage.input_tokens"] == 10
+        assert root.attributes["error.type"] == "cancelled"
+        assert root.attributes["launchdarkly.run.cancelled"] is True
+        assert root.attributes["launchdarkly.stream.abandoned"] is True
+        assert StatusCode.ERROR in root.statuses

@@ -1,9 +1,9 @@
 [project]
 name = "launchdarkly-ai-opencode-agents"
-version = "1.0.3"
+version = "1.1.0"
 requires-python = ">=3.12"
 dependencies = [
-  "launchdarkly-ai-server>=1.1.0,<2",
+  "launchdarkly-ai-server>=1.3.0,<2",
   "httpx>=0.28",
   "opentelemetry-api>=1.25",
 ]

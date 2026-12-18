@@ -160,3 +160,137 @@ async def test_configured_capture_default_applies_without_an_override() -> None:
         capture_input.assert_called_once()
     finally:
         _reset_for_testing()
+
+
+class _Span:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.attributes: dict[str, object] = {}
+        self.statuses: list[object] = []
+        self.ended = 0
+
+    def set_attribute(self, key: str, value: object) -> None:
+        self.attributes[key] = value
+
+    def set_status(self, status: object, description: str | None = None) -> None:
+        self.statuses.append(getattr(status, "status_code", status))
+
+    def record_exception(self, error: BaseException) -> None:
+        pass
+
+    def add_event(self, *args: object, **kwargs: object) -> None:
+        pass
+
+    def end(self) -> None:
+        self.ended += 1
+
+    def get_span_context(self) -> MagicMock:
+        return MagicMock()
+
+    def is_recording(self) -> bool:
+        return self.ended == 0
+
+
+class _Tracer:
+    def __init__(self) -> None:
+        self.spans: list[_Span] = []
+
+    def start_span(self, name: str, context: object = None) -> _Span:
+        span = _Span(name)
+        self.spans.append(span)
+        return span
+
+
+_CONFIG = {
+    "model": {"name": "jev"},
+    "provider": {"name": "TypeSafe"},
+    "messages": [],
+    "classifiers": CLASSIFIERS,
+}
+
+
+def _sink_variables() -> tuple[dict[str, object], dict[str, object]]:
+    from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY
+
+    sink: dict[str, object] = {}
+    return sink, {_SPENT_USAGE_KEY: sink}
+
+
+@pytest.mark.asyncio
+async def test_a_failure_carries_error_type_and_status_and_reports_nothing() -> None:
+    from opentelemetry.trace import StatusCode
+
+    class RateLimitError(Exception):
+        status_code = 429
+
+    factory = _client(SimpleNamespace())
+    factory.return_value.__aenter__.return_value.system_one.side_effect = (
+        RateLimitError("slow down")
+    )
+    tracer = _Tracer()
+    sink, variables = _sink_variables()
+    with (
+        patch("launchdarkly_ai_typesafe.handler.AsyncTypeSafeClient", factory),
+        patch("launchdarkly_ai_typesafe.handler._TRACER", tracer),
+        pytest.raises(RateLimitError),
+    ):
+        await create_typesafe_handler()(_CONFIG, "output", None, variables)
+    root = tracer.spans[0]
+    assert root.attributes["error.type"] == "RateLimitError"
+    assert root.attributes["http.response.status_code"] == 429
+    assert StatusCode.ERROR in root.statuses
+    assert sink == {}
+
+
+@pytest.mark.asyncio
+async def test_a_failure_after_the_call_returned_reports_what_it_spent() -> None:
+    # The answers do not parse, after TypeSafe already billed the call.
+    response = SimpleNamespace(
+        answers=None, usage=SimpleNamespace(input_tokens=40, output_tokens=8)
+    )
+    tracer = _Tracer()
+    sink, variables = _sink_variables()
+    with (
+        patch(
+            "launchdarkly_ai_typesafe.handler.AsyncTypeSafeClient", _client(response)
+        ),
+        patch("launchdarkly_ai_typesafe.handler._TRACER", tracer),
+        pytest.raises(ValueError) as raised,
+    ):
+        await create_typesafe_handler()(_CONFIG, "output", None, variables)
+    assert sink["usage"] == {"input": 40, "output": 8, "total": 48}
+    root = tracer.spans[0]
+    assert root.attributes["gen_ai.usage.input_tokens"] == 40
+    assert root.attributes["error.type"] == type(raised.value).__name__
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_call_is_a_cancelled_failure() -> None:
+    import asyncio
+
+    from opentelemetry.trace import StatusCode
+
+    async def never_returns(**kwargs: object) -> object:
+        await asyncio.sleep(3600)
+
+    factory = _client(SimpleNamespace())
+    factory.return_value.__aenter__.return_value.system_one.side_effect = never_returns
+    tracer = _Tracer()
+    sink, variables = _sink_variables()
+    with (
+        patch("launchdarkly_ai_typesafe.handler.AsyncTypeSafeClient", factory),
+        patch("launchdarkly_ai_typesafe.handler._TRACER", tracer),
+    ):
+        task = asyncio.create_task(
+            create_typesafe_handler()(_CONFIG, "output", None, variables)
+        )
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    for span in tracer.spans:
+        assert span.statuses == [StatusCode.ERROR]
+        assert span.attributes["error.type"] == "cancelled"
+        assert span.attributes["launchdarkly.run.cancelled"] is True
+        assert span.ended == 1
+    assert sink == {}

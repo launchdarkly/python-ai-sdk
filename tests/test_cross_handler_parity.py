@@ -302,6 +302,8 @@ class TestModelIdentity:
             ("OpenAI", "openai"),
             ("Bedrock", "aws.bedrock"),
             ("bedrock", "aws.bedrock"),
+            ("Gemini", "gcp.gemini"),
+            ("gemini", "gcp.gemini"),
             ("Azure", "azure"),
             ("", "openai"),
         ):
@@ -322,6 +324,20 @@ class TestModelIdentity:
             attrs = tracer.spans[0].attributes
             assert attrs["gen_ai.provider.name"] == "aws.bedrock", configured
             assert attrs["gen_ai.system"] == "aws.bedrock", configured
+
+    def test_a_gemini_config_writes_gcp_gemini(self, handler_spans: Any) -> None:
+        # Semconv names the Gemini API `gcp.gemini`, mapped the same way as Bedrock.
+        package, module, tracer = handler_spans
+        if package not in ("opencode-agents", "vercel-messages", "vercel-agents"):
+            pytest.skip(
+                "covers the handlers that put the configured provider on both keys"
+            )
+        for configured in ("Gemini", "gemini"):
+            tracer.spans.clear()
+            module.start_root_span({**CONFIG, "provider": {"name": configured}}, {})
+            attrs = tracer.spans[0].attributes
+            assert attrs["gen_ai.provider.name"] == "gcp.gemini", configured
+            assert attrs["gen_ai.system"] == "gcp.gemini", configured
 
 
 # ─── The vocabulary lock ─────────────────────────────────────────────────────
@@ -384,11 +400,10 @@ EXPECTED_VOCABULARY = {
     "launchdarkly.graph.key",
     "launchdarkly.environment.id",
     "launchdarkly.stream.abandoned",
-    # A blocking run that was cancelled. asyncio.CancelledError is a BaseException, so it walks past
-    # every `except Exception` a handler writes, and without a `finally` the run exported no span at
-    # all. UNSET plus this marker, never ERROR, for the same reason as the abandoned stream above:
-    # nothing failed, the caller went away. Python only. TypeScript has no cancellation that skips a
-    # `catch`, so this key has no counterpart there and its absence is not drift.
+    # A run that was cancelled, or a stream its caller abandoned. asyncio.CancelledError is a
+    # BaseException, so it walks past every `except Exception` a handler writes, and without a
+    # `finally` the run exported no span at all. The span ends ERROR with error.type `cancelled` and
+    # this marker, matching the $ld:ai:generation:error config() tracks for the same run.
     "launchdarkly.run.cancelled",
     "feature_flag",
     "feature_flag.key",
@@ -666,8 +681,8 @@ class TestStreamingTeardownClosesToolSpans:
 
     @pytest.mark.parametrize("name", sorted(HOOK_BASED_TOOL_HANDLERS))
     def test_abandonment_is_distinct_from_failure(self, name: str) -> None:
-        # Both exist for a reason: abandonment leaves UNSET, failure records the exception. Collapsing
-        # them makes one handler report an error for a run another reports as a clean stop.
+        # Both exist for a reason: abandonment marks the span cancelled, failure records the
+        # exception. Collapsing them records an exception nobody raised.
         source = _package_source(HOOK_BASED_TOOL_HANDLERS[name])
         assert re.search(r"def close_open_spans\(", source), (
             f"{name} lost its failure path for open spans"
@@ -678,7 +693,7 @@ class TestStreamingTeardownClosesToolSpans:
         for abandon in _function_bodies(source, "abandon_open_spans"):
             assert "fail_span" not in abandon, (
                 f"{name} has an abandon_open_spans that records an exception, so an abandoned run "
-                "reports an error nobody had. Abandonment leaves the span UNSET."
+                "reports an exception nobody raised. Abandonment marks the span cancelled."
             )
             # A wrapper delegates rather than marking the span itself, and that is still correct.
             assert "abandoned=True" in abandon or "abandon_open_spans(" in abandon, (

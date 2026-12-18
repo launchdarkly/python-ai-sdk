@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from opentelemetry.trace import StatusCode
 from pydantic import BaseModel
 
 import launchdarkly_ai_vercel_agents.graph as graph_mod
@@ -330,6 +331,23 @@ class TestNativeAgent:
         assert result["usage"] == {"input_tokens": 63, "output_tokens": 15}
 
     @pytest.mark.asyncio
+    async def test_sums_cache_tokens_across_turns_beside_the_inclusive_input(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        stream = AgentStream(text="done", input_tokens=500, output_tokens=5, turns=2)
+        for message in stream.messages:
+            message.usage.cache_read_tokens = 400
+            message.usage.cache_write_tokens = 50
+        ai_runtime.Agent.return_value.run.return_value = stream
+        result = await create_vercel_agents_handler()(CONFIG, "hello")
+        assert result["usage"] == {
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "cache_read_input_tokens": 800,
+            "cache_creation_input_tokens": 100,
+        }
+
+    @pytest.mark.asyncio
     async def test_opens_one_chat_span_per_model_turn(
         self, ai_runtime: MagicMock
     ) -> None:
@@ -442,6 +460,8 @@ class TestNativeAgent:
             await create_vercel_agents_handler()(CONFIG, "hello")
         for span in (root, model):
             span.set_attribute.assert_any_call("launchdarkly.run.cancelled", True)
+            span.set_attribute.assert_any_call("error.type", "cancelled")
+            span.set_status.assert_any_call(StatusCode.ERROR, "cancelled")
             span.end.assert_called_once()
             span.record_exception.assert_not_called()
 
@@ -461,10 +481,128 @@ class TestNativeAgent:
                 pass
         for span in (root, model):
             span.set_attribute.assert_any_call("launchdarkly.run.cancelled", True)
+            span.set_attribute.assert_any_call("error.type", "cancelled")
+            span.set_status.assert_any_call(StatusCode.ERROR, "cancelled")
             assert "launchdarkly.stream.abandoned" not in [
                 call.args[0] for call in span.set_attribute.call_args_list
             ]
             span.end.assert_called_once()
+
+
+def _turn_end(input_tokens: int, output_tokens: int) -> Any:
+    return SimpleNamespace(
+        kind="stream_end",
+        usage=SimpleNamespace(input_tokens=input_tokens, output_tokens=output_tokens),
+    )
+
+
+class _FailingStream(AgentStream):
+    """Yields its events, then raises *error* where the next event would be."""
+
+    def __init__(self, events: list[Any], error: BaseException) -> None:
+        super().__init__(events)
+        self._error = error
+
+    async def __anext__(self) -> Any:
+        if not self.events:
+            raise self._error
+        return await super().__anext__()
+
+
+def _sink() -> tuple[dict[str, Any], dict[str, Any]]:
+    from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY
+
+    sink: dict[str, Any] = {}
+    return sink, {_SPENT_USAGE_KEY: sink}
+
+
+class TestFailedAndCancelledRunsReportWhatTheySpent:
+    """A failed, cancelled or abandoned run reports the tokens its finished turns spent,
+    on the root and to config() through _report_spent_usage."""
+
+    @pytest.mark.asyncio
+    async def test_a_second_turn_failure_reports_the_first_turn(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        class RateLimitError(Exception):
+            status_code = 429
+
+        ai_runtime.Agent.return_value.run.return_value = _FailingStream(
+            [_turn_end(10, 5)], RateLimitError("slow down")
+        )
+        sink, variables = _sink()
+        root = MagicMock()
+        with (
+            patch.object(handler_mod, "start_root_span", return_value=root),
+            pytest.raises(RateLimitError),
+        ):
+            await create_vercel_agents_handler()(CONFIG, "hi", None, variables)
+        assert sink["usage"] == {"input": 10, "output": 5, "total": 15}
+        root.set_attribute.assert_any_call("gen_ai.usage.input_tokens", 10)
+        root.set_attribute.assert_any_call("error.type", "RateLimitError")
+        root.set_attribute.assert_any_call("http.response.status_code", 429)
+
+    @pytest.mark.asyncio
+    async def test_a_first_turn_failure_reports_nothing(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        ai_runtime.Agent.return_value.run.return_value = _FailingStream(
+            [], ValueError("bad")
+        )
+        sink, variables = _sink()
+        root = MagicMock()
+        with (
+            patch.object(handler_mod, "start_root_span", return_value=root),
+            pytest.raises(ValueError),
+        ):
+            await create_vercel_agents_handler()(CONFIG, "hi", None, variables)
+        assert sink == {}
+        root.set_attribute.assert_any_call("error.type", "ValueError")
+        assert "gen_ai.usage.input_tokens" not in [
+            c.args[0] for c in root.set_attribute.call_args_list
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_run_cancelled_after_its_first_turn_reports_it(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        ai_runtime.Agent.return_value.run.return_value = _FailingStream(
+            [_turn_end(7, 2)], asyncio.CancelledError()
+        )
+        sink, variables = _sink()
+        root = MagicMock()
+        with (
+            patch.object(handler_mod, "start_root_span", return_value=root),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await create_vercel_agents_handler()(CONFIG, "hi", None, variables)
+        assert sink["usage"] == {"input": 7, "output": 2, "total": 9}
+        root.set_attribute.assert_any_call("gen_ai.usage.input_tokens", 7)
+        root.set_attribute.assert_any_call("error.type", "cancelled")
+        root.end.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_an_abandoned_stream_reports_the_turns_it_completed(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        ai_runtime.Agent.return_value.run.return_value = AgentStream(
+            [_turn_end(4, 6), TextDelta("a"), TextDelta("b")]
+        )
+        sink, variables = _sink()
+        root = MagicMock()
+        with patch.object(handler_mod, "start_root_span", return_value=root):
+            stream = await create_vercel_agents_handler().stream(
+                CONFIG, "hi", None, variables
+            )
+            async for _event in stream:
+                break
+            await stream.aclose()
+        assert sink["usage"] == {"input": 4, "output": 6, "total": 10}
+        root.set_attribute.assert_any_call("launchdarkly.stream.abandoned", True)
+        root.set_attribute.assert_any_call("launchdarkly.run.cancelled", True)
+        root.set_attribute.assert_any_call("error.type", "cancelled")
+        root.set_status.assert_any_call(StatusCode.ERROR, "cancelled")
+        root.end.assert_called_once()
 
 
 class _CancelledContext:
@@ -516,3 +654,116 @@ class TestGraphWrapper:
         handlers = graph_fn.call_args.kwargs["handlers"]
         assert len(handlers) == 1
         assert handlers[0].provides_for == ("*", "agent")
+
+
+def _exported_spans() -> Any:
+    """A real TracerProvider and InMemorySpanExporter behind the handler's tracer lookup."""
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return patch.object(trace, "get_tracer", provider.get_tracer), exporter
+
+
+def _tool_spans(exporter: Any) -> dict[str, Any]:
+    return {
+        s.attributes["gen_ai.tool.name"]: s
+        for s in exporter.get_finished_spans()
+        if s.name.startswith("execute_tool")
+    }
+
+
+_GOOD_BAD_CONFIG: dict[str, Any] = {
+    **CONFIG,
+    "tools": {
+        "good": {"description": "", "parameters": {}},
+        "bad": {"description": "", "parameters": {}},
+    },
+}
+
+
+class _ToolCallingStream(AgentStream):
+    """Runs the named tools, in order, the way ``ai.Agent`` does mid-run."""
+
+    def __init__(self, runtime: MagicMock, *names: str) -> None:
+        super().__init__()
+        self._runtime = runtime
+        self._names = names
+
+    async def __anext__(self) -> Any:
+        tools = {t.name: t for t in self._runtime.Agent.call_args.kwargs["tools"]}
+        for name in self._names:
+            await tools[name].execute()
+        self._names = ()
+        return await super().__anext__()
+
+
+def _tool_calling_runtime(ai_runtime: MagicMock, *names: str) -> None:
+    # One object per tool; the fixture's shared MagicMock return would merge them.
+    ai_runtime.AgentTool = lambda _model_tool, _execute: SimpleNamespace()
+    ai_runtime.Agent.return_value.run = MagicMock(
+        return_value=_ToolCallingStream(ai_runtime, *names)
+    )
+
+
+class TestFailedToolSpanErrorType:
+    """TELEMETRY-CONTRACT.md sections 4 and 6: an ERROR tool span carries `error.type`
+    `tool_error` and no result; an OK one carries no `error.type`, and a cancelled one is `cancelled`."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["invoke", "stream"])
+    async def test_marks_only_the_failed_call(
+        self, ai_runtime: MagicMock, path: str
+    ) -> None:
+        from opentelemetry.trace import StatusCode
+
+        _tool_calling_runtime(ai_runtime, "good", "bad")
+        handlers = {
+            "good": AsyncMock(return_value="fine"),
+            "bad": AsyncMock(side_effect=RuntimeError("tool exploded")),
+        }
+        handler = create_vercel_agents_handler(capture_content=True)
+        ctx, exporter = _exported_spans()
+        with ctx, pytest.raises(RuntimeError, match="tool exploded"):
+            if path == "invoke":
+                await handler(_GOOD_BAD_CONFIG, "hello", handlers)
+            else:
+                async for _ in await handler.stream(
+                    _GOOD_BAD_CONFIG, "hello", handlers
+                ):
+                    pass
+
+        tools = _tool_spans(exporter)
+        good, bad = tools["good"], tools["bad"]
+        assert good.status.status_code is StatusCode.OK
+        assert "error.type" not in good.attributes
+        assert bad.status.status_code is StatusCode.ERROR
+        assert bad.attributes["error.type"] == "tool_error"
+        assert "gen_ai.tool.call.result" not in bad.attributes
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_tool_call_ends_cancelled(
+        self, ai_runtime: MagicMock
+    ) -> None:
+        from opentelemetry.trace import StatusCode
+
+        _tool_calling_runtime(ai_runtime, "good")
+        handler = create_vercel_agents_handler(capture_content=True)
+        ctx, exporter = _exported_spans()
+        with ctx, pytest.raises(asyncio.CancelledError):
+            await handler(
+                _GOOD_BAD_CONFIG,
+                "hello",
+                {"good": AsyncMock(side_effect=asyncio.CancelledError())},
+            )
+
+        tool = _tool_spans(exporter)["good"]
+        assert tool.status.status_code is StatusCode.ERROR
+        assert tool.attributes["launchdarkly.run.cancelled"] is True
+        assert tool.attributes["error.type"] == "cancelled"

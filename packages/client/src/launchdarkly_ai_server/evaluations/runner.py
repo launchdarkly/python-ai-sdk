@@ -1038,6 +1038,12 @@ class EvaluationsRunner:
                     "inputTokens": normalized_usage["input"],
                     "outputTokens": normalized_usage["output"],
                 }
+                if "input_details" in normalized_usage:
+                    details = normalized_usage["input_details"]
+                    generated["usage"]["cacheReadInputTokens"] = details["cache_read"]
+                    generated["usage"]["cacheCreationInputTokens"] = details[
+                        "cache_creation"
+                    ]
             content_hash = hashlib.sha256(
                 canonical_json(generated).encode()
             ).hexdigest()

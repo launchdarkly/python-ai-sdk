@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.1.0](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-claude-agents-1.0.1...launchdarkly-ai-claude-agents-1.1.0) (2026-12-17)
+
+
+### Features
+
+* **client:** report cancelled calls and the tokens a failed call spent ([#352](https://github.com/launchdarkly/python-ai-sdk/issues/352)) ([0289a92](https://github.com/launchdarkly/python-ai-sdk/commit/0289a9214425f5e287bd39ebd8cec7b29a1e5a1f))
+* **shadow-requests:** promote shadow requests to core config() ([#346](https://github.com/launchdarkly/python-ai-sdk/issues/346)) ([e6aa573](https://github.com/launchdarkly/python-ai-sdk/commit/e6aa573f2da86c3967c3e4369f7152cbad16edd3))
+
+
+### Bug Fixes
+
+* **ai:** raise the ai-server floor, document opencode timeout and failure tracking ([#353](https://github.com/launchdarkly/python-ai-sdk/issues/353)) ([e1ca18e](https://github.com/launchdarkly/python-ai-sdk/commit/e1ca18efe061b7f1ed199d383ff1833c5c994769))
+* **client:** write tool span payloads as compact UTF-8 JSON ([#317](https://github.com/launchdarkly/python-ai-sdk/issues/317)) ([d9a40a4](https://github.com/launchdarkly/python-ai-sdk/commit/d9a40a4fa8f916adb5f6bdc1bf49ec955de20a3c))
+* mark failed tool spans with error.type tool_error ([#319](https://github.com/launchdarkly/python-ai-sdk/issues/319)) ([ae10821](https://github.com/launchdarkly/python-ai-sdk/commit/ae108218d2ec7c1fa68b23e08a38173735076f09))
+* track each native graph node under its own run id ([#345](https://github.com/launchdarkly/python-ai-sdk/issues/345)) ([b37b7f2](https://github.com/launchdarkly/python-ai-sdk/commit/b37b7f2def5937d6d95334aaa54f716b02f955d7))
+
 ## [1.0.1](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-claude-agents-1.0.0...launchdarkly-ai-claude-agents-1.0.1) (2026-11-12)
 
 
