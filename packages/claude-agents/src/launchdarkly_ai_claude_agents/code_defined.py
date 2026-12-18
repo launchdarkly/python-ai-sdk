@@ -1054,7 +1054,10 @@ class _ResolvedClaudeHooks:
         self, input_data: Any, tool_use_id: str | None, context: Any
     ) -> dict[str, Any]:
         try:
-            state = self._runs.pop(_hook_key(input_data), None)
+            key = _hook_key(input_data)
+            # A run the next prompt parked is claimed too: its own Stop may come after
+            # that prompt, and its late turns count on it.
+            state = self._runs.pop(key, None) or self._take_parked(key)
             if state is None or state.run.ended:
                 return {}
             await self._await_earlier(state.session_id, state)

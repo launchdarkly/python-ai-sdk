@@ -1619,6 +1619,51 @@ class TestSupersededGrace:
         await asyncio.sleep(0.4)  # past it
         assert _names(client).count("$ld:ai:generation:error") == 1
 
+    async def test_a_late_stop_claims_the_parked_run_and_counts_its_late_turn(
+        self, tmp_path: Path, exporter: InMemorySpanExporter
+    ) -> None:
+        client = _client(_variation())
+        options = await _resolve()
+        hooks = options.hooks["Stop"][-1].hooks[0].__self__
+        session = Session(options, tmp_path)
+        await session.prompt("first", prompt_id="p1")
+        await session.prompt("second", prompt_id="p2")
+        assert len(hooks._parked) == 1
+        session.write(_assistant("msg_late", _text("first answer")))
+        session.prompt_id = "p1"
+        await session.stop("first answer")
+        await _settle()
+        names = _names(client)
+        assert names.count("$ld:ai:generation:success") == 1
+        assert "run_unfinished" not in str(
+            [s.attributes.get("error.type") for s in exporter.get_finished_spans()]
+        )
+        assert hooks._parked == {}
+        first = next(
+            r
+            for r in _by_name(exporter.get_finished_spans(), "invoke_agent")
+            if r.status.status_code.name == "OK"
+        )
+        assert first.status.status_code.name == "OK"
+        assert len(_by_name(exporter.get_finished_spans(), "chat ")) == 1
+
+    async def test_a_stop_after_the_grace_does_not_end_the_run_twice(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(module, "_SUPERSEDED_GRACE_S", 0.1)
+        client = _client(_variation())
+        session = Session(await _resolve(), tmp_path)
+        await session.prompt("first", prompt_id="p1")
+        await session.prompt("second", prompt_id="p2")
+        await asyncio.sleep(0.3)  # the grace ended run 1 unfinished
+        assert _names(client).count("$ld:ai:generation:error") == 1
+        session.prompt_id = "p1"
+        await session.stop("first answer")
+        await _settle()
+        names = _names(client)
+        assert names.count("$ld:ai:generation:error") == 1
+        assert "$ld:ai:generation:success" not in names
+
     async def test_shutdown_during_the_grace_ends_the_parked_run_cleanly(
         self, tmp_path: Path, exporter: InMemorySpanExporter
     ) -> None:
