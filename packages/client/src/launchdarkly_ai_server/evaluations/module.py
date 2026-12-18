@@ -522,43 +522,40 @@ class EvaluationsModule:
 
         emit_lock = asyncio.Lock()
 
-        async def finish_row(generated: dict[str, Any]) -> None:
+        emit_args: dict[str, Any] = {
+            "project_key": self._project_key,
+            "evaluation": evaluation,
+            "evaluation_run": evaluation_run,
+            "dataset": dataset_ref,
+        }
+
+        async def count_and_flush(queued: int) -> None:
             nonlocal events_since_flush
+            events_since_flush += queued
+            if events_since_flush >= _EVENT_FLUSH_BOUND:
+                events_since_flush = 0
+                await flush_events()
+
+        async def finish_row(generated: dict[str, Any]) -> None:
             async with emit_lock:
                 self._runner._emit_generation_events(
-                    client,
-                    project_key=self._project_key,
-                    evaluation=evaluation,
-                    evaluation_run=evaluation_run,
-                    dataset=dataset_ref,
-                    results=[generated],
+                    client, results=[generated], **emit_args
                 )
-                events_since_flush += 1
-                if events_since_flush >= _EVENT_FLUSH_BOUND:
-                    events_since_flush = 0
-                    await flush_events()
+                await count_and_flush(1)
             criterion_results = (
                 await score_row(generated) if score_row is not None else []
             )
             async with emit_lock:
                 try:
                     self._runner._emit_evaluation_events(
-                        client,
-                        project_key=self._project_key,
-                        evaluation=evaluation,
-                        evaluation_run=evaluation_run,
-                        dataset=dataset_ref,
-                        results=criterion_results,
+                        client, results=criterion_results, **emit_args
                     )
                 except EvaluationsError as error:
                     emit_failures.append(str(error))
-                events_since_flush += len(criterion_results)
                 row_span = row_spans.pop(generated["row_index"], None)
                 if row_span is not None:
                     row_span.end()
-                if events_since_flush >= _EVENT_FLUSH_BOUND:
-                    events_since_flush = 0
-                    await flush_events()
+                await count_and_flush(len(criterion_results))
 
         try:
             await self._runner._run_rows(
@@ -583,9 +580,7 @@ class EvaluationsModule:
                     row_span.end()
             finally:
                 try:
-                    flush_result = client.flush()
-                    if inspect.isawaitable(flush_result):
-                        await flush_result
+                    await flush_events()
                 finally:
                     _flush_tracer_provider()
         summary = await self._poll_summary_until_terminal(

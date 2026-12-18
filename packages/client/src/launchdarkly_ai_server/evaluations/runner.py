@@ -1378,26 +1378,6 @@ class EvaluationsRunner:
 
         return score_row
 
-    async def _run_criteria_for_results(
-        self,
-        rows: list[dict[str, Any]],
-        criteria: list[Criterion],
-        resolved_judges: Mapping[str, JudgeExecution],
-        concurrency: int,
-        *,
-        evaluation_run_id: str,
-        row_spans: Mapping[int, Any] | None = None,
-    ) -> list[dict[str, Any]]:
-        score_row = self._row_criteria_scorer(
-            criteria,
-            resolved_judges,
-            concurrency,
-            evaluation_run_id=evaluation_run_id,
-            row_spans=row_spans,
-        )
-        per_row = await asyncio.gather(*(score_row(row) for row in rows))
-        return [event for events in per_row for event in events]
-
     def _emit_evaluation_events(
         self,
         client: Any,
