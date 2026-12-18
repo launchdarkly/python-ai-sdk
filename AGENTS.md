@@ -105,8 +105,9 @@ failing the call.
 Public names are exported from the package root through `__init__.py` and listed
 in `__all__`. A feature may be a subpackage (`evaluations/`) that the root
 re-exports. Experimental features are submodules of
-`launchdarkly_ai_server.experimental` (`experimental.shadow_requests`), never
-re-exported from the root. The public modules are the ones with an API report;
+`launchdarkly_ai_server.experimental`, never re-exported from the root (none is
+experimental at the moment; `experimental.shadow_requests` only holds deprecated
+wrappers around the core shadow API). The public modules are the ones with an API report;
 other modules are internal, and helpers inside a public module have a leading
 underscore.
 A public module's `__all__` lists nothing that is not supported API.
