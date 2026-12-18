@@ -920,6 +920,45 @@ async def test_a_node_resolved_before_the_store_initializes_runs_with_its_skill_
     assert len([w for w in _warnings(caplog) if "unavailable" in w]) == 1
 
 
+async def test_a_store_that_becomes_ready_during_a_merge_is_not_cached_as_ready(
+    mock_ld_client: Any,
+) -> None:
+    """The readiness recorded with a cached merge is the one sampled before the
+    merge ran. A store that turns ready while the merge is reading — its first
+    answer still empty — must not leave that empty merge cached as ready: the
+    next run re-merges and offers the skill's tools."""
+    store = _store(_envelope("s", tools=[_tool("t")]))
+    real_get = store.get_object
+    calls: list[str] = []
+
+    def flipping_get(kind: str, key: str, version: int | None = None) -> Any:
+        # The first answer predates the initial data; from the second on the
+        # store holds the skill, and reports itself initialized from the first
+        # call on.
+        calls.append(key)
+        if len(calls) == 1:
+            return None
+        return real_get(kind, key, version)
+
+    store.get_object = flipping_get  # type: ignore[method-assign]
+    store.is_initialized = lambda: bool(calls)  # type: ignore[attr-defined]
+    set_skill_store(store)
+
+    async def variation(key: str, ctx: Any, default: Any) -> Any:
+        if key == "graph-key":
+            return {"root": "root", "edges": {"root": []}}
+        return _variation(skills=[_ref("s")])
+
+    mock_ld_client.variation = AsyncMock(side_effect=variation)
+    seen: list[tuple[Any, dict[str, Any]]] = []
+    definition = await resolve_graph(
+        "graph-key", context=CONTEXT, handlers=[_capturing_handler(seen)]
+    )
+    assert definition.root is not None
+    await definition.run_node(definition.root, "hi")
+    assert "t" in seen[0][0]["tools"]
+
+
 async def test_a_malformed_skills_field_on_config_and_a_graph_node(
     mock_ld_client: Any,
     caplog: pytest.LogCaptureFixture,

@@ -221,11 +221,14 @@ async def _build_graph(
         for node_key in all_keys:
             variation = await extract_variation(node_key, context)
             node_config: AiConfigRep = variation["config"]
+            # Sampled before the merge: a store that turns ready while the merge
+            # reads must not leave an empty merge cached as ready.
+            ready = _skills_ready()
             merged_config = _config_with_skill_tools(node_key, node_config)
             node_run_configs[node_key] = (
                 copy.deepcopy(node_config),
                 merged_config,
-                _skills_ready(),
+                ready,
             )
             node_meta: VariationMeta = variation["meta"]
             node_values[node_key] = variation.get("value")
@@ -288,8 +291,9 @@ async def _build_graph(
         ):
             if cached[2] == _skills_ready():
                 return cached[1]
+            ready = _skills_ready()
             merged = _config_with_skill_tools(node.key, node.config)
-            node_run_configs[node.key] = (cached[0], merged, _skills_ready())
+            node_run_configs[node.key] = (cached[0], merged, ready)
             return merged
         return _config_with_skill_tools(node.key, node.config)
 
