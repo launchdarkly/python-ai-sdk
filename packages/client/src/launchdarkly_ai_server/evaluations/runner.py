@@ -62,6 +62,7 @@ from .events import (
     LDJudgeCriterionEventPayload,
     TokenUsage,
 )
+from .github import evaluation_run_create_body
 from .spans import (
     bind_evaluation_row,
     capture_for_call,
@@ -751,9 +752,7 @@ class EvaluationsRunner:
         path = (
             f"projects/{segment(project_key)}/evaluations/{segment(evaluation_id)}/runs"
         )
-        body: dict[str, Any] = {"source": "api"}
-        if dataset_id is not None:
-            body["datasetId"] = dataset_id
+        body = evaluation_run_create_body(dataset_id=dataset_id)
         raw = require_mapping(
             self._api.post(path, body=body),
             description="evaluation run",

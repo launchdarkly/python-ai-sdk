@@ -44,7 +44,11 @@ from .evaluations import (
     Judge,
     RunSummary,
     Scorer,
+    SweepCandidate,
+    SweepCandidateResult,
     init_evaluations,
+    make_run_key,
+    run_sweep,
 )
 from .graph import GraphInstance, graph, resolve_graph
 from .graph import _graph as _graph
@@ -362,6 +366,11 @@ __all__ = [  # noqa: RUF022
     "RunSummary",
     "CriterionSummary",
     "EvaluationsError",
+    # Evaluations from Code: model-selector sweep
+    "make_run_key",
+    "run_sweep",
+    "SweepCandidate",
+    "SweepCandidateResult",
 ]
 
 register_ai_sdk_package("launchdarkly-ai-server", __version__)
