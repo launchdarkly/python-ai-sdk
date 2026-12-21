@@ -108,6 +108,7 @@ logger = logging.getLogger(__name__)
 _GOOGLE_PROVIDERS = frozenset(
     {"google", "gemini", "vertex", "google-genai", "gcp.gemini"}
 )
+_AGENT_NAME = "agent"
 _APP_NAME = "launchdarkly"
 
 _warned_native_keys: set[str] = set()
@@ -629,7 +630,7 @@ async def _open_run(
         location=location,
     )
     agent_kwargs: dict[str, Any] = {
-        "name": "agent",
+        "name": _AGENT_NAME,
         "model": resolved,
         "instruction": instruction,
         "tools": _tools(cfg, tool_handlers),
@@ -648,7 +649,9 @@ async def _open_run(
     )
     turns = _config_turns(cfg, variables) + list(history or [])
     for content in _history_contents(turns):
-        await runner.session_service.append_event(session, _session_event(content))
+        await runner.session_service.append_event(
+            session, _session_event(content, _AGENT_NAME)
+        )
     return runner, session, user_id
 
 
@@ -959,8 +962,11 @@ def _user_message(user_input: str | None) -> Any:
     return _content("user", [_text_part(user_input or "")])
 
 
-def _session_event(content: Any) -> Any:
-    author = getattr(content, "role", None) or "user"
+def _session_event(content: Any, agent_name: str) -> Any:
+    """A seeded turn. Model turns are authored by the agent itself: ADK rewrites an event from
+    any other author into a "For context:" user turn, so the model would not see it as its own."""
+    role = getattr(content, "role", None) or "user"
+    author = agent_name if role == "model" else role
     if Event is not None:
         try:
             return Event(author=author, content=content)

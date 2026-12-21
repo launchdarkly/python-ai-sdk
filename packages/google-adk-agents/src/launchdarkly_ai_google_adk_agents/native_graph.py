@@ -551,7 +551,9 @@ async def _run_agent(
     session = await runner.session_service.create_session(app_name=_APP, user_id="user")
     if history:
         for content in _history_contents(history):
-            await runner.session_service.append_event(session, _session_event(content))
+            await runner.session_service.append_event(
+                session, _session_event(content, agent.name)
+            )
     output = ""
     adk_error: AdkErrorEvent | None = None
     async for event in suppressed(

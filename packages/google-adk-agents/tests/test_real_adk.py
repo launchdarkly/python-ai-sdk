@@ -163,3 +163,48 @@ async def test_streaming_run_exports_no_adk_spans() -> None:
     events = [event async for event in stream]
     assert events[-1]["type"] == "done"
     _assert_one_tree()
+
+
+HISTORY = [
+    {"role": "user", "content": "What is the capital of France?"},
+    {"role": "assistant", "content": "Paris."},
+]
+
+
+def _assert_assistant_turn_is_the_models_own(llm: ScriptedLlm) -> None:
+    contents = llm.requests[0].contents
+    assert [(c.role, c.parts[0].text) for c in contents][:3] == [
+        ("user", "What is the capital of France?"),
+        ("model", "Paris."),
+        ("user", "And its population?"),
+    ]
+    assert not any(
+        "For context:" in (p.text or "") for c in contents for p in c.parts or []
+    )
+
+
+async def test_handler_seeded_assistant_turn_stays_a_model_turn() -> None:
+    llm = ScriptedLlm()
+    handler = _create_google_adk_agents_handler(model=llm)
+    await handler({**CONFIG, "tools": {}}, "And its population?", None, None, HISTORY)
+    _assert_assistant_turn_is_the_models_own(llm)
+
+
+async def test_graph_seeded_assistant_turn_stays_a_model_turn() -> None:
+    llm = ScriptedLlm()
+    node = SimpleNamespace(
+        key="root",
+        config={**CONFIG, "tools": {}},
+        meta={"variationKey": "v1", "version": 1},
+        edges=[],
+        is_terminal=True,
+    )
+    graph = SimpleNamespace(enabled=True, key="g", root=node, get_node=lambda k: node)
+
+    async def resolved() -> Any:
+        return graph
+
+    await to_adk_agents(resolved(), {"model": llm}).invoke(
+        "And its population?", history=HISTORY
+    )
+    _assert_assistant_turn_is_the_models_own(llm)
