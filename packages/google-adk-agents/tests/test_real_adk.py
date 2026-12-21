@@ -243,3 +243,66 @@ def test_explicit_vertex_opt_in_still_uses_vertex() -> None:
         location="us-central1",
     )
     assert model.api_client.vertexai is True
+
+
+async def test_thinking_tokens_count_as_output_on_the_run_and_the_chat_span() -> None:
+    llm = ScriptedLlm(
+        usage=types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=10,
+            candidates_token_count=5,
+            thoughts_token_count=20,
+            total_token_count=35,
+        )
+    )
+    handler = _create_google_adk_agents_handler(model=llm)
+    result = await handler({**CONFIG, "tools": {}}, "hi")
+    assert result["usage"] == {"input": 10, "output": 25, "total": 35}
+    chat = next(s for s in _EXPORTER.get_finished_spans() if s.name.startswith("chat "))
+    assert chat.attributes["gen_ai.usage.output_tokens"] == 25
+
+
+THINKING = types.GenerateContentResponseUsageMetadata(
+    prompt_token_count=10,
+    candidates_token_count=5,
+    thoughts_token_count=20,
+    total_token_count=35,
+)
+
+
+async def test_thinking_tokens_count_as_output_when_streaming() -> None:
+    handler = _create_google_adk_agents_handler(model=ScriptedLlm(usage=THINKING))
+    stream = await handler.stream({**CONFIG, "tools": {}}, "hi")
+    events = [event async for event in stream]
+    assert events[-1]["usage"] == {"input": 10, "output": 25, "total": 35}
+
+
+async def test_thinking_tokens_count_in_graph_node_and_graph_totals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
+
+    import launchdarkly_ai_google_adk_agents.native_graph as native_mod
+
+    tracker = MagicMock()
+    monkeypatch.setattr(native_mod, "get_client", lambda: tracker)
+    monkeypatch.setattr(native_mod, "to_ld_context", lambda client, ctx: ctx)
+    node = SimpleNamespace(
+        key="root",
+        config={**CONFIG, "tools": {}},
+        meta={"variationKey": "v1", "version": 1},
+        edges=[],
+        is_terminal=True,
+    )
+    graph = SimpleNamespace(enabled=True, key="g", root=node, get_node=lambda k: node)
+
+    async def resolved() -> Any:
+        return graph
+
+    result = await to_adk_agents(
+        resolved(),
+        {"model": ScriptedLlm(usage=THINKING), "context": {"kind": "user", "key": "u"}},
+    ).invoke("hi")
+    assert result["usage"] == {"input": 10, "output": 25, "total": 35}
+    tracked = {c.args[0]: c.args[3] for c in tracker.track.call_args_list}
+    assert tracked["$ld:ai:tokens:output"] == 25
+    assert tracked["$ld:ai:tokens:input"] == 10

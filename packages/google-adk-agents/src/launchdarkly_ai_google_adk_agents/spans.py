@@ -190,15 +190,20 @@ def abandon_open_spans(spans: list[Any], ended: set[int] | None = None) -> None:
 
 
 def usage_counts(metadata: Any) -> tuple[int, int, int]:
-    """ADK ``usage_metadata`` as ``(input, output, total)``. Missing metadata is zeros."""
+    """ADK ``usage_metadata`` as ``(input, output, total)``. Missing metadata is zeros.
+
+    Thinking tokens are billed as output, so ``output`` is candidates plus thoughts.
+    """
     if metadata is None:
         return 0, 0, 0
     prompt = _field(metadata, "prompt_token_count", "promptTokenCount")
     candidates = _field(metadata, "candidates_token_count", "candidatesTokenCount")
+    thoughts = _field(metadata, "thoughts_token_count", "thoughtsTokenCount")
+    output = candidates + thoughts
     total = _field(metadata, "total_token_count", "totalTokenCount")
-    if total == 0 and (prompt or candidates):
-        total = prompt + candidates
-    return prompt, candidates, total
+    if total == 0 and (prompt or output):
+        total = prompt + output
+    return prompt, output, total
 
 
 def _field(metadata: Any, *keys: str) -> int:

@@ -115,3 +115,22 @@ class TestFinishReason:
 
     def test_missing_reason_writes_nothing(self) -> None:
         assert spans_mod.finish_reason_of(SimpleNamespace()) is None
+
+
+def test_usage_counts_include_thinking_tokens_in_output() -> None:
+    metadata = {
+        "prompt_token_count": 10,
+        "candidates_token_count": 5,
+        "thoughts_token_count": 20,
+        "total_token_count": 35,
+    }
+    assert spans_mod.usage_counts(metadata) == (10, 25, 35)
+
+
+def test_usage_counts_total_fallback_includes_thinking_tokens() -> None:
+    metadata = {
+        "promptTokenCount": 10,
+        "candidatesTokenCount": 5,
+        "thoughtsTokenCount": 20,
+    }
+    assert spans_mod.usage_counts(metadata) == (10, 25, 35)
