@@ -93,7 +93,7 @@ def _to_neutral_history(
     messages: list[Any],
     ai_message: Any,
     human_message: Any,
-    tool_keys: Mapping[str, str] | None = None,
+    tool_keys_by_message_id: Mapping[str, Mapping[str, str]] | None = None,
 ) -> list[Any]:
     """Rewrite the history a node finds when it is entered as provider-neutral
     text, so a target on another provider never sees the previous node's tool
@@ -101,7 +101,8 @@ def _to_neutral_history(
     out: list[Any] = []
     calls: list[dict[str, Any]] = []
     results: list[Any] = []
-    keys = tool_keys or {}
+    keys: Mapping[str, str] = {}
+    keys_by_message_id = tool_keys_by_message_id or {}
 
     def _flush() -> None:
         if not results:
@@ -112,7 +113,7 @@ def _to_neutral_history(
             i = order.get(r.tool_call_id)
             name = calls[i]["name"] if i is not None else getattr(r, "name", "") or ""
             lines.append(
-                f"[Tool result] {keys.get(r.tool_call_id, name)}: {_content_text(r.content)}"
+                f"[Tool result] {keys.get(name, name)}: {_content_text(r.content)}"
             )
         out.append(human_message("\n".join(lines)))
         results.clear()
@@ -123,14 +124,17 @@ def _to_neutral_history(
             continue
         _flush()
         if m.type not in _AI_TYPES:
+            calls = []
+            keys = {}
             out.append(m)
             continue
         calls = list(getattr(m, "tool_calls", None) or [])
+        keys = keys_by_message_id.get(m.id or "", {})
         text = _content_text(m.content)
         lines = [text] if text else []
         lines += [
             "[Tool call] {} {}".format(
-                keys.get(c.get("id", ""), c["name"]),
+                keys.get(c["name"], c["name"]),
                 json.dumps(
                     c.get("args") or {}, separators=(",", ":"), ensure_ascii=False
                 ),
@@ -324,7 +328,7 @@ def to_lang_graph(
                     },
                 )
             path: list[str] = []
-            tool_keys_by_call_id: dict[str, str] = {}
+            tool_keys_by_message_id: dict[str, Mapping[str, str]] = {}
             total_usage = {"input": 0, "output": 0, "total": 0}
             edges_from = def_obj.edges_from
 
@@ -481,7 +485,7 @@ def to_lang_graph(
                             state_messages[: routing["start"]],
                             AIMessage,
                             HumanMessage,
-                            tool_keys_by_call_id,
+                            tool_keys_by_message_id,
                         ),
                         *state_messages[routing["start"] :],
                     ]
@@ -505,13 +509,17 @@ def to_lang_graph(
                         usage = _extract_usage(result_msg)
                         spent = usage
                         tool_calls = getattr(result_msg, "tool_calls", None) or []
-                        for call in tool_calls:
-                            call_id, call_name = call.get("id"), call.get("name")
-                            if call_id:
-                                if call_name in tool_keys:
-                                    tool_keys_by_call_id[call_id] = tool_keys[call_name]
-                                else:
-                                    tool_keys_by_call_id.pop(call_id, None)
+                        aliased_calls = [
+                            call for call in tool_calls if call.get("name") in tool_keys
+                        ]
+                        if aliased_calls:
+                            result_msg.id = result_msg.id or str(uuid.uuid4())
+                            tool_keys_by_message_id[result_msg.id] = tool_keys
+                            for call in aliased_calls:
+                                if not call.get("id"):
+                                    call["id"] = str(uuid.uuid4())
+                        elif result_msg.id:
+                            tool_keys_by_message_id.pop(result_msg.id, None)
                         routing["first"] = next(
                             (
                                 tc.get("id")

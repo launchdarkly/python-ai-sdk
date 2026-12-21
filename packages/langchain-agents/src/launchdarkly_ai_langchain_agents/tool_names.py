@@ -15,11 +15,9 @@ def nova_tool_aliases(
     *,
     names: Collection[str] | None = None,
 ) -> dict[str, str]:
-    if config.get("provider", {}).get(
-        "name", ""
-    ).lower() != "bedrock" or not _NOVA_MODEL.search(
-        config.get("model", {}).get("name", "")
-    ):
+    provider = (config.get("provider") or {}).get("name") or ""
+    model = (config.get("model") or {}).get("name") or ""
+    if provider.lower() != "bedrock" or not _NOVA_MODEL.search(model):
         return {}
 
     keys = set(names if names is not None else config.get("tools") or {})

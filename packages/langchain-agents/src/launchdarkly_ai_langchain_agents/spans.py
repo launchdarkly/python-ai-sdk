@@ -62,7 +62,7 @@ TRACER_NAME = "@launchdarkly/ai-langchain-agents"
 
 
 def model_name(config: AiConfigRep) -> str:
-    return str(config.get("model", {}).get("name", ""))
+    return str((config.get("model") or {}).get("name") or "")
 
 
 def serving_provider(config: AiConfigRep) -> str:

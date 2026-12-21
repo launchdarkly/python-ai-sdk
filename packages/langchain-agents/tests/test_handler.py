@@ -941,6 +941,35 @@ class TestSpanTree:
         assert '"get_slots_2"' not in chat_output
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        ("provider", "model"),
+        [
+            (None, {"name": "gpt-4o"}),
+            ({"name": None}, {"name": "gpt-4o"}),
+            ({"name": "Bedrock"}, None),
+            ({"name": "Bedrock"}, {"name": None}),
+        ],
+    )
+    async def test_null_model_metadata_does_not_interrupt_the_run(
+        self, stream: bool, provider: Any, model: Any
+    ) -> None:
+        config = _make_config(provider=provider, model=model)
+        llm = _FakeToolModel(replies=[_ai_message("done")])
+        handler = create_langchain_agents_handler(llm)
+        ctx, rec = _recording()
+        with ctx:
+            if stream:
+                events = [event async for event in await handler.stream(config, "q")]
+                assert any(
+                    event["type"] == "TEXT_MESSAGE_CONTENT" and event["delta"] == "done"
+                    for event in events
+                )
+            else:
+                assert (await handler(config, "q"))["output"] == "done"
+        assert rec.root.ended == 1
+
+    @pytest.mark.asyncio
     async def test_tool_spans_are_siblings_of_chat_not_children(self) -> None:
         ctx, rec = _recording()
         llm = _FakeToolModel(

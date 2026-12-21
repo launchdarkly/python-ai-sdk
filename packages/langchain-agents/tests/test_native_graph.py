@@ -1857,7 +1857,10 @@ class TestNativeHandoffRealStateGraph:
         assert graph_run_id not in {first, leaf, reentry}
 
     @pytest.mark.asyncio
-    async def test_nova_alias_does_not_collide_with_a_handoff(self) -> None:
+    @pytest.mark.parametrize("call_id", ["lookup", "handoff", None])
+    async def test_nova_alias_does_not_collide_with_a_handoff(
+        self, call_id: str | None
+    ) -> None:
         from langchain_core.messages import AIMessage
 
         key = "transfer-to-butler"
@@ -1873,7 +1876,12 @@ class TestNativeHandoffRealStateGraph:
         factory, models = _scripted_models(
             {
                 "router": [
-                    _tool_call_msg(("transfer_to_butler_2", "lookup")),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {"name": "transfer_to_butler_2", "args": {}, "id": call_id}
+                        ],
+                    ),
                     _tool_call_msg(("transfer_to_butler", "handoff")),
                 ],
                 "butler": [AIMessage(content="answer")],
@@ -1894,6 +1902,11 @@ class TestNativeHandoffRealStateGraph:
         assert ("human", "[Tool result] transfer-to-butler: clue") in _sent(
             models["butler"]
         )
+        assert ("ai", "[Tool call] transfer_to_butler {}") in _sent(models["butler"])
+        assert (
+            "human",
+            "[Tool result] transfer_to_butler: Handed off to butler.",
+        ) in _sent(models["butler"])
 
     @pytest.mark.asyncio
     async def test_own_tool_loop_stays_native(self) -> None:

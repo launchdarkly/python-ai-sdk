@@ -893,6 +893,8 @@ def _create_langchain_agents_handler(
         th = tool_handlers or {}
         vs = variables or {}
 
+        aliases = nova_tool_aliases(config)
+        tool_keys = {alias: key for key, alias in aliases.items()}
         span = start_root_span(config, vs, capture_content=capture_content)
         parent = parent_context_of(span)
         # Cleared by whichever path ends the root, so the `finally` below can tell an open root
@@ -909,8 +911,6 @@ def _create_langchain_agents_handler(
 
         initial_messages = _build_initial_messages(config, user_input, vs, history)
 
-        aliases = nova_tool_aliases(config)
-        tool_keys = {alias: key for key, alias in aliases.items()}
         span_callbacks = build_span_callbacks(
             config,
             parent,
@@ -1060,14 +1060,14 @@ async def _stream_gen(
     """
     import importlib
 
+    aliases = nova_tool_aliases(config)
+    tool_keys = {alias: key for key, alias in aliases.items()}
     span = start_root_span(config, variables, capture_content=capture_content)
     parent = parent_context_of(span)
 
     system_prompt = _extract_system_prompt(config, variables)
     initial_messages = _build_initial_messages(config, user_input, variables, history)
 
-    aliases = nova_tool_aliases(config)
-    tool_keys = {alias: key for key, alias in aliases.items()}
     span_callbacks = build_span_callbacks(
         config,
         parent,
