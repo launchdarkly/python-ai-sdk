@@ -726,15 +726,19 @@ def _resolve_model(
                 "Non-Gemini models require LiteLLM (install google-adk[extensions])"
             )
         return LiteLlm(model=model_id)
-    client_kwargs: dict[str, Any] = {}
     if use_vertexai:
-        client_kwargs = {"vertexai": True, "project": project, "location": location}
-    elif api_key:
-        client_kwargs = {"api_key": api_key}
+        client_kwargs: dict[str, Any] = {
+            "vertexai": True,
+            "project": project,
+            "location": location,
+        }
+    else:
+        # Pinned so GOOGLE_GENAI_USE_VERTEXAI in the environment cannot move the client to Vertex.
+        client_kwargs = {"vertexai": False}
+        if api_key:
+            client_kwargs["api_key"] = api_key
     require_adk(Gemini)
-    if client_kwargs:
-        return Gemini(model=name, client_kwargs=client_kwargs)
-    return Gemini(model=name)
+    return Gemini(model=name, client_kwargs=client_kwargs)
 
 
 def _sse_run_config() -> Any:

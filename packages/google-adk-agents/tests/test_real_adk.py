@@ -208,3 +208,38 @@ async def test_graph_seeded_assistant_turn_stays_a_model_turn() -> None:
         "And its population?", history=HISTORY
     )
     _assert_assistant_turn_is_the_models_own(llm)
+
+
+@pytest.mark.parametrize("api_key", [None, "an-api-key"])
+def test_default_path_stays_on_the_gemini_api_when_the_vertex_env_is_set(
+    monkeypatch: pytest.MonkeyPatch, api_key: str | None
+) -> None:
+    from launchdarkly_ai_google_adk_agents.handler import _resolve_model
+
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "p")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+    monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
+    model = _resolve_model(
+        CONFIG,
+        None,
+        api_key=api_key,
+        use_vertexai=False,
+        project=None,
+        location=None,
+    )
+    assert model.api_client.vertexai is False
+
+
+def test_explicit_vertex_opt_in_still_uses_vertex() -> None:
+    from launchdarkly_ai_google_adk_agents.handler import _resolve_model
+
+    model = _resolve_model(
+        CONFIG,
+        None,
+        api_key=None,
+        use_vertexai=True,
+        project="p",
+        location="us-central1",
+    )
+    assert model.api_client.vertexai is True
