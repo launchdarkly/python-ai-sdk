@@ -28,6 +28,7 @@ from launchdarkly_ai_server.lifecycle import effective_capture_content
 from launchdarkly_ai_server.utils import make_graph_track_data
 
 from . import spans as spanlib
+from ._adk_tracing import suppressed
 from ._version import PACKAGE_NAME, __version__
 from .handler import (
     AdkErrorEvent,
@@ -553,10 +554,12 @@ async def _run_agent(
             await runner.session_service.append_event(session, _session_event(content))
     output = ""
     adk_error: AdkErrorEvent | None = None
-    async for event in runner.run_async(
-        user_id="user",
-        session_id=session.id,
-        new_message=_user_message(user_input),
+    async for event in suppressed(
+        runner.run_async(
+            user_id="user",
+            session_id=session.id,
+            new_message=_user_message(user_input),
+        )
     ):
         if getattr(event, "partial", False):
             continue

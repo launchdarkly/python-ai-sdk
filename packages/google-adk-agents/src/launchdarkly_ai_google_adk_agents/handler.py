@@ -44,6 +44,7 @@ from launchdarkly_ai_server.parameter_forwarding import select_forwarded_paramet
 from launchdarkly_ai_server.utils import model_parameters
 
 from . import spans as spanlib
+from ._adk_tracing import suppressed
 from ._version import PACKAGE_NAME, __version__
 
 #: ``GenerateContentConfig`` generation settings this handler takes from ``model.parameters``.
@@ -438,11 +439,13 @@ def _create_google_adk_agents_handler(
             output = ""
             turn_had_partials = False
             adk_error: AdkErrorEvent | None = None
-            async for event in runner.run_async(
-                user_id=user_id,
-                session_id=session.id,
-                new_message=_user_message(user_input),
-                run_config=_sse_run_config(),
+            async for event in suppressed(
+                runner.run_async(
+                    user_id=user_id,
+                    session_id=session.id,
+                    new_message=_user_message(user_input),
+                    run_config=_sse_run_config(),
+                )
             ):
                 text = event_text(event)
                 if getattr(event, "partial", False):
@@ -580,10 +583,12 @@ async def _execute(
     )
     output = ""
     adk_error: AdkErrorEvent | None = None
-    async for event in runner.run_async(
-        user_id=user_id,
-        session_id=session.id,
-        new_message=_user_message(user_input),
+    async for event in suppressed(
+        runner.run_async(
+            user_id=user_id,
+            session_id=session.id,
+            new_message=_user_message(user_input),
+        )
     ):
         if getattr(event, "partial", False):
             continue

@@ -1,0 +1,165 @@
+"""Tests that drive a real google-adk runner with a stub model and an in-memory exporter.
+
+google-adk is not a declared dependency of this workspace (see pyproject.toml), so the whole
+module is skipped where it is not installed. No test opens a network connection.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncGenerator
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+pytest.importorskip("google.adk")
+
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_response import LlmResponse
+from google.genai import types
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
+
+from launchdarkly_ai_google_adk_agents.handler import (
+    _create_google_adk_agents_handler,
+)
+from launchdarkly_ai_google_adk_agents.native_graph import to_adk_agents
+
+_EXPORTER = InMemorySpanExporter()
+_PROVIDER = TracerProvider()
+_PROVIDER.add_span_processor(SimpleSpanProcessor(_EXPORTER))
+trace.set_tracer_provider(_PROVIDER)
+
+ADK_SCOPE = "gcp.vertex.agent"
+TOOLS = {
+    "get_weather": {
+        "name": "get_weather",
+        "description": "weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+    }
+}
+CONFIG: dict[str, Any] = {
+    "key": "cfg",
+    "enabled": True,
+    "instructions": "Be brief.",
+    "model": {"name": "fake-model"},
+    "provider": {"name": "google"},
+    "tools": TOOLS,
+    "_ldMeta": {"variationKey": "v1", "version": 1},
+}
+
+
+class ScriptedLlm(BaseLlm):
+    """Call 1 asks for ``get_weather``; later calls answer in text. Records each request."""
+
+    model: str = "fake-model"
+    calls: int = 0
+    requests: list[Any] = []  # noqa: RUF012 - pydantic copies field defaults
+    usage: Any = None
+
+    async def generate_content_async(
+        self, llm_request: Any, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        self.calls += 1
+        self.requests.append(llm_request)
+        usage = self.usage or types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=10, candidates_token_count=5, total_token_count=15
+        )
+        if self.calls == 1 and llm_request.config.tools:
+            part = types.Part(
+                function_call=types.FunctionCall(
+                    name="get_weather", args={"city": "Paris"}
+                )
+            )
+        else:
+            part = types.Part(text="Sunny in Paris")
+        yield LlmResponse(
+            content=types.Content(role="model", parts=[part]), usage_metadata=usage
+        )
+
+
+@pytest.fixture(autouse=True)
+def _clear_exporter() -> None:
+    _EXPORTER.clear()
+
+
+def _get_weather(city: str) -> dict[str, str]:
+    return {"temp": "20C"}
+
+
+def _names(scope: str | None = None, *, prefix: str = "") -> list[str]:
+    return [
+        s.name
+        for s in _EXPORTER.get_finished_spans()
+        if s.name.startswith(prefix)
+        and (scope is None or s.instrumentation_scope.name == scope)
+    ]
+
+
+def _assert_one_tree() -> None:
+    spans = _EXPORTER.get_finished_spans()
+    assert [s.name for s in spans if s.instrumentation_scope.name == ADK_SCOPE] == []
+    assert len(_names(prefix="chat ")) == 2
+    assert _names(prefix="execute_tool ") == ["execute_tool get_weather"]
+
+
+async def test_handler_run_exports_no_adk_spans() -> None:
+    handler = _create_google_adk_agents_handler(model=ScriptedLlm())
+    result = await handler(CONFIG, "weather?", {"get_weather": _get_weather})
+    assert result["output"] == "Sunny in Paris"
+    _assert_one_tree()
+
+
+async def test_graph_run_exports_no_adk_spans() -> None:
+    node = SimpleNamespace(
+        key="root",
+        config=CONFIG,
+        meta={"variationKey": "v1", "version": 1},
+        edges=[],
+        is_terminal=True,
+    )
+    graph = SimpleNamespace(enabled=True, key="g", root=node, get_node=lambda key: node)
+
+    async def resolved() -> Any:
+        return graph
+
+    runner = to_adk_agents(
+        resolved(),
+        {"model": ScriptedLlm(), "tool_handlers": {"get_weather": _get_weather}},
+    )
+    result = await runner.invoke("weather?")
+    assert result["response"] == "Sunny in Paris"
+    _assert_one_tree()
+
+
+async def test_adk_spans_still_export_outside_the_handler() -> None:
+    from google.adk.agents.llm_agent import LlmAgent
+    from google.adk.runners import InMemoryRunner
+
+    handler = _create_google_adk_agents_handler(model=ScriptedLlm())
+    await handler(CONFIG, "weather?", {"get_weather": _get_weather})
+    _EXPORTER.clear()
+
+    runner = InMemoryRunner(
+        LlmAgent(name="mine", model=ScriptedLlm(), instruction="x"), app_name="own"
+    )
+    session = await runner.session_service.create_session(app_name="own", user_id="u")
+    async for _ in runner.run_async(
+        user_id="u",
+        session_id=session.id,
+        new_message=types.Content(role="user", parts=[types.Part(text="hi")]),
+    ):
+        pass
+    assert _names(ADK_SCOPE), "the user's own ADK runs must keep their spans"
+
+
+async def test_streaming_run_exports_no_adk_spans() -> None:
+    handler = _create_google_adk_agents_handler(model=ScriptedLlm())
+    stream = await handler.stream(CONFIG, "weather?", {"get_weather": _get_weather})
+    events = [event async for event in stream]
+    assert events[-1]["type"] == "done"
+    _assert_one_tree()
