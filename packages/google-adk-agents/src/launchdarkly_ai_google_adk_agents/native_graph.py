@@ -522,8 +522,10 @@ def _transfer_tool(
     description: str,
 ) -> Any:
     def _select() -> str:
-        handoff["target"] = target_key
-        return target_key
+        # The first transfer in a turn wins; later ones in the same turn are ignored.
+        if handoff["target"] is None:
+            handoff["target"] = target_key
+        return str(handoff["target"])
 
     return make_function_tool(
         FunctionTool,

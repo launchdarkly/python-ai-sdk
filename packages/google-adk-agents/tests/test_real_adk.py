@@ -306,3 +306,118 @@ async def test_thinking_tokens_count_in_graph_node_and_graph_totals(
     tracked = {c.args[0]: c.args[3] for c in tracker.track.call_args_list}
     assert tracked["$ld:ai:tokens:output"] == 25
     assert tracked["$ld:ai:tokens:input"] == 10
+
+
+TOOL_USE = types.GenerateContentResponseUsageMetadata(
+    prompt_token_count=10,
+    tool_use_prompt_token_count=7,
+    candidates_token_count=5,
+    thoughts_token_count=20,
+    total_token_count=42,
+)
+TOOL_USE_USAGE = {"input": 17, "output": 25, "total": 42}
+
+
+async def test_tool_use_prompt_tokens_count_as_input_when_blocking() -> None:
+    handler = _create_google_adk_agents_handler(model=ScriptedLlm(usage=TOOL_USE))
+    result = await handler({**CONFIG, "tools": {}}, "hi")
+    assert result["usage"] == TOOL_USE_USAGE
+    chat = next(s for s in _EXPORTER.get_finished_spans() if s.name.startswith("chat "))
+    assert chat.attributes["gen_ai.usage.input_tokens"] == 17
+    assert chat.attributes["gen_ai.usage.output_tokens"] == 25
+    root = next(s for s in _EXPORTER.get_finished_spans() if s.name == "invoke_agent")
+    assert root.attributes["gen_ai.usage.input_tokens"] == 17
+    assert root.attributes["gen_ai.usage.total_tokens"] == 42
+
+
+async def test_tool_use_prompt_tokens_count_as_input_when_streaming() -> None:
+    handler = _create_google_adk_agents_handler(model=ScriptedLlm(usage=TOOL_USE))
+    stream = await handler.stream({**CONFIG, "tools": {}}, "hi")
+    events = [event async for event in stream]
+    assert events[-1]["usage"] == TOOL_USE_USAGE
+
+
+def _graph_of(nodes: list[Any]) -> Any:
+    by_key = {n.key: n for n in nodes}
+    return SimpleNamespace(
+        enabled=True, key="g", root=nodes[0], get_node=lambda k: by_key[k]
+    )
+
+
+def _graph_node(key: str, targets: list[str] | None = None) -> Any:
+    return SimpleNamespace(
+        key=key,
+        config={**CONFIG, "tools": {}},
+        meta={"variationKey": "v1", "version": 1},
+        edges=[
+            SimpleNamespace(target_key=t, key=f"{key}-{t}", source_key=key)
+            for t in targets or []
+        ],
+        is_terminal=not targets,
+    )
+
+
+async def _run_graph(
+    monkeypatch: pytest.MonkeyPatch, graph: Any, llm: ScriptedLlm
+) -> tuple[Any, Any]:
+    from unittest.mock import MagicMock
+
+    import launchdarkly_ai_google_adk_agents.native_graph as native_mod
+
+    tracker = MagicMock()
+    monkeypatch.setattr(native_mod, "get_client", lambda: tracker)
+    monkeypatch.setattr(native_mod, "to_ld_context", lambda client, ctx: ctx)
+
+    async def resolved() -> Any:
+        return graph
+
+    runner = to_adk_agents(
+        resolved(), {"model": llm, "context": {"kind": "user", "key": "u"}}
+    )
+    return await runner.invoke("hi"), tracker
+
+
+async def test_tool_use_prompt_tokens_count_in_graph_node_and_total(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graph = _graph_of([_graph_node("root")])
+    result, tracker = await _run_graph(monkeypatch, graph, ScriptedLlm(usage=TOOL_USE))
+    assert result["usage"] == TOOL_USE_USAGE
+    tracked = {c.args[0]: c.args[3] for c in tracker.track.call_args_list}
+    assert tracked["$ld:ai:tokens:input"] == 17
+    assert tracked["$ld:ai:tokens:output"] == 25
+    assert tracked["$ld:ai:tokens:total"] == 42
+
+
+class TransferTwiceLlm(ScriptedLlm):
+    """First turn calls transfer_to_b then transfer_to_c in the same response."""
+
+    async def generate_content_async(
+        self, llm_request: Any, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        self.calls += 1
+        if self.calls == 1:
+            parts = [
+                types.Part(
+                    function_call=types.FunctionCall(name=f"transfer_to_{t}", args={})
+                )
+                for t in ("b", "c")
+            ]
+        else:
+            parts = [types.Part(text="done")]
+        yield LlmResponse(content=types.Content(role="model", parts=parts))
+
+
+async def test_first_handoff_in_a_turn_wins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graph = _graph_of(
+        [_graph_node("a", ["b", "c"]), _graph_node("b"), _graph_node("c")]
+    )
+    _, tracker = await _run_graph(monkeypatch, graph, TransferTwiceLlm())
+    nodes = [
+        c.args[2]["nodeKey"]
+        for c in tracker.track.call_args_list
+        if c.args[0] == "$ld:ai:graph:node"
+    ]
+    assert nodes == ["a", "b"]

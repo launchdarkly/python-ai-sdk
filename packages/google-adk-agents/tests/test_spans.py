@@ -134,3 +134,24 @@ def test_usage_counts_total_fallback_includes_thinking_tokens() -> None:
         "thoughtsTokenCount": 20,
     }
     assert spans_mod.usage_counts(metadata) == (10, 25, 35)
+
+
+def test_usage_counts_fold_tool_use_prompt_tokens_into_input() -> None:
+    metadata = {
+        "prompt_token_count": 10,
+        "tool_use_prompt_token_count": 7,
+        "candidates_token_count": 5,
+        "thoughts_token_count": 20,
+        "total_token_count": 42,
+    }
+    assert spans_mod.usage_counts(metadata) == (17, 25, 42)
+
+
+def test_usage_counts_total_is_input_plus_output() -> None:
+    metadata = {
+        "promptTokenCount": 10,
+        "toolUsePromptTokenCount": 7,
+        "candidatesTokenCount": 5,
+        "totalTokenCount": 99,
+    }
+    assert spans_mod.usage_counts(metadata) == (17, 5, 22)
