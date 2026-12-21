@@ -605,6 +605,18 @@ async def _execute(
     return output
 
 
+_ADK_REQUIRED = "google-adk is required: install google-adk[extensions]>=2.9.2"
+
+
+def require_adk(*needed: Any) -> None:
+    """google-adk is not a declared dependency, so a missing install fails here, not as a TypeError.
+
+    Callers pass the ADK names they are about to use, each ``None`` when the import failed.
+    """
+    if any(name is None for name in needed):
+        raise RuntimeError(_ADK_REQUIRED)
+
+
 async def _open_run(
     cfg: AiConfigRep,
     user_input: str | None,
@@ -621,6 +633,7 @@ async def _open_run(
     output_schema: Any,
     instruction: str,
 ) -> tuple[Any, Any, str]:
+    require_adk(LlmAgent, InMemoryRunner, FunctionTool)
     resolved = _resolve_model(
         cfg,
         model,
@@ -718,6 +731,7 @@ def _resolve_model(
         client_kwargs = {"vertexai": True, "project": project, "location": location}
     elif api_key:
         client_kwargs = {"api_key": api_key}
+    require_adk(Gemini)
     if client_kwargs:
         return Gemini(model=name, client_kwargs=client_kwargs)
     return Gemini(model=name)

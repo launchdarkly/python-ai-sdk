@@ -45,6 +45,7 @@ from .handler import (
     event_text,
     make_function_tool,
     native_of,
+    require_adk,
     vertex_target,
 )
 from .spans import usage_counts
@@ -394,6 +395,7 @@ def _build_agents(
     names: _NodeNames,
     options: dict[str, Any],
 ) -> dict[str, Any]:
+    require_adk(LlmAgent, InMemoryRunner, FunctionTool)
     agents: dict[str, Any] = {}
     _visit(
         graph_def,
