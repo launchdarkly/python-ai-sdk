@@ -55,13 +55,11 @@ Never raises. Returns `{"enabled": bool, "config": dict | None, "meta": dict | N
 ## Agent Skills
 
 Agent Skills (`get_skill`, `write_skills`, `watch_skills` and the rest) are re-exported from this
-package's root. They need `launchdarkly-ai-server` 1.0.0 or later, the first release with Agent
-Skills in core. This package does not pin `launchdarkly-ai-server`, so upgrading it alone can leave
-an older one installed, and `from launchdarkly_ai_python import get_skill` then raises
-`ImportError`. Upgrade both:
+package's root. They come from `launchdarkly-ai-server`, which this package requires at 1.4.0 or
+later, so upgrading this package brings a new enough server along:
 
 ```bash
-pip install --upgrade launchdarkly-ai-python "launchdarkly-ai-server>=1.0.0"
+pip install --upgrade launchdarkly-ai-python
 ```
 
 ## Experimental features
@@ -69,12 +67,21 @@ pip install --upgrade launchdarkly-ai-python "launchdarkly-ai-server>=1.0.0"
 Experimental features are not re-exported from this package. They live in
 `launchdarkly-ai-server`, the package this one depends on, and need a `launchdarkly-ai-server`
 release that includes them. Import them from `launchdarkly_ai_server.experimental`; if that
-import fails, upgrade `launchdarkly-ai-server` itself, since upgrading this package alone can
-leave an older `launchdarkly-ai-server` in place. Shadow requests is experimental, in
-`launchdarkly_ai_server.experimental.shadow_requests`.
+import fails, upgrade `launchdarkly-ai-server` itself: this package only requires 1.4.0 or
+later, and an experimental feature can need a newer release.
+
+Shadow requests is core, so this package re-exports `run_shadow`, `ShadowTask` and
+`ShadowResult`, and `config()` runs shadows itself. These re-exports need
+`launchdarkly-ai-server` 1.3.0 or later, the first release with shadow requests in core, and this
+package's 1.4.0 floor covers that. The deprecated
+`launchdarkly_ai_server.experimental.shadow_requests` module stays until the next major release.
 
 Evaluations from Code is core, so this package re-exports it. Like Agent Skills, it needs
-`launchdarkly-ai-server` 1.0.0 or later. See the
+`launchdarkly-ai-server` 1.0.0 or later.
+
+Code-defined prompts (`resolve_prompt`, `ResolvedPrompt` and `ResolvedSource`) are re-exported
+too. They need `launchdarkly-ai-server` 1.4.0 or later, the first release that has them; this
+package requires that floor. See the
 [evaluations guide](https://github.com/launchdarkly/python-ai-sdk/blob/main/packages/client/README.md#run-an-evaluation-from-code).
 
 ---

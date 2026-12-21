@@ -5,6 +5,7 @@ mirroring the TypeScript toLangGraph implementation.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import re
@@ -22,6 +23,7 @@ from launchdarkly_ai_server import (
     LDContext,
     NativeGraphRunner,
     NativeTool,
+    _set_error_attributes,
     compose_history,
     get_client,
     is_function_tool,
@@ -95,7 +97,7 @@ def _to_neutral_history(
 ) -> list[Any]:
     """Rewrite the history a node finds when it is entered as provider-neutral
     text, so a target on another provider never sees the previous node's tool
-    or reasoning blocks (spec §2.x.3). Human and system messages pass through."""
+    or reasoning blocks. Human and system messages pass through."""
     out: list[Any] = []
     calls: list[dict[str, Any]] = []
     results: list[Any] = []
@@ -196,6 +198,17 @@ def _build_node_tools(
         )
         result.append(t)
     return result
+
+
+def _track_node_tokens(
+    client: Any, ld_context: Any, td: Any, usage: Mapping[str, int]
+) -> None:
+    if usage["total"] > 0:
+        client.track("$ld:ai:tokens:total", ld_context, td, usage["total"])
+    if usage["input"] > 0:
+        client.track("$ld:ai:tokens:input", ld_context, td, usage["input"])
+    if usage["output"] > 0:
+        client.track("$ld:ai:tokens:output", ld_context, td, usage["output"])
 
 
 def _extract_usage(msg: Any) -> dict[str, int]:
@@ -315,10 +328,29 @@ def to_lang_graph(
             total_usage = {"input": 0, "output": 0, "total": 0}
             edges_from = def_obj.edges_from
 
+            def _track_node_failure(
+                node: GraphNode,
+                node_run_id: str | None,
+                node_start: float,
+                spent: Mapping[str, int] | None,
+            ) -> None:
+                """A node entry whose model call ended by an exception or a cancellation:
+                its duration and ``$ld:ai:generation:error`` under the entry's run id,
+                then the tokens it had spent, if its call had returned usage."""
+                if not ld_context or node_run_id is None:
+                    return
+                td = make_track_data(node, def_obj.key, node_run_id)
+                client = get_client()
+                dur = int((time.monotonic() - node_start) * 1000)
+                client.track("$ld:ai:duration:total", ld_context, td, dur)
+                client.track("$ld:ai:generation:error", ld_context, td, 1)
+                if spent:
+                    _track_node_tokens(client, ld_context, td, spent)
+
             # WorkflowState must reference add_messages from module-level scope.
             # With `from __future__ import annotations`, LangGraph resolves annotations
             # via get_type_hints() in the *module* global namespace — a local variable
-            # would cause NameError at StateGraph(WorkflowState) time (AIC-2948).
+            # would cause NameError at StateGraph(WorkflowState) time.
             class WorkflowState(TypedDict):
                 messages: Annotated[list[Any], add_messages]
 
@@ -358,12 +390,15 @@ def to_lang_graph(
 
                 # The node's last model call sets "first" (its first hand-off call
                 # id) and "call_ids"; the tools step sets "handed_off" when that
-                # call routes. "start" is where the node's current visit began.
+                # call routes. "start" is where the node's current visit began, and
+                # "run_id" is that visit's own run id: each entry into a node is its
+                # own model call, so its events are tracked under their own run.
                 routing: dict[str, Any] = {
                     "first": None,
                     "handed_off": False,
                     "call_ids": set(),
                     "start": 0,
+                    "run_id": None,
                 }
 
                 handoff_tools = []
@@ -440,6 +475,7 @@ def to_lang_graph(
                         and last.tool_call_id in routing["call_ids"]
                     ):
                         routing["start"] = len(state_messages)
+                        routing["run_id"] = str(uuid.uuid4())
                     conv_messages = [
                         *_to_neutral_history(
                             state_messages[: routing["start"]],
@@ -461,48 +497,45 @@ def to_lang_graph(
                         chat_model.bind_tools(all_tools) if all_tools else chat_model
                     )
 
-                    result_msg = await bound.ainvoke(full_messages)
-                    tool_calls = getattr(result_msg, "tool_calls", None) or []
-                    for call in tool_calls:
-                        call_id, call_name = call.get("id"), call.get("name")
-                        if call_id:
-                            if call_name in tool_keys:
-                                tool_keys_by_call_id[call_id] = tool_keys[call_name]
-                            else:
-                                tool_keys_by_call_id.pop(call_id, None)
-                    routing["first"] = next(
-                        (
-                            tc.get("id")
-                            for tc in tool_calls
-                            if tc.get("name") in handoff_names
-                        ),
-                        None,
-                    )
-                    routing["handed_off"] = False
-                    routing["call_ids"] = {tc.get("id") for tc in tool_calls}
-                    usage = _extract_usage(result_msg)
+                    # Read as soon as the call returns, so a node that fails after the
+                    # provider billed it still reports what it spent.
+                    spent: dict[str, int] | None = None
+                    try:
+                        result_msg = await bound.ainvoke(full_messages)
+                        usage = _extract_usage(result_msg)
+                        spent = usage
+                        tool_calls = getattr(result_msg, "tool_calls", None) or []
+                        for call in tool_calls:
+                            call_id, call_name = call.get("id"), call.get("name")
+                            if call_id:
+                                if call_name in tool_keys:
+                                    tool_keys_by_call_id[call_id] = tool_keys[call_name]
+                                else:
+                                    tool_keys_by_call_id.pop(call_id, None)
+                        routing["first"] = next(
+                            (
+                                tc.get("id")
+                                for tc in tool_calls
+                                if tc.get("name") in handoff_names
+                            ),
+                            None,
+                        )
+                        routing["handed_off"] = False
+                        routing["call_ids"] = {tc.get("id") for tc in tool_calls}
+                    except (Exception, asyncio.CancelledError):
+                        _track_node_failure(_node, routing["run_id"], node_start, spent)
+                        raise
                     total_usage["input"] += usage["input"]
                     total_usage["output"] += usage["output"]
                     total_usage["total"] += usage["total"]
 
                     if ld_context:
-                        td = make_track_data(_node, def_obj.key, run_id)
+                        td = make_track_data(_node, def_obj.key, routing["run_id"])
                         dur = int((time.monotonic() - node_start) * 1000)
                         client = get_client()
                         client.track("$ld:ai:duration:total", ld_context, td, dur)
                         client.track("$ld:ai:generation:success", ld_context, td, 1)
-                        if usage["total"] > 0:
-                            client.track(
-                                "$ld:ai:tokens:total", ld_context, td, usage["total"]
-                            )
-                        if usage["input"] > 0:
-                            client.track(
-                                "$ld:ai:tokens:input", ld_context, td, usage["input"]
-                            )
-                        if usage["output"] > 0:
-                            client.track(
-                                "$ld:ai:tokens:output", ld_context, td, usage["output"]
-                            )
+                        _track_node_tokens(client, ld_context, td, usage)
 
                     return {"messages": [result_msg]}
 
@@ -614,16 +647,27 @@ def to_lang_graph(
             if span:
                 span.set_status(SpanStatusCode.OK)
             return {"response": final_output, "usage": total_usage}
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            # A cancelled run is a failed run: the same invocation_failure, and the span ends
+            # ERROR with error.type cancelled and launchdarkly.run.cancelled. The
+            # CancelledError still propagates.
             if span:
-                span.record_exception(exc)
-                span.set_status(SpanStatusCode.ERROR, str(exc))
+                if isinstance(exc, Exception):
+                    span.record_exception(exc)
+                _set_error_attributes(span, exc)
+                span.set_status(SpanStatusCode.ERROR, str(exc) or "cancelled")
             if ld_context:
-                get_client().track(
-                    "$ld:ai:graph:invocation_failure",
+                # Duration then failure, as core graph() and the other runners send them.
+                failed_td = make_graph_track_data(def_obj.key, run_id)
+                client = get_client()
+                client.track(
+                    "$ld:ai:graph:duration:total",
                     ld_context,
-                    make_graph_track_data(def_obj.key, run_id),
-                    1,
+                    failed_td,
+                    int((time.monotonic() - start_time) * 1000),
+                )
+                client.track(
+                    "$ld:ai:graph:invocation_failure", ld_context, failed_td, 1
                 )
             raise
         finally:

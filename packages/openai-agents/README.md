@@ -82,6 +82,8 @@ asyncio.run(main())
 
 Converts a `resolve_graph()` result into a framework-native OpenAI Agents swarm (post-order traversal: leaves → root). Children are wired as handoffs; the root is run with `Runner.run`.
 
+If a node fails, is cancelled, or the caller stops reading the run, that node reports the failure and the tokens it had already spent under its own run id. Nodes that already finished keep their success, and the graph run sends `$ld:ai:graph:invocation_failure` once, even for a cancellation.
+
 ```python
 import asyncio
 from launchdarkly_ai_server import resolve_graph
@@ -97,6 +99,45 @@ async def main():
 
 asyncio.run(main())
 ```
+
+### Code-defined agents — `resolve_openai_agent()`
+
+Keep your `Agent` in code and run it with your own `Runner`. LaunchDarkly decides per request which variation runs, and tracks each run.
+
+```python
+from agents import Agent, Runner
+from launchdarkly_ai_openai_agents import resolve_openai_agent
+
+python_bot = Agent(name="python-bot", instructions=PYTHON_BOT_PROMPT, model="gpt-5-mini", tools=[search])
+agent = await resolve_openai_agent(python_bot, key="python-bot", context=user, linked_variation="code")
+result = await Runner.run(agent, question)
+```
+
+- **The linked variation, code-owned**, returns a copy (`agent.clone(hooks=...)`) with your content unchanged. When LaunchDarkly's copy of the prompt or model differs, your code still runs and the root span carries `launchdarkly.code.drift`.
+- **The linked variation, LaunchDarkly-owned** (`_ldMeta.managedInCode` is `false`, as after `ldcli sync prompts detach`), is mapped exactly like another variation, below. A missing or non-boolean `managedInCode` means code-owned.
+- **Another variation** returns a copy with its instructions, model and model settings (merged field by field, the variation winning). When the variation has `tools`, it selects your function tools by name and its descriptions replace theirs; a variation tool your agent lacks is built from `tool_handlers=`, or dropped with a warning. Name, handoffs, guardrails, output type, hosted tools and hooks stay yours. `max_turns` is a `Runner.run` argument, so it is not applied.
+- **Off, missing, unreachable, invalid, or a provider other than OpenAI** returns your own agent, untracked, logged once.
+
+Each run of the copy is one AI run with the handler's span tree. Your own `agent.hooks` still fire, first. Judges and sampled shadows run in the background after a successful run, once the `Runner.run`, `Runner.run_sync` or `Runner.run_streamed` call has settled (a streamed run settles when its stream completes, or, if you stop reading without closing the stream, once `run_timeout_seconds` pass after its run loop finished with no event read), however long the Runner goes on after a handoff away from the copy. Only a run in no such call, an `AgentRunner` you drive yourself, has its wait capped at `run_timeout_seconds`. After `Runner.run_sync` they start the next time the thread's default event loop runs; if it has not run within `run_timeout_seconds` of the return, they start on the SDK's own background loop instead, and `shutdown()` drops them. This package's handler is used for OpenAI, and `handlers=` adds others.
+
+**Errors are reported as they happen.** The Agents SDK tells an agent's hooks about success and not about failure, so the copy carries observers where failures happen:
+
+- **Model calls.** The copy's model is wrapped. A failed call ends its `chat` span ERROR with `error.type` set to the exception's class and `http.response.status_code` when the provider returned one. When no retry follows, under your model settings' `retry`, the run ends at once with `$ld:ai:generation:error` and the same `error.type` on the root. A retry that then succeeds is a success, with one ERROR `chat` span per failed attempt. A cancelled call ends the run with `error.type = cancelled`.
+- **Tools.** A tool error your tool's failure function answers (the default) ends that `execute_tool` span ERROR with `error.type = tool_error` and no result, and the run goes on. A tool error that escapes (`failure_error_function=None`) fails the run with the error's class.
+- **Guardrails.** A tripwire of the agent's own input or output guardrails fails the run (`InputGuardrailTripwireTriggered` or `OutputGuardrailTripwireTriggered`). Success waits for the agent's output guardrails, so a tripped run is never counted as a success.
+- **The run's end.** The Runner finishes its own agent span for the run in a `finally`, whether or not you trace (with tracing off it is a no-op span). The SDK reads the run's end there: the error the Runner is raising gives the exact `error.type` for max turns (`MaxTurnsExceeded`), an error in your own hooks or `RunConfig` hooks, a `RunConfig` guardrail tripwire, and a cancellation between turns (`cancelled`). A successful run is reported at that point too, after every output guardrail has passed. A run that pauses for a tool approval and is never resumed is ended as `run_unfinished` once `run_timeout_seconds` (600 by default) pass with no signal from the run and no model or tool call in flight, when the copy is released, at `shutdown()`, or at process exit.
+- Every span a cancellation ends carries `launchdarkly.run.cancelled = true`.
+
+The copy carries a `Model` object, and the Runner does not pass a model object through `RunConfig(model_provider=...)`. So the copy resolves the agent's model name itself, at the first model call of each run: through `model_provider=` when you pass one to `resolve_openai_agent`, otherwise through the `RunConfig.model_provider` of the `Runner.run`, `run_sync` or `run_streamed` call it runs in, as the Runner would (the Agents SDK's `MultiProvider` when the call has no `RunConfig`). An agent with no model gets the provider's default model, and the implicit GPT-5 model settings still apply. A `RunConfig(model=...)` override replaces the copy's model; wrap it to keep its errors exact:
+
+```python
+from launchdarkly_ai_openai_agents import wrap_model, wrap_model_provider
+
+RunConfig(model="gpt-5", model_provider=wrap_model_provider(my_provider))
+RunConfig(model=wrap_model(my_model))
+```
+
+Graphs: `to_openai_agents(definition, {"agents": {"triage": triage_agent}, "linked_variations": {"triage": "code"}})` builds those nodes from your agents, with the graph's edges as their handoffs. Offline evaluations: `create_openai_agents_handler(agent=python_bot)` runs each row on a copy of your agent with the row's config applied by the same mapping.
 
 ## How It Works
 

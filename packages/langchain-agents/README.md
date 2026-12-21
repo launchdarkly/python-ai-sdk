@@ -1,6 +1,6 @@
 # `launchdarkly-ai-langchain-agents`
 
-LangChain handler for `launchdarkly-ai-server` using **LangGraph's `StateGraph`** (`langgraph`). Delegates the full agentic loop to the LangGraph ReAct agent. Works with any `BaseChatModel` — defaults to `ChatOpenAI`.
+LangChain handler for `launchdarkly-ai-server` using **LangGraph's `StateGraph`** (`langgraph`). Delegates the full agentic loop to the LangGraph ReAct agent. Works with any `BaseChatModel`, and builds one from the config's provider when you don't pass one.
 
 **`provides_for`:** `['*', 'agent']` — matches any flag variation where `meta.mode` is `"agent"` and no more-specific handler is registered. LangChain is a framework adapter, not a provider: it routes through `langchain-anthropic`, `langchain-openai`, and others at runtime based on `config.provider.name`. Use `'*'` so that flags configured with `provider.name = "Anthropic"` or `"OpenAI"` are automatically handled without requiring a separate native handler.
 
@@ -12,18 +12,21 @@ Pass `providers=["Bedrock"]` to `create_langchain_agents_handler`, `langchain_ag
 pip install "launchdarkly-ai-server[ld]" launchdarkly-ai-langchain-agents
 ```
 
-The default model is `ChatOpenAI`, so set `OPENAI_API_KEY` unless you pass a custom `BaseChatModel`.
+Without a custom `BaseChatModel`, set the API key for the config's provider, such as `OPENAI_API_KEY` for OpenAI.
 
-For AI configs whose provider is Anthropic or Bedrock, install the matching extra:
+For AI configs whose provider is Anthropic, Bedrock, or Gemini, install the matching extra:
 
 ```bash
 pip install "launchdarkly-ai-langchain-agents[anthropic]"  # langchain-anthropic (1.7.9 or later)
 pip install "launchdarkly-ai-langchain-agents[aws]"        # langchain-aws (Bedrock)
+pip install "launchdarkly-ai-langchain-agents[google]"     # langchain-google-genai (Gemini)
 ```
+
+Without a model passed in, the handler builds one from the lowercased `provider.name`: `anthropic` builds `ChatAnthropic`, `bedrock` builds `ChatBedrockConverse`, `gemini` builds `ChatGoogleGenerativeAI`, and anything else builds `ChatOpenAI`.
 
 ## Usage
 
-### With the default model (`ChatOpenAI`)
+### With the default model
 
 ```python
 import asyncio
@@ -117,6 +120,8 @@ Converts a `resolve_graph()` result into a framework-native LangGraph `StateGrap
 
 Without a `model_factory`, each node gets the same model the handler builds for that node's config, chosen by its `provider.name`, so one graph can mix providers. A node's provider needs its extra installed, as in [Installation](#installation).
 
+If a node fails, is cancelled, or the caller stops reading the run, that node reports the failure and the tokens it had already spent under its own run id. Nodes that already finished keep their success, and the graph run sends `$ld:ai:graph:invocation_failure` once, even for a cancellation.
+
 ```python
 import asyncio
 from launchdarkly_ai_server import resolve_graph
@@ -138,6 +143,24 @@ async def main():
 asyncio.run(main())
 ```
 
+### Code-defined prompts — `resolve_langchain_prompt()`
+
+A compiled agent's system prompt cannot change after `create_agent`, so this returns the pieces you pass to it, and callbacks for the run.
+
+```python
+from langchain.agents import create_agent
+from langchain_openai import ChatOpenAI
+from launchdarkly_ai_langchain_agents import resolve_langchain_prompt
+
+resolved = await resolve_langchain_prompt(
+    SYSTEM_PROMPT, model=ChatOpenAI(model="gpt-5-mini"), key="helper", context=user, linked_variation="code"
+)
+agent = create_agent(resolved.model, tools, system_prompt=resolved.prompt)
+result = await agent.ainvoke({"messages": [("user", question)]}, config={"callbacks": resolved.callbacks})
+```
+
+`LangChainResolvedPrompt` has `prompt`, `model`, `callbacks`, `source` and `variation_key`. On the linked variation you get your prompt and model back, unless LaunchDarkly owns it (`_ldMeta.managedInCode` is `false`, as after `ldcli sync prompts detach`), in which case it is treated as another variation. On another variation you get its prompt and a chat model built from its provider, model and parameters, as the handler builds one; a provider with no installed integration means your values run instead. The variation's tools are not applied, because you bind your own. Each root run that gets the callbacks is one AI run, and a failure is tracked exactly. On `fallback`, `callbacks` is empty.
+
 ## How It Works
 
 - Uses the system prompt and conversation history defined in your LaunchDarkly flag config.
@@ -158,7 +181,8 @@ asyncio.run(main())
 
 | Variable | Description |
 |---|---|
-| `OPENAI_API_KEY` | Required when using the default `ChatOpenAI` model |
+| `OPENAI_API_KEY` | Required when the handler builds the default `ChatOpenAI` model, for OpenAI and unrecognised providers |
+| `GOOGLE_API_KEY` (or `GEMINI_API_KEY`) | Required for `provider.name = Gemini` when the handler builds the default `ChatGoogleGenerativeAI` model |
 | `LD_SDK_KEY` | LaunchDarkly server-side SDK key |
 | `LD_SERVICE_NAME` | OTel `service.name` resource attribute (default: `python-sdk`) |
 | `LD_ENVIRONMENT` | `deployment.environment` attribute attached to telemetry |

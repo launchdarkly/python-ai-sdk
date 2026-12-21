@@ -32,6 +32,9 @@ CONTEXT = {"kind": "user", "key": "u1"}
 
 def _client() -> MagicMock:
     client = MagicMock()
+    client.variation_detail = (
+        None  # no variation_detail: config() reads variation() and runs no shadows
+    )
     client.track = MagicMock()
     client.flush = AsyncMock()
     client.close = AsyncMock()

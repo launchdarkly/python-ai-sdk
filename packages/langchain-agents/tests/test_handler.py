@@ -39,6 +39,25 @@ _FAKE_BEDROCK_FIELDS = {
 # ---------------------------------------------------------------------------
 
 
+def _encoder_refuses(kind: type) -> Any:
+    """Make the tool payload encoder raise on ``kind``, alone or as a dict value.
+
+    The encoder never raises on its own (it falls back to ``str``, ``repr``, then the type name),
+    so a test of what happens when the content write fails has to force the failure.
+    """
+    import launchdarkly_ai_server.content as content_mod
+
+    original = content_mod._stringify_tool_value
+
+    def _refuse(value: Any) -> str:
+        values = value.values() if isinstance(value, dict) else (value,)
+        if any(isinstance(v, kind) for v in values):
+            raise TypeError("not renderable")
+        return original(value)
+
+    return patch.object(content_mod, "_stringify_tool_value", _refuse)
+
+
 def _make_config(**kwargs: Any) -> dict[str, Any]:
     base = {"model": {"name": "gpt-4o"}, "provider": {"name": "LangChain"}}
     base.update(kwargs)
@@ -1008,6 +1027,8 @@ class TestRootSpanAttributes:
             ("OpenAI", "openai"),
             ("Bedrock", "aws.bedrock"),
             ("bedrock", "aws.bedrock"),
+            ("Gemini", "gcp.gemini"),
+            ("gemini", "gcp.gemini"),
             ("Azure", "azure"),
             ("Cohere", "cohere"),
             ("Typo", "typo"),
@@ -1739,7 +1760,7 @@ class TestStreamingTelemetry:
         assert [s.ended for s in rec.spans] == [1] * len(rec.spans)
 
     @pytest.mark.asyncio
-    async def test_an_abandoned_stream_is_marked_but_not_failed(self) -> None:
+    async def test_an_abandoned_stream_is_a_cancelled_failure(self) -> None:
         from opentelemetry.trace import StatusCode
 
         ctx, rec = _recording()
@@ -1752,7 +1773,9 @@ class TestStreamingTelemetry:
                 break
             await gen.aclose()
         assert rec.root.attributes["launchdarkly.stream.abandoned"] is True
-        assert StatusCode.ERROR not in rec.root.statuses
+        assert rec.root.attributes["launchdarkly.run.cancelled"] is True
+        assert rec.root.attributes["error.type"] == "cancelled"
+        assert StatusCode.ERROR in rec.root.statuses
         assert rec.root.exceptions == []
 
     @pytest.mark.asyncio
@@ -2027,7 +2050,7 @@ class TestAbandonOpenSpans:
         handler.tool_spans["run-2"] = tool
         return bundle, chat, tool
 
-    def test_marks_open_spans_abandoned_and_leaves_them_unset(self) -> None:
+    def test_marks_open_spans_abandoned_as_cancelled_failures(self) -> None:
         from opentelemetry.trace import StatusCode
 
         bundle, chat, tool = self._handler_with_open_spans()
@@ -2035,7 +2058,9 @@ class TestAbandonOpenSpans:
         for span in (chat, tool):
             assert span.ended == 1
             assert span.attributes["launchdarkly.stream.abandoned"] is True
-            assert StatusCode.ERROR not in span.statuses
+            assert span.attributes["launchdarkly.run.cancelled"] is True
+            assert span.attributes["error.type"] == "cancelled"
+            assert StatusCode.ERROR in span.statuses
             assert span.exceptions == []
 
     def test_close_open_spans_still_fails_them_for_a_real_error(self) -> None:
@@ -2129,7 +2154,7 @@ class TestCallbackSpansNeverLeak:
             )._handler
             await handler.on_tool_start({"name": "search"}, "{}", run_id="r1")
             assert "r1" in handler.tool_spans
-            with pytest.raises(TypeError):
+            with _encoder_refuses(self._Unserialisable), pytest.raises(TypeError):
                 await handler.on_tool_end(self._Unserialisable(), run_id="r1")
 
         span = recorder.named("execute_tool ")[0]
@@ -2144,7 +2169,7 @@ class TestCallbackSpansNeverLeak:
         with ctx:
             bundle = build_span_callbacks(BASE_CONFIG, None, capture_content=True)
             handler = bundle._handler
-            with pytest.raises(TypeError):
+            with _encoder_refuses(self._Unserialisable), pytest.raises(TypeError):
                 await handler.on_tool_start(
                     {"name": "search"}, "{}", run_id="r1", inputs=self._Unserialisable()
                 )
@@ -2405,10 +2430,11 @@ class TestCancellationEndsEverySpan:
         assert all(s.ended == 1 for s in rec.spans)
 
     @pytest.mark.asyncio
-    async def test_a_cancelled_run_reports_unset_not_error(self) -> None:
-        # Nothing failed. The caller went away. ERROR would disagree with LaunchDarkly's own
-        # metrics, which record neither a success nor an error for a run that never finished.
+    async def test_a_cancelled_run_is_a_cancelled_failure(self) -> None:
+        # A cancelled run is a failed run: config() tracks $ld:ai:generation:error for it.
         import asyncio
+
+        from opentelemetry.trace import StatusCode
 
         ctx, rec = _recording()
         llm = _FakeToolModel(hang=True)
@@ -2423,8 +2449,108 @@ class TestCancellationEndsEverySpan:
                 await task
 
         for span in rec.spans:
-            assert span.statuses == []
+            assert span.statuses == [StatusCode.ERROR]
+            assert span.attributes["error.type"] == "cancelled"
             assert span.attributes["launchdarkly.run.cancelled"] is True
+
+
+class _HangsAfterFirstTurn(_FakeToolModel):
+    async def _agenerate(self, *a: Any, **k: Any) -> Any:
+        import asyncio
+
+        if self.calls >= 1:
+            await asyncio.sleep(3600)
+        return await super()._agenerate(*a, **k)
+
+
+class TestFailedAndCancelledRunsReportWhatTheySpent:
+    """A failed or cancelled run reports the tokens its completed turns spent, both on the
+    root and to config() through _report_spent_usage, and its root carries error.type."""
+
+    @staticmethod
+    def _sink_variables() -> tuple[dict[str, Any], dict[str, Any]]:
+        from launchdarkly_ai_server.utils import _SPENT_USAGE_KEY
+
+        sink: dict[str, Any] = {}
+        return sink, {_SPENT_USAGE_KEY: sink}
+
+    @staticmethod
+    def _first_turn() -> Any:
+        return _ai_message(
+            "",
+            input_tokens=10,
+            output_tokens=5,
+            tool_calls=[{"name": "search", "args": {"q": "x"}, "id": "call_1"}],
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_second_turn_failure_reports_the_first_turn(self) -> None:
+        class RateLimitError(Exception):
+            status_code = 429
+
+        ctx, rec = _recording()
+        llm = _FakeToolModel(
+            replies=[self._first_turn()],
+            fail_after=1,
+            fail_with=RateLimitError("slow down"),
+        )
+        sink, variables = self._sink_variables()
+        with ctx, pytest.raises(RateLimitError):
+            await create_langchain_agents_handler(llm)(
+                TOOL_CONFIG, "q", {"search": AsyncMock(return_value="r")}, variables
+            )
+        assert sink["usage"] == {"input": 10, "output": 5, "total": 15}
+        assert rec.root.attributes["gen_ai.usage.input_tokens"] == 10
+        assert rec.root.attributes["error.type"] == "RateLimitError"
+        assert rec.root.attributes["http.response.status_code"] == 429
+
+    @pytest.mark.asyncio
+    async def test_a_first_turn_failure_reports_nothing(self) -> None:
+        ctx, rec = _recording()
+        llm = _FakeToolModel(replies=[], fail_after=0, fail_with=ValueError("bad"))
+        sink, variables = self._sink_variables()
+        with ctx, pytest.raises(ValueError):
+            await create_langchain_agents_handler(llm)(BASE_CONFIG, "q", {}, variables)
+        assert sink == {}
+        assert rec.root.attributes["error.type"] == "ValueError"
+
+    @pytest.mark.asyncio
+    async def test_a_run_cancelled_after_its_first_turn_reports_it(self) -> None:
+        import asyncio
+
+        ctx, rec = _recording()
+        llm = _HangsAfterFirstTurn(replies=[self._first_turn()])
+        sink, variables = self._sink_variables()
+        with ctx:
+            task = asyncio.create_task(
+                create_langchain_agents_handler(llm)(
+                    TOOL_CONFIG, "q", {"search": AsyncMock(return_value="r")}, variables
+                )
+            )
+            await asyncio.sleep(0.1)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert sink["usage"] == {"input": 10, "output": 5, "total": 15}
+        assert rec.root.attributes["gen_ai.usage.input_tokens"] == 10
+        assert rec.root.attributes["error.type"] == "cancelled"
+
+    @pytest.mark.asyncio
+    async def test_an_abandoned_stream_reports_the_turns_it_completed(self) -> None:
+        ctx, rec = _recording()
+        llm = _FakeToolModel(
+            replies=[_ai_message("hi", input_tokens=4, output_tokens=6)]
+        )
+        sink, variables = self._sink_variables()
+        with ctx:
+            gen = await create_langchain_agents_handler(llm).stream(
+                BASE_CONFIG, "q", {}, variables
+            )
+            async for _ in gen:
+                break
+            await gen.aclose()
+        assert sink["usage"] == {"input": 4, "output": 6, "total": 10}
+        assert rec.root.attributes["error.type"] == "cancelled"
 
 
 class TestCancelledStreamSaysCancelled:
@@ -2820,6 +2946,78 @@ class TestModelSource:
                 handler_mod._make_default_chat_model(cfg)
 
     @pytest.mark.asyncio
+    async def test_gemini_routes_to_chat_google_generative_ai(self) -> None:
+        ctx, _rec = _recording()
+        llm = _FakeToolModel(replies=[_ai_message("gemini")])
+        ctor = MagicMock(return_value=llm)
+        cfg = {
+            **BASE_CONFIG,
+            "provider": {"name": "Gemini"},
+            "model": {
+                "name": "gemini-3.1-pro-preview",
+                "region": "us",
+                "parameters": {
+                    "temperature": 0.2,
+                    "max_tokens": 256,
+                    "thinking_level": "low",
+                    "google_api_key": "leaked",
+                    "safety_settings": {"HARM_CATEGORY_HATE_SPEECH": "BLOCK_NONE"},
+                },
+            },
+        }
+        with (
+            ctx,
+            patch.dict(
+                "sys.modules",
+                {"langchain_google_genai": MagicMock(ChatGoogleGenerativeAI=ctor)},
+            ),
+        ):
+            await create_langchain_agents_handler()(cfg, "q")
+        # Each alias arrives under its field name, and model.region is Bedrock-only.
+        assert ctor.call_args.kwargs == {
+            "temperature": 0.2,
+            "max_output_tokens": 256,
+            "thinking_level": "low",
+            "model": "gemini-3.1-pro-preview",
+        }
+
+    def test_gemini_without_langchain_google_genai_has_a_clear_error(self) -> None:
+        cfg = {
+            **BASE_CONFIG,
+            "provider": {"name": "Gemini"},
+            "model": {"name": "gemini-3.1-pro-preview"},
+        }
+        with patch(
+            "importlib.import_module",
+            side_effect=ModuleNotFoundError("No module named 'langchain_google_genai'"),
+        ):
+            with pytest.raises(
+                ImportError,
+                match=r"pip install \"launchdarkly-ai-langchain-agents\[google\]\"",
+            ):
+                handler_mod._make_default_chat_model(cfg)
+
+    def test_gemini_builds_the_real_class(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        lc_google = pytest.importorskip("langchain_google_genai")
+        monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+        cfg = {
+            **BASE_CONFIG,
+            "provider": {"name": "Gemini"},
+            "model": {
+                "name": "gemini-3.1-pro-preview",
+                "parameters": {"stop": ["A"], "stop_sequences": ["B"], "top_k": 5},
+            },
+        }
+        model = handler_mod._make_default_chat_model(cfg)
+        assert isinstance(model, lc_google.ChatGoogleGenerativeAI)
+        assert model.model == "gemini-3.1-pro-preview"
+        # stop and stop_sequences are one field, and stop_sequences wins when both are set.
+        assert model.stop == ["B"]
+        assert model.top_k == 5
+
+    @pytest.mark.asyncio
     async def test_non_bedrock_ignores_model_region(self) -> None:
         ctx, _rec = _recording()
         llm = _FakeToolModel(replies=[_ai_message("openai")])
@@ -2929,3 +3127,604 @@ class TestConnectionConfigIsNeverForwarded:
         assert "api_key" not in kwargs
         assert "base_url" not in kwargs
         assert kwargs["temperature"] == 0.3
+
+
+# ---------------------------------------------------------------------------
+# Provider routing: each optional package fails with its install hint, Gemini key and model defaults
+# ---------------------------------------------------------------------------
+
+_OPTIONAL_PACKAGES = [
+    ("Anthropic", "langchain_anthropic", "anthropic"),
+    ("Bedrock", "langchain_aws", "aws"),
+    ("Gemini", "langchain_google_genai", "google"),
+]
+
+
+def _exporting() -> Any:
+    """Routes the spans ``spans.py`` starts through a real ``TracerProvider`` into an in-memory
+    exporter, so a test sees exactly the spans an OTLP exporter would receive."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    import launchdarkly_ai_langchain_agents.spans as spans_mod
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return patch.object(spans_mod.trace, "get_tracer", provider.get_tracer), exporter
+
+
+def _exported_root(exporter: Any) -> Any:
+    roots = [s for s in exporter.get_finished_spans() if s.name == "invoke_agent"]
+    assert len(roots) == 1
+    return roots[0]
+
+
+async def _run(path: str, cfg: dict[str, Any]) -> None:
+    from launchdarkly_ai_langchain_agents import create_langchain_agents_handler
+
+    handler = create_langchain_agents_handler()
+    if path == "invoke":
+        await handler(cfg, "q")
+        return
+    async for _ in await handler.stream(cfg, "q"):
+        pass
+
+
+class TestOptionalPackagesAndGeminiKey:
+    @pytest.mark.parametrize("path", ["invoke", "stream"])
+    @pytest.mark.parametrize(("provider", "module", "extra"), _OPTIONAL_PACKAGES)
+    async def test_a_missing_package_fails_the_run_and_names_the_install(
+        self, path: str, provider: str, module: str, extra: str
+    ) -> None:
+        from opentelemetry.trace import StatusCode
+
+        ctx, exporter = _exporting()
+        cfg = {**BASE_CONFIG, "provider": {"name": provider}, "model": {"name": "m"}}
+        with ctx, patch.dict("sys.modules", {module: None}):
+            with pytest.raises(ImportError) as raised:
+                await _run(path, cfg)
+        assert f'pip install "launchdarkly-ai-langchain-agents[{extra}]"' in str(
+            raised.value
+        )
+        assert isinstance(raised.value.__cause__, ImportError)
+        assert _exported_root(exporter).status.status_code is StatusCode.ERROR
+
+    @pytest.mark.parametrize("path", ["invoke", "stream"])
+    async def test_no_gemini_key_fails_before_any_request(
+        self, path: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from opentelemetry.trace import StatusCode
+
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+        ctor = MagicMock()
+        ctx, exporter = _exporting()
+        cfg = {**BASE_CONFIG, "provider": {"name": "Gemini"}, "model": {"name": "m"}}
+        with (
+            ctx,
+            patch.dict(
+                "sys.modules",
+                {"langchain_google_genai": MagicMock(ChatGoogleGenerativeAI=ctor)},
+            ),
+            pytest.raises(ValueError, match="GOOGLE_API_KEY or GEMINI_API_KEY"),
+        ):
+            await _run(path, cfg)
+        ctor.assert_not_called()
+        assert _exported_root(exporter).status.status_code is StatusCode.ERROR
+
+    @pytest.mark.parametrize(
+        ("google", "gemini", "expected"),
+        [
+            (None, "gemini-key", {"google_api_key": "gemini-key"}),
+            ("", "gemini-key", {"google_api_key": "gemini-key"}),
+            ("google-key", "gemini-key", {}),
+        ],
+    )
+    def test_the_key_comes_from_google_api_key_then_gemini_api_key(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        google: str | None,
+        gemini: str,
+        expected: dict[str, str],
+    ) -> None:
+        import launchdarkly_ai_langchain_agents.handler as handler_mod
+
+        if google is None:
+            monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+        else:
+            monkeypatch.setenv("GOOGLE_API_KEY", google)
+        monkeypatch.setenv("GEMINI_API_KEY", gemini)
+        assert handler_mod._gemini_api_key_kwargs() == expected
+
+    @pytest.mark.parametrize(
+        ("google", "gemini", "used"),
+        [
+            (None, "gemini-key", "gemini-key"),
+            ("google-key", "gemini-key", "google-key"),
+        ],
+    )
+    def test_the_real_class_gets_the_chosen_key(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        google: str | None,
+        gemini: str,
+        used: str,
+    ) -> None:
+        pytest.importorskip("langchain_google_genai")
+        import launchdarkly_ai_langchain_agents.handler as handler_mod
+
+        if google is None:
+            monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+        else:
+            monkeypatch.setenv("GOOGLE_API_KEY", google)
+        monkeypatch.setenv("GEMINI_API_KEY", gemini)
+        model = handler_mod._make_default_chat_model(
+            {**BASE_CONFIG, "provider": {"name": "Gemini"}}
+        )
+        assert model.google_api_key.get_secret_value() == used
+
+    def test_an_empty_gemini_model_name_falls_back_to_gemini_2_5_flash(self) -> None:
+        pytest.importorskip("langchain_google_genai")
+        import launchdarkly_ai_langchain_agents.handler as handler_mod
+
+        cfg = {**BASE_CONFIG, "provider": {"name": "Gemini"}, "model": {"name": ""}}
+        model = handler_mod._make_default_chat_model(cfg)
+        assert model.model.endswith("gemini-2.5-flash")
+
+    @pytest.mark.parametrize("provider", ["Google", "Google AI", "Vertex", "Azure"])
+    def test_a_near_miss_provider_name_falls_back_to_chat_openai(
+        self, monkeypatch: pytest.MonkeyPatch, provider: str
+    ) -> None:
+        """Only ``gemini`` routes to Gemini; a name that looks like Google's, or one the SDK does
+        not recognise, builds ``ChatOpenAI``."""
+        from langchain_openai import ChatOpenAI
+
+        import launchdarkly_ai_langchain_agents.handler as handler_mod
+
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        cfg = {**BASE_CONFIG, "provider": {"name": provider}, "model": {"name": "m"}}
+        assert type(handler_mod._make_default_chat_model(cfg)) is ChatOpenAI
+
+    @pytest.mark.parametrize(
+        "provider",
+        [{"name": ""}, {"name": None}, {}, None, "missing"],
+        ids=["empty-name", "none-name", "no-name", "none-provider", "missing-provider"],
+    )
+    def test_an_empty_or_missing_provider_falls_back_to_chat_openai(
+        self, monkeypatch: pytest.MonkeyPatch, provider: Any
+    ) -> None:
+        """A config with no usable provider name builds ``ChatOpenAI`` instead of raising."""
+        from langchain_openai import ChatOpenAI
+
+        import launchdarkly_ai_langchain_agents.handler as handler_mod
+
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        cfg = {k: v for k, v in BASE_CONFIG.items() if k != "provider"}
+        cfg["model"] = {"name": "m"}
+        if provider != "missing":
+            cfg["provider"] = provider
+        assert type(handler_mod._make_default_chat_model(cfg)) is ChatOpenAI
+
+
+# ---------------------------------------------------------------------------
+# Gemini through the real ChatGoogleGenerativeAI: request shape, signatures, usage, blocked replies
+# ---------------------------------------------------------------------------
+
+
+def _gemini_reply(
+    parts: list[Any] | None,
+    finish: Any = None,
+    usage: Any = None,
+) -> Any:
+    from google.genai import types
+
+    return types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                content=None
+                if parts is None
+                else types.Content(role="model", parts=parts),
+                finish_reason=finish or types.FinishReason.STOP,
+            )
+        ],
+        usage_metadata=usage,
+    )
+
+
+async def _run_gemini(
+    path: str,
+    replies: list[Any],
+    cfg: dict[str, Any],
+    tool_handlers: dict[str, Any] | None = None,
+) -> tuple[Any, list[dict[str, Any]], Any]:
+    """Runs the handler on the real ``ChatGoogleGenerativeAI`` with only the two genai calls it
+    makes replaced. Each reply is one response, or a list of streamed chunks. Returns the result
+    (the ``done`` event on ``stream``), every request's kwargs, and the span recorder."""
+    import launchdarkly_ai_langchain_agents.handler as handler_mod
+    from launchdarkly_ai_langchain_agents import create_langchain_agents_handler
+
+    requests: list[dict[str, Any]] = []
+    pending = list(replies)
+    build = handler_mod._make_default_chat_model
+
+    async def generate_content(**kwargs: Any) -> Any:
+        requests.append(kwargs)
+        reply = pending.pop(0)
+        return reply[-1] if isinstance(reply, list) else reply
+
+    async def generate_content_stream(**kwargs: Any) -> Any:
+        requests.append(kwargs)
+        reply = pending.pop(0)
+
+        async def chunks() -> AsyncIterator[Any]:
+            for chunk in reply if isinstance(reply, list) else [reply]:
+                yield chunk
+
+        return chunks()
+
+    def stubbed(*args: Any, **kwargs: Any) -> Any:
+        model = build(*args, **kwargs)
+        model.client.aio.models.generate_content = generate_content
+        model.client.aio.models.generate_content_stream = generate_content_stream
+        return model
+
+    ctx, rec = _recording()
+    handler = create_langchain_agents_handler()
+    with ctx, patch.object(handler_mod, "_make_default_chat_model", stubbed):
+        if path == "invoke":
+            result = await handler(cfg, "q", tool_handlers or {})
+        else:
+            events = [
+                event
+                async for event in await handler.stream(cfg, "q", tool_handlers or {})
+            ]
+            result = next(event for event in events if event.get("type") == "done")
+    return result, requests, rec
+
+
+_GEMINI_CONFIG: dict[str, Any] = {
+    **BASE_CONFIG,
+    "provider": {"name": "Gemini"},
+    "model": {"name": "gemini-3.1-pro-preview"},
+}
+
+
+def _model_parts(request: dict[str, Any]) -> list[Any]:
+    return [
+        part
+        for content in request["contents"]
+        if content.role == "model"
+        for part in (content.parts or [])
+    ]
+
+
+@pytest.mark.parametrize("path", ["invoke", "stream"])
+class TestGeminiRealClass:
+    @pytest.fixture(autouse=True)
+    def _genai(self) -> None:
+        pytest.importorskip("langchain_google_genai")
+
+    async def test_a_tool_call_keeps_its_signature_and_its_result_is_paired(
+        self, path: str
+    ) -> None:
+        from google.genai import types
+
+        replies = [
+            _gemini_reply(
+                [
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            name="search", args={"q": "x"}
+                        ),
+                        thought_signature=b"call-sig",
+                    )
+                ]
+            ),
+            _gemini_reply([types.Part(text="done")]),
+        ]
+        result, requests, _rec = await _run_gemini(
+            path,
+            replies,
+            {**_GEMINI_CONFIG, "tools": TOOL_CONFIG["tools"]},
+            {"search": lambda _args: "found"},
+        )
+        assert result["output"] == "done"
+        assert len(requests) == 2
+        calls = [part for part in _model_parts(requests[1]) if part.function_call]
+        assert [part.thought_signature for part in calls] == [b"call-sig"]
+        contents = requests[1]["contents"]
+        call_index = next(
+            i
+            for i, content in enumerate(contents)
+            if any(part.function_call for part in content.parts or [])
+        )
+        responses = [
+            part.function_response
+            for part in contents[call_index + 1].parts or []
+            if part.function_response
+        ]
+        assert [response.name for response in responses] == ["search"]
+
+    async def test_a_text_part_keeps_its_signature(self, path: str) -> None:
+        from google.genai import types
+
+        replies = [
+            _gemini_reply(
+                [
+                    types.Part(text="Looking it up.", thought_signature=b"text-sig"),
+                    types.Part(
+                        function_call=types.FunctionCall(name="search", args={"q": "x"})
+                    ),
+                ]
+            ),
+            _gemini_reply([types.Part(text="done")]),
+        ]
+        _result, requests, _rec = await _run_gemini(
+            path,
+            replies,
+            {**_GEMINI_CONFIG, "tools": TOOL_CONFIG["tools"]},
+            {"search": lambda _args: "found"},
+        )
+        texts = [part for part in _model_parts(requests[1]) if part.text]
+        assert [part.thought_signature for part in texts] == [b"text-sig"]
+
+    async def test_thinking_level_is_sent_in_the_api_spelling_without_thoughts(
+        self, path: str
+    ) -> None:
+        from google.genai import types
+
+        cfg = {
+            **_GEMINI_CONFIG,
+            "model": {
+                "name": "gemini-3.1-pro-preview",
+                "parameters": {"thinking_level": "low", "include_thoughts": True},
+            },
+        }
+        _result, requests, _rec = await _run_gemini(
+            path, [_gemini_reply([types.Part(text="hi")])], cfg
+        )
+        thinking = requests[0]["config"].thinking_config
+        assert thinking.thinking_level == types.ThinkingLevel.LOW
+        assert thinking.include_thoughts is None
+        assert thinking.thinking_budget is None
+
+    async def test_usage_counts_thinking_tokens_once_per_turn(self, path: str) -> None:
+        from google.genai import types
+
+        def usage(candidates: int) -> Any:
+            return types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=12,
+                candidates_token_count=candidates,
+                thoughts_token_count=5,
+                total_token_count=17 + candidates,
+            )
+
+        # Gemini reports a running total on every streamed chunk.
+        reply = [
+            _gemini_reply([types.Part(text="h")], usage=usage(1)),
+            _gemini_reply([types.Part(text="i")], usage=usage(3)),
+        ]
+        result, _requests, rec = await _run_gemini(path, [reply], _GEMINI_CONFIG)
+        assert result["usage"] == {"input_tokens": 12, "output_tokens": 8}
+        attrs = rec.named("chat ")[0].attributes
+        assert attrs["gen_ai.usage.input_tokens"] == 12
+        assert attrs["gen_ai.usage.output_tokens"] == 8
+
+    async def test_config_system_messages_reach_system_instruction_joined_by_newlines(
+        self, path: str
+    ) -> None:
+        """The handler joins the config's system messages with newlines into one system prompt,
+        which reaches Gemini as the request's system instruction."""
+        from google.genai import types
+
+        cfg = {k: v for k, v in _GEMINI_CONFIG.items() if k != "instructions"}
+        cfg["messages"] = [
+            {"role": "system", "content": "Be brief."},
+            {"role": "system", "content": "Answer in French."},
+        ]
+        _result, requests, _rec = await _run_gemini(
+            path, [_gemini_reply([types.Part(text="ok")])], cfg
+        )
+        parts = requests[0]["config"].system_instruction.parts
+        assert [part.text for part in parts] == ["Be brief.\nAnswer in French."]
+
+    async def test_a_blocked_reply_with_no_parts_ends_as_content_filter(
+        self, path: str
+    ) -> None:
+        from google.genai import types
+        from opentelemetry.trace import StatusCode
+
+        result, _requests, rec = await _run_gemini(
+            path,
+            [_gemini_reply(None, finish=types.FinishReason.SAFETY)],
+            _GEMINI_CONFIG,
+        )
+        assert result["output"] == ""
+        chat = rec.named("chat ")[0]
+        assert list(chat.attributes["gen_ai.response.finish_reasons"]) == [
+            "content_filter"
+        ]
+        assert StatusCode.ERROR not in chat.statuses
+        assert StatusCode.ERROR not in rec.root.statuses
+
+
+async def test_gemini_sends_each_system_text_part_as_its_own_part() -> None:
+    """A system message with two text parts reaches Gemini as two system instruction parts, in
+    order, on the model the Gemini route builds."""
+    pytest.importorskip("langchain_google_genai")
+    from google.genai import types
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    import launchdarkly_ai_langchain_agents.handler as handler_mod
+
+    model = handler_mod._make_default_chat_model(_GEMINI_CONFIG)
+    requests: list[dict[str, Any]] = []
+
+    async def generate_content(**kwargs: Any) -> Any:
+        requests.append(kwargs)
+        return _gemini_reply([types.Part(text="hi")])
+
+    model.client.aio.models.generate_content = generate_content
+    await model.ainvoke(
+        [
+            SystemMessage(
+                content=[{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+            ),
+            HumanMessage("q"),
+        ]
+    )
+    parts = requests[0]["config"].system_instruction.parts
+    assert [part.text for part in parts] == ["a", "b"]
+
+
+def _exported_spans() -> Any:
+    """A real TracerProvider and InMemorySpanExporter behind the handler's tracer lookup."""
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return patch.object(trace, "get_tracer", provider.get_tracer), exporter
+
+
+def _tool_spans(exporter: Any) -> dict[str, Any]:
+    return {
+        s.attributes["gen_ai.tool.name"]: s
+        for s in exporter.get_finished_spans()
+        if s.name.startswith("execute_tool")
+    }
+
+
+_GOOD_BAD_CONFIG: dict[str, Any] = {
+    **BASE_CONFIG,
+    "tools": {
+        name: {"description": name, "parameters": {"type": "object", "properties": {}}}
+        for name in ("good", "bad")
+    },
+}
+
+
+def _refuse_unrecordable_result(real: Any) -> Any:
+    """Wraps the shared content writer so a bare ``object()`` result cannot be recorded: the
+    shared encoder no longer raises, so this stands in for any failure while recording."""
+
+    def _write(span: Any, capture: bool, **kwargs: Any) -> None:
+        if type(kwargs.get("result")) is object:
+            raise TypeError("cannot record")
+        real(span, capture, **kwargs)
+
+    return _write
+
+
+class TestFailedToolSpanErrorType:
+    """TELEMETRY-CONTRACT.md sections 4 and 6: an ERROR tool span carries `error.type`
+    `tool_error` and no result; an OK one carries no `error.type`, and an abandoned or cancelled one is `cancelled`."""
+
+    @pytest.mark.asyncio
+    async def test_marks_only_the_failed_call(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        async def _good(_args: Any) -> str:
+            return "fine"
+
+        async def _bad(_args: Any) -> str:
+            raise RuntimeError("tool exploded")
+
+        llm = _FakeToolModel(
+            replies=[
+                _ai_message(tool_calls=[{"name": "good", "args": {}, "id": "c1"}]),
+                _ai_message(tool_calls=[{"name": "bad", "args": {}, "id": "c2"}]),
+            ]
+        )
+        ctx, exporter = _exported_spans()
+        with ctx, pytest.raises(Exception, match="tool exploded"):
+            await create_langchain_agents_handler(llm, capture_content=True)(
+                _GOOD_BAD_CONFIG, "q", {"good": _good, "bad": _bad}
+            )
+
+        tools = _tool_spans(exporter)
+        good, bad = tools["good"], tools["bad"]
+        assert good.status.status_code is StatusCode.OK
+        assert "error.type" not in good.attributes
+        assert good.attributes["gen_ai.tool.call.result"] == "fine"
+        assert bad.status.status_code is StatusCode.ERROR
+        assert bad.attributes["error.type"] == "tool_error"
+        assert "gen_ai.tool.call.result" not in bad.attributes
+
+    @pytest.mark.asyncio
+    async def test_teardown_and_unrecordable_results_are_marked(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # An ordinary run failure (not a cancellation) leaves its open call `tool_error`.
+        # A cancelled run is the next test.
+        from opentelemetry.trace import StatusCode
+
+        monkeypatch.setattr(
+            spans_mod,
+            "set_tool_call_content_attributes",
+            _refuse_unrecordable_result(spans_mod.set_tool_call_content_attributes),
+        )
+
+        from launchdarkly_ai_langchain_agents.spans import build_span_callbacks
+
+        ctx, exporter = _exported_spans()
+        with ctx:
+            callbacks = build_span_callbacks(BASE_CONFIG, None, capture_content=True)
+            handler = callbacks._handler
+            await handler.on_tool_start({"name": "unrecordable"}, "{}", run_id="r1")
+            with pytest.raises(TypeError):
+                await handler.on_tool_end(object(), run_id="r1")
+            await handler.on_tool_start({"name": "open"}, "{}", run_id="r2")
+            callbacks.close_open_spans(RuntimeError("run failed"))
+
+        for span in _tool_spans(exporter).values():
+            assert span.status.status_code is StatusCode.ERROR
+            assert span.attributes["error.type"] == "tool_error"
+            assert "gen_ai.tool.call.result" not in span.attributes
+        assert set(_tool_spans(exporter)) == {"unrecordable", "open"}
+
+    @pytest.mark.asyncio
+    async def test_an_abandoned_call_ends_cancelled(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        from launchdarkly_ai_langchain_agents.spans import build_span_callbacks
+
+        ctx, exporter = _exported_spans()
+        with ctx:
+            callbacks = build_span_callbacks(BASE_CONFIG, None, capture_content=True)
+            await callbacks._handler.on_tool_start({"name": "open"}, "{}", run_id="r1")
+            callbacks.abandon_open_spans(set())
+
+        tool = _tool_spans(exporter)["open"]
+        assert tool.status.status_code is StatusCode.ERROR
+        assert tool.attributes["error.type"] == "cancelled"
+        assert tool.attributes["launchdarkly.run.cancelled"] is True
+        assert tool.attributes["launchdarkly.stream.abandoned"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_tool_that_failed_and_a_cancelled_run_end_cancelled(self) -> None:
+        # Cancellation wins over tool_error when both apply.
+        import asyncio
+
+        from opentelemetry.trace import StatusCode
+
+        from launchdarkly_ai_langchain_agents.spans import build_span_callbacks
+
+        ctx, exporter = _exported_spans()
+        with ctx:
+            callbacks = build_span_callbacks(BASE_CONFIG, None, capture_content=True)
+            await callbacks._handler.on_tool_start({"name": "open"}, "{}", run_id="r1")
+            callbacks.close_open_spans(asyncio.CancelledError())
+
+        tool = _tool_spans(exporter)["open"]
+        assert tool.status.status_code is StatusCode.ERROR
+        assert tool.attributes["error.type"] == "cancelled"
+        assert tool.attributes["launchdarkly.run.cancelled"] is True
