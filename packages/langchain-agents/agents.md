@@ -104,6 +104,8 @@ async def executor(args):
 
 The `schema` field accepts a JSON Schema dict. Tool executor receives parsed args — do not call `json.loads` inside the executor.
 
+On Bedrock Nova, tool or handoff names outside `[a-zA-Z0-9_]{1,64}` are sent to the model under underscore aliases; dispatch, spans, and events keep the LaunchDarkly key.
+
 ### 3. Agent Construction and Invocation
 
 ```python

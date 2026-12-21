@@ -1909,6 +1909,88 @@ class TestNativeHandoffRealStateGraph:
         ) in _sent(models["butler"])
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model", "tool_name", "handoff_name"),
+        [
+            ("us.amazon.nova-pro-v1:0", "get_slots", "transfer_to_customer_support"),
+            (
+                "anthropic.claude-3-haiku-20240307-v1:0",
+                "get-slots",
+                "transfer_to_customer-support",
+            ),
+        ],
+    )
+    async def test_bedrock_handoff_binding_and_history(
+        self, model: str, tool_name: str, handoff_name: str
+    ) -> None:
+        from langchain_core.messages import AIMessage
+
+        target = "customer-support"
+        graph_def = _handoff_graph_def(
+            [target],
+            root_tools={
+                "get-slots": {
+                    "description": "look up",
+                    "parameters": {"type": "object"},
+                }
+            },
+        )
+        assert graph_def.root is not None
+        graph_def.root.config.update(
+            provider={"name": "Bedrock"}, model={"name": model}
+        )
+        factory, models = _scripted_models(
+            {
+                "router": [_tool_call_msg((handoff_name, "handoff"))],
+                target: [AIMessage(content="support answer")],
+            }
+        )
+        result, _ = await _run_handoff(graph_def, factory, {"get-slots": MagicMock()})
+
+        assert {
+            tool.name for tool in models["router"].bind_tools.call_args.args[0]
+        } == {tool_name, handoff_name}
+        assert result["response"] == "support answer"
+        assert ("ai", "[Tool call] transfer_to_customer-support {}") in _sent(
+            models[target]
+        )
+
+    @pytest.mark.asyncio
+    async def test_nova_handoff_aliases_are_independent_of_edge_order(self) -> None:
+        from langchain_core.messages import AIMessage
+
+        long_target = "x" * 70
+        long_alias = "transfer_to_" + "x" * 52
+        expected = {
+            "a-b": "transfer_to_a_b_2",
+            "a_b": "transfer_to_a_b",
+            long_target + "a": long_alias,
+            long_target + "b": long_alias[:62] + "_2",
+        }
+        for targets in (list(expected), list(reversed(expected))):
+            graph_def = _handoff_graph_def(targets)
+            assert graph_def.root is not None
+            graph_def.root.config.update(
+                provider={"name": "Bedrock"}, model={"name": "us.amazon.nova-pro-v1:0"}
+            )
+            factory, models = _scripted_models(
+                {
+                    "router": [AIMessage(content="done")],
+                    **{target: [] for target in targets},
+                }
+            )
+            await _run_handoff(graph_def, factory)
+
+            bound = {
+                tool.description: tool.name
+                for tool in models["router"].bind_tools.call_args.args[0]
+            }
+            assert bound == {
+                f"Transfer control to the {target} agent": name
+                for target, name in expected.items()
+            }
+
+    @pytest.mark.asyncio
     async def test_own_tool_loop_stays_native(self) -> None:
         """Only the history from before a node was entered is rewritten: a node's
         own tool call and its result reach its next model call unchanged."""

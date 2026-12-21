@@ -5,6 +5,7 @@ Covers the generic handler tests and the LangChain span name.
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -697,6 +698,100 @@ class _FakeToolModel(BaseChatModel):
         return "fake-tool-model"
 
 
+class _BindingModel(_FakeToolModel):
+    bound_names: dict[str, str] = pydantic.Field(default_factory=dict)
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+        self.bound_names = {tool.description: tool.name for tool in tools}
+        return self
+
+
+async def _bound_tool_names(
+    provider: str, model: str, keys: tuple[str, ...]
+) -> dict[str, str]:
+    config = _make_config(
+        provider={"name": provider},
+        model={"name": model},
+        tools={
+            key: {
+                "description": f"Tool for {key!r}",
+                "parameters": {"type": "object"},
+            }
+            for key in keys
+        },
+    )
+    llm = _BindingModel(replies=[_ai_message("done")])
+    await create_langchain_agents_handler(llm)(
+        config, "q", dict.fromkeys(keys, AsyncMock())
+    )
+    return {key: llm.bound_names[f"Tool for {key!r}"] for key in keys}
+
+
+class TestNovaToolBinding:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "expected",
+        [
+            {"get-available-slots": "get_available_slots"},
+            {"a.b.c": "a_b_c", "get slots": "get_slots", "1-tool": "1_tool"},
+            {"café-lookup": "caf__lookup", "emoji😀x": "emoji_x"},
+            {"": "tool"},
+            {"a" * 70: "a" * 64},
+            {"a" * 70: "a" * 64, "a" * 70 + "-x": "a" * 62 + "_2"},
+            {"Get-Slots": "Get_Slots", "get-slots": "get_slots"},
+            {"get-slots": "get_slots_2", "get_slots": "get_slots"},
+            {
+                "a b": "a_b_3",
+                "a-b": "a_b_4",
+                "a.b": "a_b_5",
+                "a_b": "a_b",
+                "a_b_2": "a_b_2",
+            },
+            {"x.y": "x_y_2", "x-y": "x_y"},
+            {"a😀": "a__2", "a\uffff": "a_"},
+        ],
+    )
+    async def test_nova_name_table(self, expected: dict[str, str]) -> None:
+        for keys in (tuple(expected), tuple(reversed(expected))):
+            assert (
+                await _bound_tool_names("Bedrock", "amazon.nova-pro-v1:0", keys)
+                == expected
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("provider", "model", "expected"),
+        [
+            ("Bedrock", "amazon.nova-pro-v1:0", "get_slots"),
+            ("Bedrock", "us.amazon.nova-pro-v1:0", "get_slots"),
+            ("Bedrock", "eu.amazon.nova-pro-v1:0", "get_slots"),
+            ("Bedrock", "apac.amazon.nova-pro-v1:0", "get_slots"),
+            ("Bedrock", "global.amazon.nova-pro-v1:0", "get_slots"),
+            (
+                "Bedrock",
+                "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-pro-v1:0",
+                "get_slots",
+            ),
+            (
+                "Bedrock",
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.amazon.nova-pro-v1:0",
+                "get_slots",
+            ),
+            ("Bedrock", "amazon.titan-text-express-v1", "get-slots"),
+            ("Bedrock", "anthropic.claude-3-haiku-20240307-v1:0", "get-slots"),
+            ("Bedrock", "supernova", "get-slots"),
+            ("Bedrock", "amazon.novacustom", "get-slots"),
+            ("OpenAI", "amazon.nova-pro-v1:0", "get-slots"),
+        ],
+    )
+    async def test_nova_detection(
+        self, provider: str, model: str, expected: str
+    ) -> None:
+        assert await _bound_tool_names(provider, model, ("get-slots",)) == {
+            "get-slots": expected
+        }
+
+
 def _ai_message(
     content: Any = "",
     input_tokens: int = 10,
@@ -939,6 +1034,56 @@ class TestSpanTree:
         chat_output = rec.named("chat ")[0].attributes["gen_ai.output.messages"]
         assert '"get-slots"' in chat_output
         assert '"get_slots_2"' not in chat_output
+        chat_input = rec.named("chat ")[1].attributes["gen_ai.input.messages"]
+        assert [
+            part["name"]
+            for message in json.loads(chat_input)
+            for part in message["parts"]
+            if part["type"] == "tool_call"
+        ] == ["get-slots"]
+
+    @pytest.mark.asyncio
+    async def test_nova_root_captures_original_key_in_terminal_tool_call(self) -> None:
+        from langchain.agents import create_agent
+
+        config = _make_config(
+            provider={"name": "Bedrock"},
+            model={"name": "us.amazon.nova-pro-v1:0"},
+            tools={"get-slots": TOOL_CONFIG["tools"]["search"]},
+        )
+        llm = _BindingModel(
+            replies=[
+                _ai_message(
+                    tool_calls=[
+                        {"name": "get_slots", "args": {"q": "x"}, "id": "call_1"}
+                    ]
+                )
+            ]
+        )
+        lookup = AsyncMock()
+        ctx, rec = _recording()
+        with (
+            ctx,
+            patch(
+                "langchain.agents.create_agent",
+                side_effect=lambda *args, **kwargs: create_agent(
+                    *args, **kwargs, interrupt_before=["tools"]
+                ),
+            ),
+        ):
+            await create_langchain_agents_handler(llm, capture_content=True)(
+                config, "q", {"get-slots": lookup}
+            )
+
+        assert list(llm.bound_names.values()) == ["get_slots"]
+        lookup.assert_not_called()
+        root_output = json.loads(rec.root.attributes["gen_ai.output.messages"])
+        assert [
+            part["name"]
+            for message in root_output
+            for part in message["parts"]
+            if part["type"] == "tool_call"
+        ] == ["get-slots"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("stream", [False, True])
