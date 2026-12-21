@@ -9,7 +9,7 @@ Instead a proxy replaces that object everywhere it is held. It hands out no-op s
 a handler run is being iterated (see :func:`suppressed`), so ADK use outside the handler keeps
 its spans. The proxy stays installed once added and is a pass-through whenever the flag is off.
 
-ponytail: proven on google-adk 2.9.2. If a later ADK builds its tracer some other way, spans
+Limit: proven on google-adk 2.9.2. If a later ADK builds its tracer some other way, spans
 reappear (the tests catch it); nothing breaks.
 """
 

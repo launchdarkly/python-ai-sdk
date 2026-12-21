@@ -1440,7 +1440,7 @@ class TestExporterAdkErrorEvent:
 
 
 class TestChatSpanFailsOnErrorResponse:
-    """Jeff review item 1 / Bugbot: chat span must be failed, not OK, on an error response."""
+    """The chat span must be failed, not OK, on an error response."""
 
     async def test_error_response_fails_the_chat_span(self) -> None:
         await create_google_adk_agents_handler()(BASE_CONFIG, "hello")
@@ -1466,7 +1466,7 @@ class TestChatSpanFailsOnErrorResponse:
         assert spans_mod.fail_span.call_args.args[0] is model_span
         assert isinstance(spans_mod.fail_span.call_args.args[1], AdkErrorEvent)
         spans_mod.finish_model_span.assert_not_called()
-        # Failed chat spans still record usage / finish reason (Bugbot).
+        # Failed chat spans still record usage / finish reason.
         model_span.set_attribute.assert_any_call("gen_ai.usage.input_tokens", 3)
         model_span.set_attribute.assert_any_call("gen_ai.usage.output_tokens", 1)
 
@@ -1490,7 +1490,7 @@ class TestChatSpanFailsOnErrorResponse:
 
 
 class TestOriginalExceptionPreserved:
-    """Jeff review item 2: when ADK re-raises after yielding an error event,
+    """When ADK re-raises after yielding an error event,
     the original exception must propagate, not an AdkErrorEvent replacement."""
 
     async def test_adk_reraise_preserves_original_exception(

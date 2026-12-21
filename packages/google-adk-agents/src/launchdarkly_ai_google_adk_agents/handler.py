@@ -878,7 +878,7 @@ def _schema_signature(parameters: Any) -> inspect.Signature | None:
     if not isinstance(properties, dict):
         return None
     required = set(parameters.get("required") or [])
-    # ponytail: a property name that is not a Python identifier cannot be a parameter, so ADK
+    # Limit: a property name that is not a Python identifier cannot be a parameter, so ADK
     # drops that argument. Upgrade to a BaseTool subclass if such schemas show up.
     return inspect.Signature(
         [
