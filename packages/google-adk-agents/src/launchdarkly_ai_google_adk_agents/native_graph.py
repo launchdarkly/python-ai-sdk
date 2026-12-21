@@ -52,9 +52,15 @@ from .spans import usage_counts
 
 try:
     from google.adk.agents.llm_agent import LlmAgent
+    from google.adk.plugins.base_plugin import BasePlugin
     from google.adk.runners import InMemoryRunner
     from google.adk.tools.function_tool import FunctionTool
 except ImportError:  # pragma: no cover - unit tests patch these names
+
+    class BasePlugin:  # type: ignore[no-redef]
+        def __init__(self, name: str) -> None:
+            self.name = name
+
     LlmAgent = None
     InMemoryRunner = None
     FunctionTool = None
@@ -82,6 +88,69 @@ class GoogleAdkNativeGraphOptions(TypedDict, total=False):
     location: str
     model: Any
     capture_content: bool
+
+
+class _Handoff:
+    """The next node for one node run. The first transfer call decides it.
+
+    ADK runs a response's function calls concurrently, so finish order says nothing about
+    which call came first. ``observe`` records the transfer calls of each model response in
+    response order, before any of its tools start; ``claim`` then ranks a call by its turn
+    and its position in that response, so an earlier turn beats a later one and, within a
+    turn, the lowest position wins whatever finishes first.
+    """
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.target: str | None = None
+        self._turn = 0
+        self._calls: list[str] = []
+        self._claimed: set[int] = set()
+        self._best: tuple[int, float] | None = None
+
+    def observe(self, call_names: list[str]) -> None:
+        self._turn += 1
+        self._calls = call_names
+        self._claimed = set()
+
+    def claim(self, tool_name: str, target_key: str) -> None:
+        # A call is matched to a position by tool name, taking the earliest position of that
+        # name not yet claimed, so a repeated call ([c, b, c]) keeps its earliest slot. A call
+        # with no recorded position ranks last, so the first to run wins among those.
+        position = float("inf")
+        for index, name in enumerate(self._calls):
+            if name == tool_name and index not in self._claimed:
+                self._claimed.add(index)
+                position = index
+                break
+        rank = (self._turn, position)
+        if self._best is None or rank < self._best:
+            self._best = rank
+            self.target = target_key
+
+
+class _HandoffOrderPlugin(BasePlugin):  # type: ignore[misc]
+    """Tells the handoff the order of a response's function calls before its tools run."""
+
+    def __init__(self, handoff: _Handoff) -> None:
+        super().__init__(name="ld_handoff_order")
+        self._handoff = handoff
+
+    async def after_model_callback(
+        self, *, callback_context: Any, llm_response: Any
+    ) -> None:
+        if getattr(llm_response, "partial", False):
+            return
+        parts = getattr(getattr(llm_response, "content", None), "parts", None) or []
+        self._handoff.observe(
+            [
+                str(getattr(call, "name", ""))
+                for part in parts
+                if (call := getattr(part, "function_call", None)) is not None
+            ]
+        )
 
 
 class _AdkGraphRunner:
@@ -150,7 +219,7 @@ class _AdkGraphRunner:
                     ld_context,
                     make_graph_track_data(graph_def.key, run_id),
                 )
-            handoff: dict[str, str | None] = {"target": None}
+            handoff = _Handoff()
             names = _NodeNames()
             agents = _build_agents(
                 graph_def, variables, tool_handlers, handoff, names, self._options
@@ -175,7 +244,7 @@ class _AdkGraphRunner:
                         1,
                     )
                 path.append(current.key)
-                handoff["target"] = None
+                handoff.reset()
                 # Each entry into a node is its own model call, tracked under its own run id;
                 # graph-level events keep the graph's.
                 node_run_id = str(uuid.uuid4())
@@ -201,6 +270,7 @@ class _AdkGraphRunner:
                     _config_turns(node_config, variables) + list(seed or []),
                     spent,
                     plugin=plugin,
+                    handoff=handoff,
                 )
                 open_plugin = None
                 plugin.abandon_open_spans()
@@ -220,7 +290,7 @@ class _AdkGraphRunner:
                         1,
                     )
                     _track_node_tokens(client, ld_context, td, spent)
-                target = handoff["target"]
+                target = handoff.target
                 if target and ld_context is not None:
                     get_client().track(
                         "$ld:ai:graph:handoff_success",
@@ -391,7 +461,7 @@ def _build_agents(
     graph_def: Any,
     variables: dict[str, Any],
     tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
-    handoff: dict[str, str | None],
+    handoff: _Handoff,
     names: _NodeNames,
     options: dict[str, Any],
 ) -> dict[str, Any]:
@@ -432,7 +502,7 @@ def _visit(
     agents: dict[str, Any],
     variables: dict[str, Any],
     tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
-    handoff: dict[str, str | None],
+    handoff: _Handoff,
     names: _NodeNames,
     options: dict[str, Any],
 ) -> None:
@@ -517,15 +587,15 @@ def _node_tools(
 
 def _transfer_tool(
     target_key: str,
-    handoff: dict[str, str | None],
+    handoff: _Handoff,
     names: _NodeNames,
     description: str,
 ) -> Any:
+    tool_name = f"transfer_to_{names.name_for(target_key)}"
+
     def _select() -> str:
-        # The first transfer in a turn wins; later ones in the same turn are ignored.
-        if handoff["target"] is None:
-            handoff["target"] = target_key
-        return str(handoff["target"])
+        handoff.claim(tool_name, target_key)
+        return str(handoff.target)
 
     return make_function_tool(
         FunctionTool,
@@ -547,10 +617,14 @@ async def _run_agent(
     spent: dict[str, int],
     *,
     plugin: LaunchDarklyTelemetryPlugin | None = None,
+    handoff: _Handoff | None = None,
 ) -> str:
     runner_kwargs: dict[str, Any] = {"app_name": _APP}
-    if plugin is not None:
-        runner_kwargs["plugins"] = [plugin]
+    plugins = [
+        p for p in (plugin, _HandoffOrderPlugin(handoff) if handoff else None) if p
+    ]
+    if plugins:
+        runner_kwargs["plugins"] = plugins
     runner = InMemoryRunner(agent, **runner_kwargs)
     session = await runner.session_service.create_session(app_name=_APP, user_id="user")
     if history:

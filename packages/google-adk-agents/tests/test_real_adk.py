@@ -421,3 +421,102 @@ async def test_first_handoff_in_a_turn_wins(
         if c.args[0] == "$ld:ai:graph:node"
     ]
     assert nodes == ["a", "b"]
+
+
+class ScriptedTransfersLlm(ScriptedLlm):
+    """First turn calls the named transfer tools, in order, in one response."""
+
+    order: list[str] = []  # noqa: RUF012 - pydantic copies field defaults
+
+    async def generate_content_async(
+        self, llm_request: Any, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        self.calls += 1
+        if self.calls == 1:
+            parts = [
+                types.Part(
+                    function_call=types.FunctionCall(name=f"transfer_to_{t}", args={})
+                )
+                for t in self.order
+            ]
+        else:
+            parts = [types.Part(text="done")]
+        yield LlmResponse(content=types.Content(role="model", parts=parts))
+
+
+async def _visited_with_delay(
+    monkeypatch: pytest.MonkeyPatch, order: list[str], delayed: str
+) -> list[str]:
+    import asyncio
+
+    from google.adk.tools.function_tool import FunctionTool
+
+    original = FunctionTool.run_async
+
+    async def slowed(self: Any, *, args: Any, tool_context: Any) -> Any:
+        if self.name == f"transfer_to_{delayed}":
+            await asyncio.sleep(0.2)
+        return await original(self, args=args, tool_context=tool_context)
+
+    monkeypatch.setattr(FunctionTool, "run_async", slowed)
+    graph = _graph_of(
+        [_graph_node("a", ["b", "c"]), _graph_node("b"), _graph_node("c")]
+    )
+    _, tracker = await _run_graph(monkeypatch, graph, ScriptedTransfersLlm(order=order))
+    return [
+        c.args[2]["nodeKey"]
+        for c in tracker.track.call_args_list
+        if c.args[0] == "$ld:ai:graph:node"
+    ]
+
+
+async def test_earlier_position_transfer_wins_even_when_it_finishes_last(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert await _visited_with_delay(monkeypatch, ["b", "c"], delayed="b") == [
+        "a",
+        "b",
+    ]
+
+
+async def test_repeated_transfer_call_keeps_its_earliest_position(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # [c, b, c]: the first c is at position 0 and wins although b finishes first.
+    assert await _visited_with_delay(monkeypatch, ["c", "b", "c"], delayed="c") == [
+        "a",
+        "c",
+    ]
+
+
+class ChainLlm(ScriptedLlm):
+    """Model call 1 (node a) transfers to b, call 3 (node b) transfers to c; the rest answer."""
+
+    async def generate_content_async(
+        self, llm_request: Any, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        self.calls += 1
+        target = {1: "b", 3: "c"}.get(self.calls)
+        part = (
+            types.Part(
+                function_call=types.FunctionCall(name=f"transfer_to_{target}", args={})
+            )
+            if target
+            else types.Part(text="done")
+        )
+        yield LlmResponse(content=types.Content(role="model", parts=[part]))
+
+
+async def test_a_node_reached_by_handoff_can_hand_off_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graph = _graph_of(
+        [_graph_node("a", ["b"]), _graph_node("b", ["c"]), _graph_node("c")]
+    )
+    _, tracker = await _run_graph(monkeypatch, graph, ChainLlm())
+    nodes = [
+        c.args[2]["nodeKey"]
+        for c in tracker.track.call_args_list
+        if c.args[0] == "$ld:ai:graph:node"
+    ]
+    assert nodes == ["a", "b", "c"]

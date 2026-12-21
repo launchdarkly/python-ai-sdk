@@ -700,3 +700,46 @@ class TestNativeGraphErrorEvent:
         monkeypatch.setattr(native_mod, "InMemoryRunner", _ErrorThenRaise)
         with pytest.raises(RuntimeError, match="original model error"):
             await _adapter(_graph()).invoke("hi")
+
+
+class TestHandoffOrder:
+    def test_lowest_position_wins_whatever_finishes_first(self) -> None:
+        handoff = native_mod._Handoff()
+        handoff.observe(["transfer_to_b", "transfer_to_c"])
+        handoff.claim("transfer_to_c", "c")
+        handoff.claim("transfer_to_b", "b")
+        assert handoff.target == "b"
+
+    def test_repeated_call_keeps_its_earliest_position(self) -> None:
+        handoff = native_mod._Handoff()
+        handoff.observe(["transfer_to_c", "transfer_to_b", "transfer_to_c"])
+        handoff.claim("transfer_to_b", "b")
+        handoff.claim("transfer_to_c", "c")
+        handoff.claim("transfer_to_c", "c")
+        assert handoff.target == "c"
+
+    def test_an_earlier_model_turn_beats_a_later_one(self) -> None:
+        handoff = native_mod._Handoff()
+        handoff.observe(["transfer_to_b"])
+        handoff.claim("transfer_to_b", "b")
+        handoff.observe(["transfer_to_c"])
+        handoff.claim("transfer_to_c", "c")
+        assert handoff.target == "b"
+
+    def test_reset_starts_a_new_node_run(self) -> None:
+        handoff = native_mod._Handoff()
+        handoff.observe(["transfer_to_b"])
+        handoff.claim("transfer_to_b", "b")
+        handoff.reset()
+        assert handoff.target is None
+        handoff.observe(["transfer_to_c"])
+        handoff.claim("transfer_to_c", "c")
+        assert handoff.target == "c"
+
+    def test_a_call_with_no_recorded_position_loses_to_a_recorded_one_only_by_arrival(
+        self,
+    ) -> None:
+        handoff = native_mod._Handoff()
+        handoff.claim("transfer_to_b", "b")
+        handoff.claim("transfer_to_c", "c")
+        assert handoff.target == "b"
