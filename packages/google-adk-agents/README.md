@@ -130,7 +130,7 @@ On the blocking path, `outputFormat` becomes the agent's `output_schema`, with e
 
 ## Errors
 
-When ADK reports a failure as an event with `error_code` or `error_message` (a blocked prompt or an empty reply) instead of raising, the handler raises `AdkErrorEvent` after the run, and the `chat` span ends ERROR. `AdkErrorEvent` is exported from the package.
+When ADK reports a failure as an event with `error_code` or `error_message` (a blocked prompt or an empty reply) instead of raising, the handler raises `AdkErrorEvent` after the run, and the `chat` span ends ERROR. `AdkErrorEvent` is exported from the package. A response whose error code is `CANCELLED` or `canceled`, or whose error message contains "abort" (any case), is a cancellation instead: the `chat` span and the run end as cancelled (`error.type` `cancelled`) and the handler raises `asyncio.CancelledError`.
 
 ## Agent graphs
 
