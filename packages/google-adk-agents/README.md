@@ -171,7 +171,7 @@ print(result["response"])
 ## Requirements
 
 - Python 3.12 or later.
-- `launchdarkly-ai-server` `>=1.3.0,<2`, `opentelemetry-api` `>=1.25`.
+- `launchdarkly-ai-server` `>=1.4.0,<2`, `opentelemetry-api` `>=1.25`.
 - `google-adk` `>=2.9.2`, installed by you (`google-adk[extensions]` for non-Gemini models).
 - A Gemini API key, Vertex project and location, or an injected `model`.
 

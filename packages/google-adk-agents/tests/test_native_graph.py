@@ -262,6 +262,36 @@ class TestToAdkAgents:
             call.args[0] for call in tracker.track.call_args_list
         ]
 
+    async def test_zero_parameter_node_tool_is_called_with_no_arguments(self) -> None:
+        """A tool that takes nothing must still be called with nothing once wrapped.
+        Without the original signature on the wrapper, the adapter passes it an empty dict."""
+        graph = _graph()
+        graph.root.config["tools"] = {
+            "now": {
+                "name": "now",
+                "description": "current time",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        }
+
+        def now() -> str:
+            return "12:00"
+
+        tracker = MagicMock()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(native_mod, "get_client", lambda: tracker)
+            patch.setattr("launchdarkly_ai_server.lifecycle._client", tracker)
+            await _adapter(
+                graph,
+                tool_handlers={"now": now},
+                context={"kind": "user", "key": "user-1"},
+            ).invoke("hi")
+            tool = next(item for item in _FakeTool.created if item.name == "now")
+            result = tool.func()
+            if asyncio.iscoroutine(result):
+                result = await result
+            assert result == "12:00"
+
     async def test_capture_content_wires_telemetry_plugin(self) -> None:
         await _adapter(_graph(), capture_content=True).invoke("hi")
         assert _FakeRunner.created
