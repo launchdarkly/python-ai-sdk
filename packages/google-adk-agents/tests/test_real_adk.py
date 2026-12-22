@@ -520,3 +520,71 @@ async def test_a_node_reached_by_handoff_can_hand_off_again(
         if c.args[0] == "$ld:ai:graph:node"
     ]
     assert nodes == ["a", "b", "c"]
+
+
+class ErrorResponseLlm(ScriptedLlm):
+    """Answers every call with an error response instead of content."""
+
+    error_code: str = "SAFETY"
+    error_message: str = "blocked"
+
+    async def generate_content_async(
+        self, llm_request: Any, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        self.calls += 1
+        yield LlmResponse(error_code=self.error_code, error_message=self.error_message)
+
+
+def _chat_span() -> Any:
+    return next(s for s in _EXPORTER.get_finished_spans() if s.name.startswith("chat "))
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [("CANCELLED", "stopped"), ("canceled", "stopped"), ("UNKNOWN", "Request Aborted")],
+)
+async def test_cancelled_model_response_ends_the_chat_span_cancelled(
+    code: str, message: str
+) -> None:
+    import asyncio
+
+    handler = _create_google_adk_agents_handler(
+        model=ErrorResponseLlm(error_code=code, error_message=message)
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await handler({**CONFIG, "tools": {}}, "hi")
+    chat = _chat_span()
+    assert chat.attributes["error.type"] == "cancelled"
+    assert chat.attributes["launchdarkly.run.cancelled"] is True
+    root = next(s for s in _EXPORTER.get_finished_spans() if s.name == "invoke_agent")
+    assert root.attributes["error.type"] == "cancelled"
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [("SAFETY", "blocked"), ("cancelled", "stopped"), ("CANCELED", "stopped")],
+)
+async def test_other_error_responses_still_fail_the_chat_span(
+    code: str, message: str
+) -> None:
+    from launchdarkly_ai_google_adk_agents import AdkErrorEvent
+
+    handler = _create_google_adk_agents_handler(
+        model=ErrorResponseLlm(error_code=code, error_message=message)
+    )
+    with pytest.raises(AdkErrorEvent):
+        await handler({**CONFIG, "tools": {}}, "hi")
+    chat = _chat_span()
+    assert chat.attributes["error.type"] == "AdkErrorEvent"
+    assert "launchdarkly.run.cancelled" not in chat.attributes
+
+
+async def test_cancelled_model_response_in_a_graph_node_is_a_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    graph = _graph_of([_graph_node("root")])
+    with pytest.raises(asyncio.CancelledError):
+        await _run_graph(monkeypatch, graph, ErrorResponseLlm(error_code="CANCELLED"))
+    assert _chat_span().attributes["error.type"] == "cancelled"

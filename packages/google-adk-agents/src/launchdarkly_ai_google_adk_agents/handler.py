@@ -184,6 +184,9 @@ class LaunchDarklyTelemetryPlugin(BasePlugin):  # type: ignore[misc]
             set_usage_span_attributes(span, usage)
             if finish_reason:
                 span.set_attribute("gen_ai.response.finish_reasons", [finish_reason])
+            if spanlib.is_cancelled_response(llm_response):
+                end_span_once(span, self._ended, cancelled=True)
+                return
             detail = str(error_message or error_code or "unknown error")
             spanlib.fail_span(
                 span,
@@ -439,7 +442,7 @@ def _create_google_adk_agents_handler(
             )
             output = ""
             turn_had_partials = False
-            adk_error: AdkErrorEvent | None = None
+            adk_error: AdkErrorEvent | asyncio.CancelledError | None = None
             async for event in suppressed(
                 runner.run_async(
                     user_id=user_id,
@@ -583,7 +586,7 @@ async def _execute(
         output_schema=output_schema,
     )
     output = ""
-    adk_error: AdkErrorEvent | None = None
+    adk_error: AdkErrorEvent | asyncio.CancelledError | None = None
     async for event in suppressed(
         runner.run_async(
             user_id=user_id,
@@ -1096,12 +1099,14 @@ def _is_final(event: Any) -> bool:
 
 class AdkErrorEvent(RuntimeError):
     """An ADK event carried an ``error_code`` or ``error_message``, signalling the
-    model blocked the request or returned an empty response without raising."""
+    model blocked the request or returned an empty response without raising. A response that
+    is a cancellation (see :func:`spans.is_cancelled_response`) comes back as a
+    ``CancelledError`` instead, so the run ends as cancelled rather than failed."""
 
     pass
 
 
-def _detect_error_event(event: Any) -> AdkErrorEvent | None:
+def _detect_error_event(event: Any) -> AdkErrorEvent | asyncio.CancelledError | None:
     """Return an :class:`AdkErrorEvent` when ADK yields a final event with error fields.
 
     Some failure modes (safety block, empty response, content filter) surface as a final
@@ -1115,6 +1120,10 @@ def _detect_error_event(event: Any) -> AdkErrorEvent | None:
     error_message = getattr(event, "error_message", None)
     if error_code or error_message:
         detail = str(error_message or error_code or "unknown error")
+        if spanlib.is_cancelled_response(event):
+            return asyncio.CancelledError(
+                f"ADK event cancelled ({error_code or 'unknown'}): {detail}"
+            )
         return AdkErrorEvent(f"ADK event error ({error_code or 'unknown'}): {detail}")
     return None
 

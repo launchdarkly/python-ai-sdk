@@ -189,6 +189,18 @@ def abandon_open_spans(spans: list[Any], ended: set[int] | None = None) -> None:
         end_span_once(span, tracker, abandoned=True)
 
 
+def is_cancelled_response(event: Any, aborted: bool = False) -> bool:
+    """Whether an ADK response that carries an error is a cancellation, not a model failure.
+
+    It is one when the error code is exactly ``CANCELLED`` or ``canceled``, the error text
+    contains "abort" in any case, or the caller already aborted the run. Any other error code
+    stays a failure.
+    """
+    code = str(getattr(event, "error_code", None) or "")
+    message = str(getattr(event, "error_message", None) or "")
+    return aborted or code in ("CANCELLED", "canceled") or "abort" in message.lower()
+
+
 def usage_counts(metadata: Any) -> tuple[int, int, int]:
     """ADK ``usage_metadata`` as ``(input, output, total)``. Missing metadata is zeros.
 

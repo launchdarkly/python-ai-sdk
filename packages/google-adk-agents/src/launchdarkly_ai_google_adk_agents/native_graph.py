@@ -633,7 +633,7 @@ async def _run_agent(
                 session, _session_event(content, agent.name)
             )
     output = ""
-    adk_error: AdkErrorEvent | None = None
+    adk_error: AdkErrorEvent | asyncio.CancelledError | None = None
     async for event in suppressed(
         runner.run_async(
             user_id="user",

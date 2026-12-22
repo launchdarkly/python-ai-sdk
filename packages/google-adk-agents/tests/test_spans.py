@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
+import pytest
+
 import launchdarkly_ai_google_adk_agents.spans as spans_mod
 from launchdarkly_ai_google_adk_agents.spans import (
     abandon_open_spans,
@@ -155,3 +157,24 @@ def test_usage_counts_total_is_input_plus_output() -> None:
         "totalTokenCount": 99,
     }
     assert spans_mod.usage_counts(metadata) == (17, 5, 22)
+
+
+@pytest.mark.parametrize(
+    ("code", "message", "aborted", "expected"),
+    [
+        ("CANCELLED", None, False, True),
+        ("canceled", None, False, True),
+        ("UNKNOWN", "Request was Aborted", False, True),
+        ("UNKNOWN", "ABORT", False, True),
+        ("SAFETY", "blocked", True, True),
+        ("SAFETY", "blocked", False, False),
+        ("cancelled", "stopped", False, False),
+        ("CANCELED", "stopped", False, False),
+        (None, None, False, False),
+    ],
+)
+def test_is_cancelled_response_follows_the_shared_rule(
+    code: str | None, message: str | None, aborted: bool, expected: bool
+) -> None:
+    event = SimpleNamespace(error_code=code, error_message=message)
+    assert spans_mod.is_cancelled_response(event, aborted) is expected
