@@ -858,7 +858,7 @@ def adapt_handler(func: Any, name: str, parameters: Any = None) -> Any:
         if args and not kwargs:
             return func(args[0] if len(args) == 1 else args)
         if not args and not kwargs:
-            return func()
+            return func({})
         return func(kwargs)
 
     if inspect.iscoroutinefunction(func):

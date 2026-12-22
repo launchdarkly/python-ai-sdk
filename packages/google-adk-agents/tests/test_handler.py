@@ -1609,3 +1609,35 @@ class TestUnknownNativeToolWarning:
             )
         mock_warn.assert_called_once()
         assert "totally_unknown_tool" in str(mock_warn.call_args)
+
+
+class TestHandlerCalledWithoutArguments:
+    """A tool the model calls with no arguments still gets one dict, like any other call."""
+
+    def test_sync_handler_gets_an_empty_dict(self) -> None:
+        seen: list[Any] = []
+
+        def lookup(payload: dict[str, Any]) -> str:
+            seen.append(payload)
+            return "ok"
+
+        assert handler_mod.adapt_handler(lookup, "lookup")() == "ok"
+        assert seen == [{}]
+
+    async def test_async_handler_gets_an_empty_dict(self) -> None:
+        seen: list[Any] = []
+
+        async def lookup(payload: dict[str, Any]) -> str:
+            seen.append(payload)
+            return "ok"
+
+        assert await handler_mod.adapt_handler(lookup, "lookup")() == "ok"
+        assert seen == [{}]
+
+    def test_keyword_call_still_gets_the_dict_of_arguments(self) -> None:
+        def lookup(payload: dict[str, Any]) -> Any:
+            return payload
+
+        assert handler_mod.adapt_handler(lookup, "lookup")(city="Paris") == {
+            "city": "Paris"
+        }

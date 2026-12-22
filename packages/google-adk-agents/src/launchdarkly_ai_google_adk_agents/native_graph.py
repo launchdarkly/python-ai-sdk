@@ -593,7 +593,7 @@ def _transfer_tool(
 ) -> Any:
     tool_name = f"transfer_to_{names.name_for(target_key)}"
 
-    def _select() -> str:
+    def _select(_arguments: dict[str, Any] | None = None) -> str:
         handoff.claim(tool_name, target_key)
         return str(handoff.target)
 
