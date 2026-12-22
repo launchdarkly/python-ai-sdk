@@ -72,6 +72,8 @@ class TestToSemconvFinishReason:
             "PROHIBITED_CONTENT",
             "SPII",
             "IMAGE_SAFETY",
+            "IMAGE_PROHIBITED_CONTENT",
+            "IMAGE_RECITATION",
         ):
             assert to_semconv_finish_reason(blocked) == "content_filter", blocked
 
