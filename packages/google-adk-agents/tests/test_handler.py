@@ -1641,3 +1641,47 @@ class TestHandlerCalledWithoutArguments:
         assert handler_mod.adapt_handler(lookup, "lookup")(city="Paris") == {
             "city": "Paris"
         }
+
+
+class TestZeroParameterHandler:
+    """A handler that takes no argument is still called bare when the model sends none."""
+
+    def test_sync_handler_without_parameters_runs(self) -> None:
+        def lookup() -> str:
+            return "ok"
+
+        assert handler_mod.adapt_handler(lookup, "lookup")() == "ok"
+
+    async def test_async_handler_without_parameters_runs(self) -> None:
+        async def lookup() -> str:
+            return "ok"
+
+        assert await handler_mod.adapt_handler(lookup, "lookup")() == "ok"
+
+    def test_handler_with_only_keyword_collection_runs_bare(self) -> None:
+        def lookup(**extra: Any) -> Any:
+            return extra
+
+        assert handler_mod.adapt_handler(lookup, "lookup")() == {}
+
+    def test_handler_with_a_varargs_parameter_gets_the_empty_dict(self) -> None:
+        def lookup(*payload: Any) -> Any:
+            return payload
+
+        assert handler_mod.adapt_handler(lookup, "lookup")() == ({},)
+
+    def test_callable_whose_signature_cannot_be_read_is_called_bare(self) -> None:
+        def lookup() -> str:
+            return "ok"
+
+        lookup.__signature__ = "unreadable"  # type: ignore[attr-defined]
+        with pytest.raises((TypeError, ValueError)):
+            inspect.signature(lookup)
+        assert handler_mod.adapt_handler(lookup, "lookup")() == "ok"
+
+    def test_callable_object_with_a_parameter_gets_the_empty_dict(self) -> None:
+        class Lookup:
+            def __call__(self, payload: Any) -> Any:
+                return payload
+
+        assert handler_mod.adapt_handler(Lookup(), "lookup")() == {}

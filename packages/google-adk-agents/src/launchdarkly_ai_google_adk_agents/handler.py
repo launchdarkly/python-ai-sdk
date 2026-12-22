@@ -846,6 +846,27 @@ def _tools(
     return built
 
 
+def _takes_an_argument(func: Any) -> bool:
+    """Whether *func* can be called with one positional argument.
+
+    A handler that takes none keeps working when the model sends no arguments. A callable whose
+    signature cannot be read is treated as taking none, which is how it was called before.
+    """
+    try:
+        parameters = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        )
+        for p in parameters
+    )
+
+
 def adapt_handler(func: Any, name: str, parameters: Any = None) -> Any:
     """ADK calls tools with keywords. Handlers always receive one dict argument.
 
@@ -861,7 +882,7 @@ def adapt_handler(func: Any, name: str, parameters: Any = None) -> Any:
         if args and not kwargs:
             return func(args[0] if len(args) == 1 else args)
         if not args and not kwargs:
-            return func({})
+            return func({}) if _takes_an_argument(func) else func()
         return func(kwargs)
 
     if inspect.iscoroutinefunction(func):
