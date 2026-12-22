@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.4.0](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-server-1.3.0...launchdarkly-ai-server-1.4.0) (2026-12-22)
+
+
+### Features
+
+* **code-defined:** resolve code-defined prompts and agents against AI Configs ([#348](https://github.com/launchdarkly/python-ai-sdk/issues/348)) ([7fe9545](https://github.com/launchdarkly/python-ai-sdk/commit/7fe9545cb4c7a94749d509e1f29f6a646c8160f9))
+* **google-adk-agents:** add the Google ADK agents handler ([#106](https://github.com/launchdarkly/python-ai-sdk/issues/106)) ([dcd6454](https://github.com/launchdarkly/python-ai-sdk/commit/dcd64546ad0c4dfb3b728c879da84f65a3946367))
+
 ## [1.3.0](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-server-1.2.1...launchdarkly-ai-server-1.3.0) (2026-12-17)
 
 

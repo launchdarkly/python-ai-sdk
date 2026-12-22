@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.2.0](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-langchain-agents-1.1.0...launchdarkly-ai-langchain-agents-1.2.0) (2026-12-22)
+
+
+### Features
+
+* **code-defined:** resolve code-defined prompts and agents against AI Configs ([#348](https://github.com/launchdarkly/python-ai-sdk/issues/348)) ([7fe9545](https://github.com/launchdarkly/python-ai-sdk/commit/7fe9545cb4c7a94749d509e1f29f6a646c8160f9))
+
+
+### Bug Fixes
+
+* **code-defined:** raise the ai-server floor to 1.4.0 ([#367](https://github.com/launchdarkly/python-ai-sdk/issues/367)) ([d4e0c67](https://github.com/launchdarkly/python-ai-sdk/commit/d4e0c6783db978b402f2383ad66ffbb86d4b18dd))
+* **langchain-agents:** alias hyphenated tool names for Amazon Nova ([#347](https://github.com/launchdarkly/python-ai-sdk/issues/347)) ([11f3f0e](https://github.com/launchdarkly/python-ai-sdk/commit/11f3f0e1dc8bfc3a33de58a9efa20170ce9811fd))
+
 ## [1.1.0](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-langchain-agents-1.0.3...launchdarkly-ai-langchain-agents-1.1.0) (2026-12-17)
 
 
