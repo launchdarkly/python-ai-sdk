@@ -1956,6 +1956,32 @@ class TestNativeHandoffRealStateGraph:
         )
 
     @pytest.mark.asyncio
+    async def test_nova_alias_ignores_tools_that_are_not_offered(self) -> None:
+        from langchain_core.messages import AIMessage
+
+        def tool_cfg() -> dict[str, Any]:
+            return {"description": "look up", "parameters": {"type": "object"}}
+
+        graph_def = _handoff_graph_def(
+            ["butler"], root_tools={"a.b": tool_cfg(), "a-b": tool_cfg()}
+        )
+        assert graph_def.root is not None
+        graph_def.root.config.update(
+            provider={"name": "Bedrock"}, model={"name": "us.amazon.nova-pro-v1:0"}
+        )
+        factory, models = _scripted_models(
+            {
+                "router": [_tool_call_msg(("transfer_to_butler", "handoff"))],
+                "butler": [AIMessage(content="answer")],
+            }
+        )
+        await _run_handoff(graph_def, factory, {"a.b": MagicMock()})
+
+        assert {
+            tool.name for tool in models["router"].bind_tools.call_args.args[0]
+        } == {"a_b", "transfer_to_butler"}
+
+    @pytest.mark.asyncio
     async def test_nova_handoff_aliases_are_independent_of_edge_order(self) -> None:
         from langchain_core.messages import AIMessage
 

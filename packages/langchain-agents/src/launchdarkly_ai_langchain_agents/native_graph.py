@@ -39,7 +39,7 @@ from launchdarkly_ai_server.utils import make_graph_track_data
 from ._version import PACKAGE_NAME, __version__
 from .handler import _make_default_chat_model
 from .messages import to_lang_chain_messages
-from .tool_names import nova_tool_aliases
+from .tool_names import nova_tool_aliases, offered_tool_keys
 
 try:
     from opentelemetry import trace
@@ -381,7 +381,11 @@ def to_lang_graph(
                 }
                 handoff_aliases = nova_tool_aliases(node.config, names=handoff_keys)
                 handoff_names = {handoff_aliases.get(key, key) for key in handoff_keys}
-                aliases = nova_tool_aliases(node.config, handoff_names)
+                aliases = nova_tool_aliases(
+                    node.config,
+                    handoff_names,
+                    names=offered_tool_keys(node.config, tool_handlers),
+                )
                 tool_keys = {alias: key for key, alias in aliases.items()}
                 tool_keys.update({alias: key for key, alias in handoff_aliases.items()})
                 regular_tools = _build_node_tools(node, tool_handlers, aliases)

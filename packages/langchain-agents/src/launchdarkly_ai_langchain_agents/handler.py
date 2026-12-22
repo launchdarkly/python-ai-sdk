@@ -58,7 +58,7 @@ from .spans import (
     succeed_span,
     to_tool_definitions,
 )
-from .tool_names import nova_tool_aliases
+from .tool_names import nova_tool_aliases, offered_tool_keys
 
 #: Handler-owned, per model class. The handler always sets the model itself, and each
 #: class exposes that one constructor field under two names (the field and its alias), so a
@@ -893,7 +893,7 @@ def _create_langchain_agents_handler(
         th = tool_handlers or {}
         vs = variables or {}
 
-        aliases = nova_tool_aliases(config)
+        aliases = nova_tool_aliases(config, names=offered_tool_keys(config, th))
         tool_keys = {alias: key for key, alias in aliases.items()}
         span = start_root_span(config, vs, capture_content=capture_content)
         parent = parent_context_of(span)
@@ -1060,7 +1060,7 @@ async def _stream_gen(
     """
     import importlib
 
-    aliases = nova_tool_aliases(config)
+    aliases = nova_tool_aliases(config, names=offered_tool_keys(config, tool_handlers))
     tool_keys = {alias: key for key, alias in aliases.items()}
     span = start_root_span(config, variables, capture_content=capture_content)
     parent = parent_context_of(span)
