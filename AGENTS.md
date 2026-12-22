@@ -281,6 +281,7 @@ Payload attached to every LaunchDarkly tracking event.
 | `modelKey` | `str?` | Stable key of the pinned model config, read from `_ldMeta.modelKey`. Omitted when the variation has no pinned model config, or when a code-defined linked run runs another model. |
 | `modelVersion` | `int?` | Pinned model config version, read from `_ldMeta.modelVersion`. Omitted when absent. |
 | `graphKey` | `str?` | Present when the event was produced inside an agent graph. |
+| `resolveSource` | `str?` | `"linked"` or `"variation"`: the `source` of the code-defined run (`resolve_prompt()` or a package's code-defined form) that produced the event. Absent on a `config()` run. A shadow's events do not carry it. |
 | `toolKey` | `str?` | Present when the event is for a tool call. |
 | `judgeConfigKey` | `str?` | Present when the event is from a judge execution. |
 

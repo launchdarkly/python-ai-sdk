@@ -314,6 +314,54 @@ class TestRunModel:
         assert root.attributes["gen_ai.request.model"] == "gpt-4o"
 
 
+class TestResolveSource:
+    """Every event of a resolve run names the path that produced it, so the events
+    can be told apart from a ``config()`` run's."""
+
+    async def test_a_linked_run_is_marked_linked(self) -> None:
+        client = _client(_variation("code"))
+        resolved = await _resolve()
+        assert resolved.source == "linked"
+        await resolved.track(_chat_completion, input="hi")
+        await _settle()
+        events = _events(client)
+        assert events
+        assert {d["resolveSource"] for _, d, _ in events} == {"linked"}
+
+    async def test_another_variation_is_marked_variation(self) -> None:
+        client = _client(_variation("other"))
+        resolved = await _resolve()
+        assert resolved.source == "variation"
+        await resolved.track(_chat_completion, input="hi")
+        await _settle()
+        events = _events(client)
+        assert events
+        assert {d["resolveSource"] for _, d, _ in events} == {"variation"}
+
+    async def test_a_judge_of_the_run_carries_it_and_a_shadow_does_not(
+        self,
+    ) -> None:
+        value = _shadowed()
+        value["judgeConfiguration"] = {"judges": [{"key": "judge", "samplingRate": 1}]}
+        client = _client(value, variations={"judge": JUDGE})
+        judge = _recording(
+            "JudgeProvider",
+            "messages",
+            json.dumps({"score": 0.5, "reasoning": "r"}),
+            [],
+        )
+        shadow = _recording("ShadowProvider", "messages", "s", [])
+        await (await _resolve(handlers=[judge, shadow])).track(
+            _chat_completion, input="q"
+        )
+        await _settle()
+        events = _events(client)
+        judged = [d for n, d, _ in events if n == "$ld:ai:judge:quality"]
+        assert judged and all(d["resolveSource"] == "linked" for d in judged)
+        shadowed = [d for n, d, _ in events if n.startswith("$ld:ai-shadow:")]
+        assert shadowed and all("resolveSource" not in d for d in shadowed)
+
+
 class TestTrack:
     @pytest.mark.parametrize(
         ("response", "text", "usage"),
