@@ -108,6 +108,9 @@ _TRANSCRIPT_SETTLE_S = 5.0
 _SETTLE_MARGIN_S = 0.5
 #: How often it is re-read in that window.
 _TRANSCRIPT_POLL_S = 0.05
+#: How long a run the session's next prompt superseded waits for its own failure
+#: hook: as long as that hook may wait for an earlier run (:meth:`_await_earlier`).
+_SUPERSEDED_GRACE_S = _TRANSCRIPT_SETTLE_S + _SETTLE_MARGIN_S
 
 _PROVIDERS = frozenset({"anthropic", "bedrock"})
 
@@ -694,6 +697,12 @@ class _RunState:
         self.offset = offset
         self.start_ns = time.time_ns()
         self.key: tuple[str, str] = (session_id, "")
+        #: The transcript, and the ``uuid`` of this run's own prompt entry, found once
+        #: Claude Code has written it, which is after the prompt hook ran (see
+        #: :func:`_prompt_uuid`). Responses whose links lead to another prompt are
+        #: left to the run that owns it.
+        self.transcript: Any = None
+        self.prompt_uuid: str | None = None
         #: Tool use ids whose Post hook fired.
         self.settled: set[str] = set()
         #: After ``Stop``: the final message it reported, the entries read so far,
@@ -758,6 +767,11 @@ class _ResolvedClaudeHooks:
         #: Guards :attr:`_stopping`, which a fallback's cleanup on a worker thread
         #: and the hooks on the loop both change.
         self._stopping_lock = threading.Lock()
+        #: Runs the session's next prompt superseded, kept open for a short grace
+        #: so their own ``StopFailure`` or ``Stop`` can still count their late turns.
+        #: At most one per session; each is ended by its hook, the next prompt, or
+        #: the grace timer, whichever comes first.
+        self._parked: dict[tuple[str, str], tuple[_RunState, Any, Any]] = {}
         #: Held while a run's turns are emitted (see :meth:`_emit_turns`).
         self._emit_lock = threading.Lock()
         #: Message ids already counted, per session, so a later prompt in the same
@@ -784,9 +798,15 @@ class _ResolvedClaudeHooks:
         return merged
 
     def _state(self, input_data: Mapping[str, Any]) -> _RunState | None:
-        state = self._runs.get(_hook_key(input_data))
+        key = _hook_key(input_data)
+        state = self._runs.get(key)
+        if state is None:
+            # A run the next prompt parked is still open for its late hooks. Only
+            # Stop, StopFailure, the grace timer or the next prompt claim it.
+            parked = self._parked.get(key)
+            state = parked[0] if parked is not None else None
         if state is not None and state.run.ended:
-            self._runs.pop(_hook_key(input_data), None)
+            self._runs.pop(key, None)
             return None
         return state
 
@@ -808,6 +828,7 @@ class _ResolvedClaudeHooks:
                 return {}
             state = _RunState(run, key[0], prompt, offset)
             state.key = key
+            state.transcript = path
             self._runs[key] = state
             # A fallback end (timeout, release, shutdown, exit) first reads the turns
             # the run completed, so its usage and chat spans are reported.
@@ -862,26 +883,77 @@ class _ResolvedClaudeHooks:
 
     def _end_superseded(self, session_id: str, path: Any) -> None:
         """A new prompt on a session whose earlier run never ended: Claude Code moved
-        on, so that run is over. It was cancelled when the transcript holds Claude
-        Code's interrupt marker, and is otherwise unfinished."""
+        on, so that run is over. Runs parked by an earlier prompt end now. A run still
+        open is parked for :data:`_SUPERSEDED_GRACE_S` rather than ended: Claude Code
+        does not wait for ``StopFailure``, so the failed run's hook, and the late
+        response it counts, may come after this prompt. Its hook, or the grace, ends
+        it (:meth:`_close_superseded`)."""
+        for key in [k for k in self._parked if k[0] == session_id]:
+            self._close_parked(key)
         for key, state in list(self._runs.items()):
             if key[0] != session_id:
                 continue
             del self._runs[key]
             if state.run.ended:
                 continue
-            state.run.before_end = None
-            entries = _read_entries(path, state.offset)
+            if any(_is_interrupt(e) for e in _read_entries(path, state.offset)):
+                # Interrupted: Claude Code fires no failure hook, nothing to wait for.
+                self._close_superseded(state, path)
+                continue
             try:
-                self._emit_turns(
-                    state, entries, self._consumed.setdefault(session_id, set())
+                timer = asyncio.get_running_loop().call_later(
+                    _SUPERSEDED_GRACE_S, self._close_parked, key
                 )
-            except Exception:
-                logger.debug("Could not read a superseded run's turns", exc_info=True)
-            if any(_is_interrupt(entry) for entry in entries):
-                state.run.fail(asyncio.CancelledError(), message=_INTERRUPTED)
-            else:
-                state.run.unfinished()
+            except RuntimeError:  # no loop: nothing will deliver the hook
+                self._close_superseded(state, path)
+                continue
+            self._parked[key] = (state, path, timer)
+            read_turns = state.run.before_end
+
+            def release(key: tuple[str, str] = key, read: Any = read_turns) -> None:
+                # A fallback end (shutdown, exit) ends the parked run itself: the
+                # grace timer and the parked entry go with it.
+                parked = self._parked.pop(key, None)
+                if parked is not None:
+                    parked[2].cancel()
+                if read is not None:
+                    read()
+
+            state.run.before_end = release
+
+    def _close_parked(self, key: tuple[str, str]) -> None:
+        parked = self._parked.pop(key, None)
+        if parked is not None:
+            parked[2].cancel()
+            self._close_superseded(parked[0], parked[1])
+
+    def _take_parked(self, key: tuple[str, str]) -> _RunState | None:
+        """The superseded run of *key* still waiting for its hook, no longer parked."""
+        parked = self._parked.pop(key, None)
+        if parked is None:
+            return None
+        parked[2].cancel()
+        return None if parked[0].run.ended else parked[0]
+
+    def _close_superseded(self, state: _RunState, path: Any) -> None:
+        """Ends a superseded run that no hook claimed. It was cancelled when the
+        transcript holds Claude Code's interrupt marker, and is otherwise
+        unfinished."""
+        session_id = state.session_id
+        if state.run.ended:
+            return
+        state.run.before_end = None
+        entries = _read_entries(path, state.offset)
+        try:
+            self._emit_turns(
+                state, entries, self._consumed.setdefault(session_id, set())
+            )
+        except Exception:
+            logger.debug("Could not read a superseded run's turns", exc_info=True)
+        if any(_is_interrupt(entry) for entry in entries):
+            state.run.fail(asyncio.CancelledError(), message=_INTERRUPTED)
+        else:
+            state.run.unfinished()
 
     def _settle_denied(self, input_data: Any, tool_use_id: str | None) -> None:
         """A denied call never runs, and Claude Code may fire no Post hook for it,
@@ -988,7 +1060,10 @@ class _ResolvedClaudeHooks:
         self, input_data: Any, tool_use_id: str | None, context: Any
     ) -> dict[str, Any]:
         try:
-            state = self._runs.pop(_hook_key(input_data), None)
+            key = _hook_key(input_data)
+            # A run the next prompt parked is claimed too: its own Stop may come after
+            # that prompt, and its late turns count on it.
+            state = self._runs.pop(key, None) or self._take_parked(key)
             if state is None or state.run.ended:
                 return {}
             await self._await_earlier(state.session_id, state)
@@ -1039,7 +1114,7 @@ class _ResolvedClaudeHooks:
             while True:
                 if state.run.ended:
                     return
-                entries = _read_entries(path, state.offset)
+                entries = _without_other_runs(state, _read_entries(path, state.offset))
                 responses = _responses(entries, self._consumed.get(state.session_id))
                 if any(use_id in tools for tools in responses.values()):
                     break
@@ -1073,7 +1148,8 @@ class _ResolvedClaudeHooks:
         ``rate_limit``, ``authentication_failed`` or ``server_error``) and the turns it
         completed counted."""
         try:
-            state = self._runs.pop(_hook_key(input_data), None)
+            key = _hook_key(input_data)
+            state = self._runs.pop(key, None) or self._take_parked(key)
             if state is None or state.run.ended:
                 return {}
             await self._await_earlier(state.session_id, state)
@@ -1146,6 +1222,7 @@ class _ResolvedClaudeHooks:
         counted. Serialized: a fallback's cleanup on a worker thread and a hook on
         the loop may both read a run's turns, and *consumed* then counts each
         response once."""
+        entries = _without_other_runs(state, entries)
         entries = self._without_earlier_finals(state, entries, consumed)
         with self._emit_lock:
             self._emit_turns_locked(state, entries, consumed)
@@ -1359,6 +1436,61 @@ def _final_past_cut(
         and "".join(text.split()) == "".join(last_message.split())
     )
     return first, matches
+
+
+def _prompt_uuid(path: Any, offset: int, prompt: str | None) -> str | None:
+    """The ``uuid`` of the user prompt entry that starts the run: the first prompt
+    entry at or after the hook's *offset* whose text is the hook's prompt. Claude
+    Code writes it after the prompt hook ran (on a fresh session the transcript may
+    not exist yet), so an identical prompt before *offset* belongs to an earlier
+    run. ``None`` while it is not written, and then no response is attributed by
+    link."""
+    if prompt is None:
+        return None
+    for entry in _read_entries(path, offset):
+        if _is_prompt(entry) and _entry_text(entry) == prompt:
+            uuid = entry.get("uuid")
+            if isinstance(uuid, str) and uuid:
+                return uuid
+    return None
+
+
+def _without_other_runs(
+    state: _RunState, entries: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """*entries* without the responses another run of the session owns: those whose
+    ``parentUuid`` chain reaches a different user prompt than this run's own. A
+    transcript read from a run's offset ends at the end of the file, so it holds
+    the next prompt's responses too, and an earlier run's late ones; the hooks of
+    two runs may read it in either order, and a response counted on the wrong run
+    is gone for the right one. A chain that ends without reaching any prompt is
+    never guessed at: the response stays."""
+    if state.prompt_uuid is None:
+        state.prompt_uuid = _prompt_uuid(state.transcript, state.offset, state.prompt)
+    if state.prompt_uuid is None or not any(
+        e.get("type") == "assistant" and _parent(e) for e in entries
+    ):
+        return entries
+    by_uuid = {
+        uuid: e
+        for e in _read_entries(state.transcript, 0)
+        if isinstance(uuid := e.get("uuid"), str) and uuid
+    }
+
+    def other_runs(entry: Mapping[str, Any]) -> bool:
+        parent = _parent(entry)
+        seen: set[str] = set()
+        while parent is not None and parent not in seen:
+            seen.add(parent)
+            previous = by_uuid.get(parent)
+            if previous is None:
+                return False
+            if _is_prompt(previous):
+                return parent != state.prompt_uuid
+            parent = _parent(previous)
+        return False
+
+    return [e for e in entries if not (e.get("type") == "assistant" and other_runs(e))]
 
 
 def _own_uuids(state: _RunState) -> set[str]:
