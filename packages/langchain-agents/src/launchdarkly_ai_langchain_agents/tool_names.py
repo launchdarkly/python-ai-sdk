@@ -1,12 +1,25 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
+from typing import Any
 
 from launchdarkly_ai_server import AiConfigRep
+from launchdarkly_ai_server.utils import is_function_tool
 
 _NOVA_MODEL = re.compile(r"(?:^|[./:])amazon\.nova(?:[-.]|$)")
 _NOVA_TOOL_NAME = re.compile(r"[a-zA-Z0-9_]{1,64}")
+
+
+def offered_tool_keys(
+    config: AiConfigRep, tool_handlers: Mapping[str, Any]
+) -> set[str]:
+    """The config tools that reach the model: those with a function handler."""
+    return {
+        key
+        for key in config.get("tools") or {}
+        if is_function_tool(tool_handlers.get(key), key)
+    }
 
 
 def nova_tool_aliases(

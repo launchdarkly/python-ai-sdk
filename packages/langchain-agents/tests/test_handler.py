@@ -707,7 +707,10 @@ class _BindingModel(_FakeToolModel):
 
 
 async def _bound_tool_names(
-    provider: str, model: str, keys: tuple[str, ...]
+    provider: str,
+    model: str,
+    keys: tuple[str, ...],
+    offered: tuple[str, ...] | None = None,
 ) -> dict[str, str]:
     config = _make_config(
         provider={"name": provider},
@@ -721,10 +724,11 @@ async def _bound_tool_names(
         },
     )
     llm = _BindingModel(replies=[_ai_message("done")])
+    shown = keys if offered is None else offered
     await create_langchain_agents_handler(llm)(
-        config, "q", dict.fromkeys(keys, AsyncMock())
+        config, "q", dict.fromkeys(shown, AsyncMock())
     )
-    return {key: llm.bound_names[f"Tool for {key!r}"] for key in keys}
+    return {key: llm.bound_names[f"Tool for {key!r}"] for key in shown}
 
 
 class TestNovaToolBinding:
@@ -757,6 +761,62 @@ class TestNovaToolBinding:
                 await _bound_tool_names("Bedrock", "amazon.nova-pro-v1:0", keys)
                 == expected
             )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("keys", "offered", "expected"),
+        [
+            # Aliases go out in sorted order, so "-" claims the shared alias before ".".
+            (("a.b", "a-b"), ("a.b",), {"a.b": "a_b"}),
+            (("a-b", "a_b"), ("a-b",), {"a-b": "a_b"}),
+            (("get.slots", "get-slots"), ("get.slots",), {"get.slots": "get_slots"}),
+            (("a.b", "a-b"), ("a.b", "a-b"), {"a.b": "a_b_2", "a-b": "a_b"}),
+        ],
+    )
+    async def test_nova_alias_ignores_tools_that_are_not_offered(
+        self, keys: tuple[str, ...], offered: tuple[str, ...], expected: dict[str, str]
+    ) -> None:
+        assert (
+            await _bound_tool_names("Bedrock", "amazon.nova-pro-v1:0", keys, offered)
+            == expected
+        )
+
+    @pytest.mark.asyncio
+    async def test_nova_alias_ignores_tools_that_are_not_offered_when_streaming(
+        self,
+    ) -> None:
+        mocks = _make_langchain_mock()
+        mocks["_agent"].astream = MagicMock(return_value=_empty_astream())
+        config = _make_config(
+            provider={"name": "Bedrock"},
+            model={"name": "amazon.nova-pro-v1:0"},
+            tools={
+                key: {"description": key, "parameters": {"type": "object"}}
+                for key in ("a.b", "a-b")
+            },
+        )
+
+        with _patch_lc(mocks), patch.object(spans_mod, "_HAS_OTEL", False):
+            h = create_langchain_agents_handler(llm=MagicMock())
+            assert h.stream is not None
+            async for _ in await h.stream(config, "hi", {"a.b": AsyncMock()}):
+                pass
+
+        built = [
+            call.args[0] for call in mocks["langchain_core.tools"].tool.call_args_list
+        ]
+        assert built == ["a_b"]
+
+    @pytest.mark.asyncio
+    async def test_nova_alias_offered_only_matches_every_key_when_all_offered(
+        self,
+    ) -> None:
+        keys = ("a.b", "a-b", "a b", "a_b", "ok")
+        every = await _bound_tool_names("Bedrock", "amazon.nova-pro-v1:0", keys)
+        assert (
+            await _bound_tool_names("Bedrock", "amazon.nova-pro-v1:0", keys, keys)
+            == every
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
