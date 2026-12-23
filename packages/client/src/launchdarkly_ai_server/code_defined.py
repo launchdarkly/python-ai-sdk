@@ -1062,6 +1062,10 @@ class _Run:
             config=_run_config(resolution),
             meta=resolution.meta,
             run_id=self.run_id,
+            # Marks the run as one from the code-defined path, so its events can be
+            # told apart from a config() run's: "linked" or "variation". A fallback
+            # run is never tracked, so it never gets here.
+            extra_track_data={"resolveSource": resolution.source},
         )
         served_provider = _served_provider(resolution) or ""
         run_provider = (
