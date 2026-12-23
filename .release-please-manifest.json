@@ -5,7 +5,7 @@
   "packages/claude-messages": "1.2.0",
   "packages/openai-agents": "1.2.0",
   "packages/openai-messages": "1.2.0",
-  "packages/langchain-agents": "1.2.0",
+  "packages/langchain-agents": "1.2.1",
   "packages/langchain-messages": "1.2.0",
   "packages/opencode-agents": "1.1.0",
   "packages/vercel-messages": "1.1.0",
