@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.1](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-langchain-agents-1.2.0...launchdarkly-ai-langchain-agents-1.2.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **langchain-agents:** alias only the tools offered to Bedrock Nova ([#372](https://github.com/launchdarkly/python-ai-sdk/issues/372)) ([8e06dd1](https://github.com/launchdarkly/python-ai-sdk/commit/8e06dd13828f10bf7fac668680ee2ec12a237b10))
+
 ## [1.2.0](https://github.com/launchdarkly/python-ai-sdk/compare/launchdarkly-ai-langchain-agents-1.1.0...launchdarkly-ai-langchain-agents-1.2.0) (2026-12-22)
 
 
