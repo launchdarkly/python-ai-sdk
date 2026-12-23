@@ -20,6 +20,7 @@ from .types import (
     JudgeResult,
     JudgeRunResult,
     JudgeTask,
+    LDClientInterface,
     LDContext,
     NativeTool,
     ProviderHandler,
@@ -144,6 +145,7 @@ async def _run_judges(
     resolve: Callable[[str, LDContext], Awaitable[dict[str, Any]]],
     event_key: Callable[[str], str] | None = None,
     judge_extra_track_data: dict[str, Any] | None = None,
+    client_for: Callable[[], LDClientInterface | None] | None = None,
 ) -> dict[str, JudgeResult]:
     """:func:`run_judges`, resolving each judge's variation with ``resolve``.
     A judge whose resolution raises is logged and skipped.
@@ -151,12 +153,20 @@ async def _run_judges(
     *event_key* maps every key the judges send, their own model calls' and
     their scores', before it is tracked. *judge_extra_track_data* is added to
     the track data of each judge's own model call. Neither changes
-    ``base_track_data``, which the score events carry."""
+    ``base_track_data``, which the score events carry.
+
+    *client_for* names the client the judges may report to, or ``None`` once there
+    is none: the judges stop there, and track nothing to any other client. Left
+    unset, the judges use the live client, as ``run_judges`` does."""
+    from .lifecycle import get_client
     from .tracking import _execute_and_track, _same_event_key
 
     to_event_key = event_key or _same_event_key
 
     judge_results: dict[str, JudgeResult] = {}
+
+    def live_client() -> LDClientInterface | None:
+        return get_client() if client_for is None else client_for()
 
     judge_config = (
         config.get("judgeConfiguration") or {} if isinstance(config, dict) else {}
@@ -175,6 +185,8 @@ async def _run_judges(
         judge_key = judge["key"]
 
         try:
+            if client_for is not None and client_for() is None:
+                return judge_results
             variation = await resolve(judge_key, user_context)
             judge_ai_config: AiConfigRep = variation["config"]
             judge_meta = variation["meta"]
@@ -239,6 +251,8 @@ async def _run_judges(
 
             with _judge_target(base_track_data):
                 async with with_judge_evaluation(judge_key) as record_evaluation:
+                    if client_for is not None and client_for() is None:
+                        return judge_results
                     result = await _execute_and_track(
                         config_key=judge_key,
                         config=effective_judge_config,
@@ -266,9 +280,9 @@ async def _run_judges(
                     if entries is not None:
                         # One Jev call. Every label is returned with that call's
                         # full usage, and each label is tracked under its eventKey.
-                        from .lifecycle import get_client
-
-                        client = get_client()
+                        client = live_client()
+                        if client is None:
+                            return judge_results
                         for entry in entries:
                             result_key = f"{judge_key}.{entry['key']}"
                             score = entry["score"]
@@ -306,9 +320,9 @@ async def _run_judges(
                         else None
                     )
                     if evaluation_metric_key and score is not None:
-                        from .lifecycle import get_client
-
-                        client = get_client()
+                        client = live_client()
+                        if client is None:
+                            return judge_results
                         client.track(
                             to_event_key(evaluation_metric_key),
                             to_ld_context(client, user_context),
