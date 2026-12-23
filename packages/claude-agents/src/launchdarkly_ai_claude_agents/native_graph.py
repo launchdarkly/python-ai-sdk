@@ -24,6 +24,7 @@ from launchdarkly_ai_server import (
     NativeGraphRunner,
     NativeTool,
     _set_error_attributes,
+    add_cached_tokens_to_input,
     get_client,
     make_track_data,
     report_usage,
@@ -207,7 +208,12 @@ async def _run_query(
     raw_usage: dict[str, Any] = {}
     # Per-response usage, summed once per response: the blocks of one response share a
     # message_id and repeat the same usage bag.
-    response_usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0}
+    response_usage: dict[str, int] = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    }
     seen_responses: set[str] = set()
 
     # Hold an explicit reference so we can call aclose() in the finally block.
@@ -248,12 +254,12 @@ async def _run_query(
 
 def _node_usage(raw_usage: Mapping[str, Any]) -> dict[str, int]:
     """A node's ``{input, output, total}``, the same on success and on failure."""
-    input_tokens = int(raw_usage.get("input_tokens", 0) or 0)
-    output_tokens = int(raw_usage.get("output_tokens", 0) or 0)
+    # The CLI's input_tokens excludes the cache buckets; fold them in as every handler does.
+    usage = add_cached_tokens_to_input(dict(raw_usage))
     return {
-        "input": input_tokens,
-        "output": output_tokens,
-        "total": input_tokens + output_tokens,
+        "input": usage.input,
+        "output": usage.output,
+        "total": usage.input + usage.output,
     }
 
 

@@ -1916,6 +1916,65 @@ class TestNativeGraphFailureTracking:
         assert span.attributes["error.type"] == "RuntimeError"
         assert "launchdarkly.run.cancelled" not in span.attributes
 
+    async def test_cached_tokens_count_toward_node_and_graph_totals(self) -> None:
+        # The CLI reports cache reads/writes beside input_tokens, which excludes them.
+        client, calls = self._client()
+        mock_sdk = _make_sdk_mock()
+        msg = _make_result_msg("done", 3, 4)
+        msg.usage = {
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "cache_read_input_tokens": 19971,
+            "cache_creation_input_tokens": 3580,
+        }
+
+        async def _query(**kwargs: Any) -> AsyncIterator[Any]:
+            yield msg
+
+        mock_sdk.query = _query
+        mock_sdk.ResultMessage = type(msg)
+        await self._run(mock_sdk, _make_graph_def(), client)
+
+        root = self._node(calls, "root")
+        assert root["$ld:ai:tokens:input"][1] == 23554
+        assert root["$ld:ai:tokens:total"][1] == 23558
+
+    async def test_a_failed_node_counts_cached_tokens_in_its_spend(self) -> None:
+        client, calls = self._client()
+        mock_sdk = _make_sdk_mock()
+        started = asyncio.Event()
+
+        class _Assistant:
+            def __init__(self, message_id: str, usage: dict[str, int]) -> None:
+                self.message_id = message_id
+                self.usage = usage
+                self.content: list[Any] = []
+
+        async def _query(**kwargs: Any) -> AsyncIterator[Any]:
+            yield _Assistant(
+                "msg-1",
+                {
+                    "input_tokens": 3,
+                    "output_tokens": 2,
+                    "cache_read_input_tokens": 100,
+                    "cache_creation_input_tokens": 10,
+                },
+            )
+            started.set()
+            await asyncio.Event().wait()
+
+        mock_sdk.query = _query
+        mock_sdk.AssistantMessage = _Assistant
+        task = asyncio.create_task(self._run(mock_sdk, _make_graph_def(), client))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        root = self._node(calls, "root")
+        assert root["$ld:ai:tokens:input"][1] == 113
+        assert root["$ld:ai:tokens:total"][1] == 115
+
     async def test_a_node_that_fails_before_usage_sends_no_tokens(self) -> None:
         client, calls = self._client()
         mock_sdk = _make_sdk_mock()
