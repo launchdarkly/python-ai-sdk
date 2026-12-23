@@ -17,6 +17,7 @@ from .shadows import (
 )
 from .shadows import _evaluate as _evaluate_with_shadows
 from .shadows import _start as _start_shadows
+from .skills_core import _config_with_skill_tools
 from .tracking import execute_and_stream, execute_and_track
 from .types import (
     AiConfigRep,
@@ -124,7 +125,7 @@ class ConfigInstance:
 
         evaluation = await self._evaluate(context)
         variation = evaluation.variation
-        config: AiConfigRep = variation["config"]
+        config: AiConfigRep = _config_with_skill_tools(self._key, variation["config"])
         meta: VariationMeta = variation["meta"]
 
         if not resolved_handler_list:
@@ -263,7 +264,7 @@ class ConfigInstance:
 
         evaluation = await self._evaluate(context)
         variation = evaluation.variation
-        config: AiConfigRep = variation["config"]
+        config: AiConfigRep = _config_with_skill_tools(self._key, variation["config"])
         meta: VariationMeta = variation["meta"]
 
         if not resolved_handler_list:

@@ -6,6 +6,8 @@ tree and runs it via Runner.run, mirroring the TypeScript toOpenAIAgents.
 from __future__ import annotations
 
 import asyncio
+import inspect
+import json
 import logging
 import re
 import time
@@ -21,14 +23,17 @@ from launchdarkly_ai_server import (
     NativeTool,
     RunUsage,
     SpanUsage,
+    _config_with_skill_tools,
     _set_error_attributes,
     compose_history,
     get_client,
+    is_function_tool,
     make_track_data,
     parse_template,
     report_usage,
     set_ld_span_attributes,
     to_ld_context,
+    tool_result_string,
 )
 from launchdarkly_ai_server.code_defined import _CannotRun, _is_code_owned, _log_once
 from launchdarkly_ai_server.utils import make_graph_track_data, model_parameters
@@ -39,7 +44,7 @@ from .handler import (
     _parse_message_content,
     _to_openai_agent_items,
 )
-from .mapping import _build_config_tools, _variation_changes
+from .mapping import _variation_changes
 
 try:
     from opentelemetry import trace
@@ -103,9 +108,51 @@ def _build_node_tools(
     node: GraphNode,
     tool_handlers: Mapping[str, Callable[..., Any] | NativeTool],
 ) -> list[Any]:
-    if not node.config.get("tools"):
+    import importlib
+
+    agents_mod = importlib.import_module("agents")
+    # Not `agents.tool`, which is a submodule. Same class as handler._build_agent_tools.
+    FunctionTool = agents_mod.FunctionTool
+
+    config_tools = _config_with_skill_tools(node.key, node.config).get("tools")
+    if not config_tools:
         return []
-    return _build_config_tools(node.config["tools"], tool_handlers)
+
+    result = []
+    for name, tool_cfg in config_tools.items():
+        # Only a config tool with a function handler is offered: a missing handler or a
+        # NativeTool never reaches the model.
+        if not is_function_tool(tool_handlers.get(name), name):
+            continue
+
+        # on_invoke_tool receives (ToolContext, json_args_str); decode and dispatch.
+        async def _execute(_ctx: Any, args_str: str, _name: str = name) -> str:
+            handler = tool_handlers.get(_name)
+            if not handler or isinstance(handler, NativeTool):
+                raise ValueError(f'No handler registered for tool "{_name}"')
+            try:
+                args = json.loads(args_str) if args_str else {}
+            except (json.JSONDecodeError, ValueError):
+                args = {}
+            # Handlers may be sync or async. Same rule as handler._build_agent_tools
+            # and tracking.wrap_tool_handlers — awaiting a plain return raises.
+            result = handler(args)
+            if inspect.isawaitable(result):
+                result = await result
+            return tool_result_string(result)
+
+        t = FunctionTool(
+            name=name,
+            description=tool_cfg.get("description", "") or "",
+            params_json_schema=tool_cfg.get("parameters")
+            or {"type": "object", "properties": {}},
+            on_invoke_tool=_execute,
+            # Send the config's schema as given, like the TypeScript graph's `strict: false`.
+            # Strict mode would make every property required and reject additionalProperties.
+            strict_json_schema=False,
+        )
+        result.append(t)
+    return result
 
 
 def _code_node_agent(
@@ -137,10 +184,29 @@ def _code_node_agent(
     served = str((node.meta or {}).get("variationKey") or "")
     changes: dict[str, Any] = {}
     if served != linked_variation or not _is_code_owned(node.meta):
+        serving = _config_with_skill_tools(node.key, node.config)
+        if "tools" not in node.config:
+            # The variation itself selects no tools, so the code's function tools
+            # stay beside whatever its skills pin: name them in the selection the
+            # mapper applies, with no definition of their own — the code's schema,
+            # function and description are kept as they are.
+            import importlib
+
+            function_tool_cls = importlib.import_module("agents").FunctionTool
+            code_named: dict[str, dict[str, Any]] = {
+                tool.name: {}
+                for tool in code_agent.tools or []
+                if isinstance(tool, function_tool_cls)
+            }
+            merged_tools = serving.get("tools")
+            if code_named and isinstance(merged_tools, dict):
+                serving = {**serving, "tools": {**code_named, **merged_tools}}
         try:
             changes = _variation_changes(
                 code_agent,
-                node.config,
+                # The skill-merged config, so a tool only an attached skill pins
+                # is selected like a variation tool and built from its handler.
+                serving,
                 variables,
                 tool_handlers,
                 config_key=node.key,

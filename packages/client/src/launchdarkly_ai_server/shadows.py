@@ -249,6 +249,9 @@ def _shadow_variation(
         )
     except RuntimeError:
         return None
+    # No skill tools merged in either: a shadow runs with no tools (README), and
+    # tool_handlers=None, so merging skill tools back in would contradict that and
+    # read the skill store for every sampled shadow.
     return parsed["config"], parsed["meta"]
 
 
