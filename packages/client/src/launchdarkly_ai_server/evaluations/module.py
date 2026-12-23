@@ -49,6 +49,7 @@ from .types import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_UI_BASE_URI = "https://app.launchdarkly.com"
+_EVENT_FLUSH_BOUND = 500
 SUMMARY_POLL_INTERVAL_SECONDS = 2.0
 SUMMARY_POLL_TIMEOUT_SECONDS = 180.0
 VERDICT_POLL_TIMEOUT_SECONDS = 30.0
@@ -500,8 +501,64 @@ class EvaluationsModule:
                 raise
         config = self._runner._build_handler_config(run_generation, run_tools)
         row_spans: dict[int, Any] = {}
+        score_row = (
+            self._runner._row_criteria_scorer(
+                run_criteria,
+                resolved_judges,
+                concurrency,
+                evaluation_run_id=evaluation_run.id,
+                row_spans=row_spans,
+            )
+            if run_criteria
+            else None
+        )
+        emit_failures: list[str] = []
+        events_since_flush = 0
+
+        async def flush_events() -> None:
+            flush_result = client.flush()
+            if inspect.isawaitable(flush_result):
+                await flush_result
+
+        emit_lock = asyncio.Lock()
+
+        emit_args: dict[str, Any] = {
+            "project_key": self._project_key,
+            "evaluation": evaluation,
+            "evaluation_run": evaluation_run,
+            "dataset": dataset_ref,
+        }
+
+        async def count_and_flush(queued: int) -> None:
+            nonlocal events_since_flush
+            events_since_flush += queued
+            if events_since_flush >= _EVENT_FLUSH_BOUND:
+                events_since_flush = 0
+                await flush_events()
+
+        async def finish_row(generated: dict[str, Any]) -> None:
+            async with emit_lock:
+                self._runner._emit_generation_events(
+                    client, results=[generated], **emit_args
+                )
+                await count_and_flush(1)
+            criterion_results = (
+                await score_row(generated) if score_row is not None else []
+            )
+            async with emit_lock:
+                try:
+                    self._runner._emit_evaluation_events(
+                        client, results=criterion_results, **emit_args
+                    )
+                except EvaluationsError as error:
+                    emit_failures.append(str(error))
+                await count_and_flush(len(criterion_results))
+                row_span = row_spans.pop(generated["row_index"], None)
+                if row_span is not None:
+                    row_span.end()
+
         try:
-            results = await self._runner._run_rows(
+            await self._runner._run_rows(
                 dataset_rows,
                 generation_handler,
                 config,
@@ -509,32 +566,10 @@ class EvaluationsModule:
                 concurrency,
                 evaluation_run_id=evaluation_run.id,
                 row_spans=row_spans,
+                on_generated=finish_row,
             )
-            self._runner._emit_generation_events(
-                client,
-                project_key=self._project_key,
-                evaluation=evaluation,
-                evaluation_run=evaluation_run,
-                dataset=dataset_ref,
-                results=results,
-            )
-            if run_criteria:
-                criterion_results = await self._runner._run_criteria_for_results(
-                    results,
-                    run_criteria,
-                    resolved_judges,
-                    concurrency,
-                    evaluation_run_id=evaluation_run.id,
-                    row_spans=row_spans,
-                )
-                self._runner._emit_evaluation_events(
-                    client,
-                    project_key=self._project_key,
-                    evaluation=evaluation,
-                    evaluation_run=evaluation_run,
-                    dataset=dataset_ref,
-                    results=criterion_results,
-                )
+            if emit_failures:
+                raise EvaluationsError("; ".join(emit_failures))
         finally:
             # Generation results already queued on the SDK event buffer must
             # reach LaunchDarkly even when the criteria phase fails. Spans
@@ -545,9 +580,7 @@ class EvaluationsModule:
                     row_span.end()
             finally:
                 try:
-                    flush_result = client.flush()
-                    if inspect.isawaitable(flush_result):
-                        await flush_result
+                    await flush_events()
                 finally:
                     _flush_tracer_provider()
         summary = await self._poll_summary_until_terminal(
